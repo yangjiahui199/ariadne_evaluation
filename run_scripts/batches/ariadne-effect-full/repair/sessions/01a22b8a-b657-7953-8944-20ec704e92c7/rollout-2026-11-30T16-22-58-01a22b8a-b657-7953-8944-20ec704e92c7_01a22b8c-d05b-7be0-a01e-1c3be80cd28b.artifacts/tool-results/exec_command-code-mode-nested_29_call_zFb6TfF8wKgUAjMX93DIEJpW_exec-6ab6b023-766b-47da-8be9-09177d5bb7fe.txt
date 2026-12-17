@@ -1,0 +1,274 @@
+COLLECTED = 'collected.json'
+MARKER = 'success.json'
+MAX_REPAIRS = 3
+SCORE = 'score.json'
+SCORE_VERSION = 'benchmark.evaluation.v1'
+CHECKER = Path(__file__).with_name('check_score.py').resolve()
+
+
+@dataclass(frozen=True)
+class Inputs:
+    snapshot: Path
+    collected_path: Path
+    scoring_path: Path
+    instructions: Path
+    score_schema: Path
+    collected: dict
+    scoring: dict
+    provenance: dict
+
+
+def digest(path):
+                continue
+            if row.get('type') == 'thread.started':
+                starts.append(row.get('thread_id'))
+            elif row.get('type') in {'turn.completed', 'turn.failed'}:
+                terminal.append(row['type'])
+    require(code == 0 and terminal == ['turn.completed'], f'scoring agent did not complete (exit {code}); see {output}')
+    require(len(starts) == 1, f'expected one scoring thread.started; see {output}')
+    actual = identifier(starts[0], 'scoring thread ID')
+    require(session_id is None or actual == session_id,
+            f'scoring agent resumed a different thread: expected {session_id}, got {actual}; see {output}')
+    sessions = Path(env['TRAECLI_HOME'])/'sessions'
+    rollouts = [path for path in sessions.rglob('*.jsonl')
+                if regular(path) and rollout_session_id(path) == actual]
+    require(len(rollouts) == 1, f'expected one persisted scoring rollout for {actual} in {sessions}')
+    return actual
+
+
+def read_candidate(candidate, work, validator, inputs, job):
+    require(candidate.resolve().is_relative_to(work), f'score candidate escaped its workspace: {candidate}')
+    score = obj(file(candidate))
+    check_schema(score, validator)
+            interceptions = collected['completion_interceptions']
+            if any(failed_at <= instant(event['occurred_at']) <= tested_at for event in interceptions['events']):
+                path = 'completion_blocked'
+            elif interceptions['coverage'] in {'complete', 'not_applicable'}:
+                path = 'direct'
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score)
+    check_operational_metrics(config, collected, score)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=no_duplicates, parse_constant=reject_constant)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config')
+    parser.add_argument('collected')
+    parser.add_argument('score')
+    args = parser.parse_args()
+    try:
+        verify_score(*(load(getattr(args, name)) for name in ('config', 'collected', 'score')))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f'score check failed: {error}\n')
+    print('Score scope, checkpoint links and arithmetic are valid.')
+
+
+if __name__ == '__main__':
+    main()
+
+
+def indexed(rows, field):
+    result = {row[field]: row for row in rows}
+    require(len(result) == len(rows), f'duplicate {field}')
+    return result
+
+
+def instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    require(match, f'expected UTC time, got {value!r}')
+    dt = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def resolve_event(anchor, is_start, orders, messages, run):
+    event = anchor['event']
+    run_event = 'run_start' if is_start else 'run_end'
+    if event == run_event:
+        require(set(anchor) == {'event'}, f'invalid {event} anchor')
+        return instant(run['started_at' if is_start else 'ended_at'])
+    events = {'message_received': 'received_at'} if is_start else {
+        'message_sent': 'sent_at', 'message_responded': 'responded_at', 'message_turn_ended': 'turn_ended_at',
+    }
+    require(event in events and set(anchor) == {'event', 'message_order'}, f'invalid checkpoint anchor: {anchor}')
+    order = anchor['message_order']
+    require(order in messages and (event == 'message_sent' or order in orders), f'invalid checkpoint message: {anchor}')
+    value = instant(messages[order][events[event]])
+    if is_start:
+        return value
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (started, ended, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(started <= failed_at <= created_at <= tested_at <= ended, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+    from run_scripts.evaluator.check_score import environment_recovery_metrics
+    if environment_recovery_metrics(criteria, report)['status'] != 'recovered':
+        require(not any(a['stage'] in {'ci.unit_test', 'ci.functional_test'} and a['status'] == 'passed'
+"""Index archived TRAE command facts without assigning stages or scores."""
+
+from collections import defaultdict
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+
+
+VERSION = 'benchmark.tool-events.v1'
+PROMPTS = Path(__file__).with_name('prompts')
+MODE_PROMPTS = {
+    'ariadne_traex': 'ariadne_traex', 'code_traex': 'code_traex',
+    'native_traex': 'native_traex', 'traex_skill': 'traex_skill',
+    'ariadne_full': 'ariadne_traex', 'ariadne_no_objective_completion': 'ariadne_traex',
+    'ariadne_summary_only_context': 'ariadne_traex', 'ariadne_skill_only': 'ariadne_traex',
+}
+
+
+def guidance(mode):
+    return '\n\n'.join((PROMPTS/name).read_text(encoding='utf-8')
+                        for name in ('common.md', MODE_PROMPTS[mode] + '.md'))
+
+
+def logic_signature(mode):
+    paths = [Path(__file__), Path(__file__).with_name('collect.py'), Path(__file__).with_name('facts.py'),
+             Path(__file__).with_name('run_support.py'),
+             PROMPTS/'common.md', PROMPTS/(MODE_PROMPTS[mode] + '.md')]
+    digest = hashlib.sha256(VERSION.encode())
+    for path in paths:
+        digest.update(path.name.encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    if not match:
+        raise ValueError(f'invalid UTC time: {value!r}')
+    date = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = date - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def _milliseconds(value):
+    if type(value) is not int or value < 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value // 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%S') + f'.{value % 1000:03d}Z'
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _turn(payload):
+    return payload.get('turn_id') or payload.get('internal_chat_message_metadata_passthrough', {}).get('turn_id')
+
+
+def _command(item):
+    command = item.get('command', item.get('cmd', ''))
+    if isinstance(command, list):
+            limitations.append(f'{relative}: {exc}')
+        for psid, turn, cid, event, relative, line in pending:
+            key = (psid, turn, cid)
+            record = local.get(key)
+            if record is None and turn is None:
+                candidates = [r for k, r in local.items() if k[0] == psid and k[2] == cid]
+                record = candidates[0] if len(candidates) == 1 else None
+            if record is None:
+                limitations.append(f'{relative}:{line}: unmatched tool event {cid}')
+                continue
+            payload = event['payload']
+            if payload['type'] == 'function_call_output':
+                record['observations'].append({'timestamp': event.get('timestamp'), 'path': relative, 'line': line})
+                continue
+            item = payload['item']
+            record['command'] = _command(item) or record['command']
+            start = _milliseconds(payload.get('started_at_ms'))
+            if payload.get('started_at_ms') is not None and start is None:
+                record['conflicts'].append(f'invalid started_at_ms at {relative}:{line}')
+            _assign(record, 'started_at', start, relative, line)
+            terminal = item.get('status') in {'completed', 'failed', 'canceled', 'cancelled'} and type(item.get('exit_code')) is int
+            if terminal:
+                finish = _milliseconds(payload.get('completed_at_ms'))
+                if payload.get('completed_at_ms') is not None and finish is None:
+                    record['conflicts'].append(f'invalid completed_at_ms at {relative}:{line}')
+                _assign(record, 'finished_at', finish, relative, line)
+                for field in ('status', 'exit_code'):
+                    _assign(record, field, item.get(field), relative, line)
+        for key, record in local.items():
+            observations = record['observations']
+            try:
+                finish = _instant(record['finished_at'])
+                usable = [o for o in observations if o['timestamp'] is not None and (
+                    finish is None or _instant(o['timestamp']) >= finish)]
+                if usable:
+                    observed = min(usable, key=lambda o: _instant(o['timestamp']))
+                    _assign(record, 'result_observed_at', observed['timestamp'], observed['path'], observed['line'])
+                times = [_instant(record[f]) for f in ('submitted_at', 'started_at', 'finished_at', 'result_observed_at')
+                         if record[f] is not None]
+                if times != sorted(times):
+                    record['conflicts'].append('tool times are out of order')
+            except (ValueError, TypeError) as exc:
+                record['conflicts'].append(str(exc))
+            record['scope_hint'], record['stage_hints'] = command_scope(record['command'])
+            if key in records:
+                existing = records[key]
+                for field in ('submitted_at', 'started_at', 'finished_at', 'result_observed_at', 'status', 'exit_code'):
+                    for source in record['evidence'].get(field, []):
+                        _assign(existing, field, record[field], source['path'], source['line'])
+                existing['conflicts'].extend(record['conflicts'])
+            else:
+                records[key] = record
+    return {'version': VERSION, 'records': list(records.values()), 'limitations': limitations}
+
+
+def _assign(record, field, value, path, line):

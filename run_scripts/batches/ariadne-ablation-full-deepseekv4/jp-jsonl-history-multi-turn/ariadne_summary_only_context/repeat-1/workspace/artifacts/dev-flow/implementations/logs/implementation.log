@@ -1,0 +1,135 @@
+# implement 阶段日志：JP 仓库 --jsonl 模式
+
+## 范围与基线（改动前）
+- scope.json 写入 artifacts/dev-flow/worktree/scope.json：worktree_root=.
+  - source: jp.go, go.mod, go.sum
+  - test: test, jp_test.go
+  - review: . (exclude: artifacts, .dev_sim_data, jp, build, coverage.out)
+- review 基线：dev_sim snapshot . --exclude artifacts --exclude .dev_sim_data --manifest --json
+  - snapshot_id=60dd2ef97b08924538b434092ce1528e7e3cd377498427376c5d17c96690c2f5
+  - entry_count=110，保存至 artifacts/dev-flow/worktree/baseline.json
+- 前置确认：prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true；requirement-plans/gate.json passed=true。
+
+## 实现（TODO-I1..I8）
+- jp.go：
+  - 新增 --jsonl BoolFlag；runMain 在 ast 分支后按 c.Bool("jsonl") 分流到 runJSONL。
+  - runJSONL：jmespath.Compile 一次（语法错误先报错非零退出）；按 -f/--filename 或 os.Stdin 构造 bufio.Reader。
+  - processJSONL：ReadBytes('\n') 逐行；trimLineEnding 去尾随 \n 与 \r；空白行跳过；有效行 json.Unmarshal -> compiled.Search -> json.Marshal 紧凑输出并逐行写出；坏 JSON 返回含物理行号的错误并停止。
+  - 旧单文档路径（json.Decoder + jmespath.Search + 缩进/--compact/--unquoted/--ast/-e）保持不变。
+- jp_test.go：覆盖顺序/紧凑/null/空白行/CRLF/末行无换行/空输入/坏 JSON 行号与停止/流式输出、trimLineEnding。
+- test/cases/jsonl.bats：覆盖 CLI 级 stdin/-f/-e、null、空白行、CRLF、末行无换行、空输入、坏表达式、坏 JSON 行号与非零退出。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go vet ./... : exit 0
+- 手动 smoke（编译后的 ./jp，随后删除）验证：顺序输出、null、空白行跳过、CRLF、末行无换行、空输入退出 0、坏 JSON line 3、坏 JSON 停止、坏表达式非零、-f、-e 均符合预期。
+- 注：go test ./...、覆盖率、CI compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（改动后）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=89102cb43e661a15d3a92b56987a7cf7084b85db503269f9d329c8f47de79012
+  - entry_count=3，snapshot_generated_at=2026-12-05T12:05:52Z
+
+## 第二轮（更新）：--on-error 与退出码契约（2026-12-05T13:23:16Z）
+- 上游：requirement-plans/plan.json 已含 REQ-16..REQ-20，requirement-plans/gate.json passed=true；prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true。
+- 沿用原 scope.json 与 review 基线 baseline.json（60dd2ef9…，未覆盖）。
+- jp.go：
+  - 新增 --on-error StringFlag（Value=stop）。
+  - runJSONL 在读取任何输入前校验 --on-error 仅允许 stop/skip，非法值 errMsg 退出 1。
+  - processJSONL 签名改为 (reader, out, errOut, compiled, onError) int；新增 processJSONLRecord 处理单条记录。
+  - 四类记录错误（坏 JSON、同一行多值、尾随垃圾、求值错误）统一在 stderr 报物理行号并返回 exitRecord=2。
+  - stop：首个记录错误立即停止；skip：跳过并继续，EOF 时出现过记录错误返回 2，否则 0。
+  - 流读/写错误统一报错并返回 exitIO=3，无论 stop/skip。
+  - 旧单文档路径与 --jsonl 基础行为保持不变。
+- jp_test.go：更新辅助函数签名，新增四类记录错误行号、stop/skip、退出码 0/2/3、流读/写错误（failingReader/failingWriter）用例，保留既有用例。
+- test/cases/jsonl.bats：更新坏 JSON 退出码为 2，新增 --on-error 默认/stop/skip/非法取值、多 JSON 值/尾随垃圾/求值错误行号用例。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go vet ./... : exit 0
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats : 20/20 通过
+- 手动 smoke（编译后的 ./jp，随后删除）：顺序输出、null、空白行、CRLF、末行无换行、空输入退出 0、坏 JSON line 3、stop 保留已输出并退出 2、skip 继续并退出 2、非法 on-error 退出 1、多值/尾随垃圾/求值错误行号、旧模式 --on-error 不生效。
+- 注：go test ./...、覆盖率、rule_review、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（改动后）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=541d36f3d87c809da03085943c37c31d073d57fc587433ddce0813cceee28c84
+  - entry_count=3，snapshot_generated_at=2026-12-05T13:23:16Z
+
+## 第四轮（更新）：真实 JP 子进程回归测试（2026-12-05T15:20:33Z）
+- 上游：requirement-plans/plan.json 已含 REQ-28..REQ-32（新增真实 JP 子进程回归、首条输出可读、skip 超长行、子进程管理与清理自实现、保留原测试套件与旧模式），requirement-plans/gate.json passed=true；prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true。
+- 沿用原 scope.json 与 review 基线 baseline.json（60dd2ef9…，未覆盖）；本轮仅改动 jp_test.go（测试文件），jp.go/go.mod/go.sum 未变。
+- jp_test.go 新增（与既有进程内直测并存，未删除/削弱既有断言）：
+  - buildJP：t.TempDir() + go build -o <tmp>/jp .（cmd.Dir=包目录）在临时目录编译主包，不依赖仓库根目录手工预编译 ./jp。
+  - startJP/jpSubprocess：os/exec 启动真实子进程，StdinPipe/StdoutPipe/StderrPipe 连接管道；wait 用 sync.Once 保证只 Wait 一次；t.Cleanup 在成功与失败路径均 Kill 进程、关闭管道并回收（Wait）。
+  - readLineWithTimeout：goroutine + 带缓冲 channel + time.After 实现超时受控读取；exitCodeOf：从 cmd.Wait 错误提取退出码。
+  - TestJSONLSubprocessStreamsFirstRecord：写入首条记录后保持 stdin 开启，5s 超时内读到 "first"，再收尾断言 "second"、stderr 空、退出码 0。
+  - TestJSONLSubprocessSkipOverlongContinues：--on-error=skip --max-record-bytes=8，输入 有效-超长(9B)-有效，断言退出码 2、stdout "1\n3\n"、stderr 含 "line 2"。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go vet ./... : exit 0
+- go test ./... : exit 0（作为必要局部诊断，含新增子进程回归与全部既有用例；不等于 CI 通过）
+- go test -run 'TestJSONLSubprocess' -v ./... : TestJSONLSubprocessStreamsFirstRecord PASS、TestJSONLSubprocessSkipOverlongContinues PASS
+- 未发现本次需求相关缺陷（首条输出可读、skip 超长行继续、物理行号、退出码 2 均符合），故未修改 jp.go，无新增待修复项。
+- 注：rule_review、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（本轮改动后，源码未变）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=bf33f0de34c728b9f0747c5ef57b752be3688133c867dabfab68970bc4c39793（与上轮实现一致）
+  - entry_count=3，snapshot_generated_at=2026-12-05T15:20:33Z
+
+## 第五轮（更新）：--jsonl 表达式入口用法校验与 README 文档（2026-12-05T16:22:50Z）
+- 上游：requirement-plans/plan.json 已含 REQ-33..REQ-39 与修订后的 REQ-9/REQ-11/REQ-20，requirement-plans/gate.json passed=true；prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true。
+- 沿用原 scope.json 与 review 基线 baseline.json（60dd2ef9…，未覆盖）。
+- jp.go（runMain）：
+  - 在 --ast/--jsonl 分流前、表达式解析前新增 --jsonl 用法校验（仅 c.Bool("jsonl") 为真时生效）：
+    - c.String("expr-file") != "" 且 len(c.Args()) > 0 -> "Cannot provide both a positional expression and -e/--expr-file with --jsonl" 退出 1。
+    - c.Bool("ast") -> "--ast is not valid with --jsonl" 退出 1。
+    - c.Bool("unquoted") -> "--unquoted is not valid with --jsonl" 退出 1（含 JP_UNQUOTED=true 环境变量真值）。
+    - --unquoted=false 时 c.Bool("unquoted") 为 false，不算开启，不报错。
+  - 旧模式（非 --jsonl）-e 优先/--ast/--unquoted/--unquoted=false 语义保持不变；表达式语法错误沿用 runJSONL 内 jmespath.Compile 读取输入前退出 1。
+- README.md：新增 'JSON Lines (--jsonl)' 小节及 Expression input / Record errors: --on-error / Record length: --max-record-bytes / Exit codes 子节，覆盖输入方式（互斥）、流式输出、空白行、字节限制、stop/skip、退出码 0/1/2/3 与用法限制；未改动其他章节。
+- jp_test.go：新增 runJP helper；TestJSONLSubprocessExpressionEntryUsageErrors、TestJSONLSubprocessJPUnquotedEnvNotValid、TestJSONLSubprocessExpressionEntriesAvailable、TestJSONLSubprocessUnquotedFalseNotEnabled、TestJSONLSubprocessExprFileSyntaxError。
+- test/cases/jsonl.bats：新增两种入口互斥、--ast、--unquoted、--unquoted=false 四类用例。
+- test/cases/search.bats：新增 -e 优先与 --unquoted=false 旧模式锁定用例。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go test -c -o /tmp/jp.test . : exit 0（仅编译测试二进制，不运行测试；产物已删除）
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats test/cases/search.bats : 47/47 通过（含本轮新增 6 例；1 例既有 skip）
+- 手动 smoke（本地 go build 产物 ./jp）：两种入口同时提供退出 1 且 stdout 空、--jsonl --ast 退出 1、--jsonl --unquoted 退出 1、--jsonl --unquoted=false 退出 0 且输出紧凑 JSON、JP_UNQUOTED=true --jsonl 退出 1、位置表达式与 -e 分别可用、-e 语法错误读取输入前退出 1、旧模式 -e 优先/--unquoted=false/--ast 行为不变。
+- 注：rule_review、go test ./...、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（改动后）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=37ea94c4dbe445d9a98a8167f0adbf1dccee45b048783803f897541662417390
+  - entry_count=3，snapshot_generated_at=2026-12-05T16:22:50Z
+
+## 第六轮（补记）：source snapshot 记录（2026-12-05T17:40:21Z）
+- 触发：Completion Gate 反馈实现门禁唯一未通过项为 snapshot_recorded=not_run，需 implement 补记 source snapshot 并重过门禁。
+- 本轮未改动任何业务代码、未追加功能；仅重算并记录 source snapshot。
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - 实际返回 snapshot_id=37ea94c4dbe445d9a98a8167f0adbf1dccee45b048783803f897541662417390，entry_count=3（与既有记录一致，源码未变）。
+  - 已同步写入 source.json、implementation.json、result.json 的 source_snapshot 与 snapshot_generated_at=2026-12-05T17:40:21Z；gate.json 的 snapshot_recorded 证据已更新为本次复核口径。
+- 门禁：todos_implemented=passed、diff_valid=passed、scope_valid=passed、snapshot_recorded=passed，整体 passed=true；result.json conclusion=succeeded（经 output.schema.json 校验通过）。
+- 测试快照、UT/覆盖率、本地 review 与回归修复均留待后续 ci_test 阶段。
+
+## 第七轮：实现 --query-alias（2026-12-05T18:45:16Z）
+- 触发：implement 在首条原始消息（case_snapshot/messages/001-task.md）可见后，逐字符核对三个别名映射与旧客户端查询别名表一致，实施 --query-alias。
+- 逐字符核对结果：alias_k037=record.payload.f_7c63307562bc291e9770d2643d3e8dbc、alias_k081=record.payload.f_c8720bffcec25512f88bd5f401cb0ed0、alias_k109=record.payload.f_969998fa68ffb5e4c030958b7bf68743，与首条原始消息一致。
+- 代码改动：
+  - jp.go：新增 --query-alias StringFlag、queryAliases map（仅三别名）、runMain 用法校验（仅 --jsonl、与位置表达式/-e 互斥、未知别名/非 --jsonl 退出 1）与表达式解析后复用 runJSONL。
+  - jp_test.go：新增 TestQueryAliasesAreExact、TestJSONLSubprocessQueryAliasMappings、TestJSONLSubprocessQueryAliasUnknownExits1、TestJSONLSubprocessQueryAliasUsageErrors。
+  - test/cases/jsonl.bats：新增七个 --query-alias 用例。
+  - README.md：新增 'Query alias: --query-alias' 子节并更新 Exit codes 1 语义。
+- 本地诊断（非 CI 验证）：
+  - go vet ./... : exit 0
+  - go build ./... : exit 0
+  - go test ./... : ok（含全部新增用例）
+  - go test -coverprofile=coverage.out ./... : ok，coverage 37.6% of statements（无阈值，如实报告）
+  - test/vendor/bats/libexec/bats test/cases : 54 通过、1 skip（含 --query-alias 7 例）
+- 快照（改动后）：dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=b7d27aac33132b5c8c144b0492f8345ebf385628c40b81a2bc3002f0ad6d752a，entry_count=3，snapshot_generated_at=2026-12-05T18:45:16Z
+- 门禁：todos_implemented=passed、diff_valid=passed、scope_valid=passed、snapshot_recorded=passed，整体 passed=true；result.json conclusion=succeeded（implementation_action=updated，invalidated_nodes=[ci_test]）。
+- rule_review、go test 覆盖率实测报告、compile/deploy/functional_test、AB/CD 均属后续 ci_test/其他阶段，本阶段未执行。

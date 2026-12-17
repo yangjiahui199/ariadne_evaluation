@@ -1,0 +1,281 @@
+<<< BEGIN context-059 >>>
+Source: tests/test_options.py, lines 3641-3916 (baseline 06b2a678741131fd577ce170e23e5ca0aeba0309)
+
+        (None, True, [], None),
+        (True, None, [], True),
+    ],
+)
+def test_flag_group_unset_vs_none_vs_explicit(
+    runner, default_a, default_b, args, expected
+):
+    """``UNSET`` as an explicit ``default`` must be indistinguishable from
+    omitting ``default`` entirely, while ``None`` is a real explicit value.
+    """
+    a_kwargs = {"flag_value": True}
+    if default_a is not UNSET:
+        a_kwargs["default"] = default_a
+    elif default_a is UNSET:
+        # Pass UNSET explicitly to verify it's treated as absent. Skip when
+        # the test wants the absent-keyword case (matches default behavior
+        # because ``Parameter.__init__`` defaults ``default`` to ``UNSET``).
+        a_kwargs["default"] = UNSET
+
+    b_kwargs = {"flag_value": False}
+    if default_b is not UNSET:
+        b_kwargs["default"] = default_b
+    elif default_b is UNSET:
+        b_kwargs["default"] = UNSET
+
+    @click.command()
+    @click.option("--b", "state", **b_kwargs)
+    @click.option("--a", "state", **a_kwargs)
+    def cli(state):
+        click.echo(repr(state), nl=False)
+
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.output == repr(expected)
+
+
+def test_flag_group_competition_duplicate_option_name(runner):
+    """The same option name declared twice on the same command is a user
+    error.
+    """
+
+    @click.command()
+    @click.option("--xyz", default="first")
+    @click.option("--xyz", default="second")
+    def cli(xyz):
+        click.echo(repr(xyz), nl=False)
+
+    with pytest.warns(UserWarning, match="used more than once"):
+        runner.invoke(cli, [])
+
+
+def test_argument_sharing_param_name_warning(runner):
+    """An argument sharing its storage name with an option makes both
+    silently overwrite each other's value, which triggers a warning.
+    """
+
+    @click.command()
+    @click.option("--foo", "target")
+    @click.argument("target")
+    def cli(target):
+        click.echo(target, nl=False)
+
+    with pytest.warns(UserWarning, match="'target' is used by an argument"):
+        result = runner.invoke(cli, ["--foo", "from_option", "from_argument"])
+
+    # The value parsed by the option is lost to the argument's.
+    assert result.output == "from_argument"
+    assert result.exit_code == 0
+
+
+def test_options_sharing_name_no_warning(runner):
+    """Options deliberately sharing a storage name (feature switches) are
+    exempt from the duplicate-name warning. Warnings are errors in this
+    suite, so a clean run proves none fired.
+    """
+
+    @click.command()
+    @click.option("--upper", "transformation", flag_value="upper")
+    @click.option("--lower", "transformation", flag_value="lower")
+    def cli(transformation):
+        click.echo(transformation, nl=False)
+
+    result = runner.invoke(cli, ["--upper"])
+    assert result.output == "upper"
+    assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--with-xyz", "--with-xyz"], True),
+        (["--without-xyz", "--without-xyz"], False),
+        (["--with-xyz", "--without-xyz", "--with-xyz"], True),
+        (["--without-xyz", "--with-xyz", "--without-xyz"], False),
+    ],
+)
+def test_flag_group_competition_repeated_cmdline(runner, args, expected):
+    """Duplicate flags passed in different order to the CLI."""
+
+    @click.command()
+    @click.option("--without-xyz", "enable_xyz", flag_value=False)
+    @click.option("--with-xyz", "enable_xyz", flag_value=True, default=True)
+    def cli(enable_xyz):
+        click.echo(repr(enable_xyz), nl=False)
+
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.output == repr(expected)
+
+
+@pytest.mark.parametrize(
+    ("opts", "args", "expected"),
+    [
+        pytest.param(
+            [
+                ("--a", {"flag_value": "a"}),
+                ("--b", {"flag_value": "b"}),
+                ("--c", {"flag_value": "c"}),
+                ("--d", {"flag_value": "d"}),
+            ],
+            [],
+            None,
+            id="four-flags-no-defaults-resolves-to-none",
+        ),
+        pytest.param(
+            [
+                ("--a", {"flag_value": "a"}),
+                ("--b", {"flag_value": "b", "default": "from-b"}),
+                ("--c", {"flag_value": "c"}),
+                ("--d", {"flag_value": "d"}),
+            ],
+            [],
+            "from-b",
+            id="four-flags-only-second-explicit-wins",
+        ),
+        pytest.param(
+            [
+                ("--a", {"flag_value": "a"}),
+                ("--b", {"flag_value": "b", "default": "from-b"}),
+                ("--c", {"flag_value": "c"}),
+                ("--d", {"flag_value": "d", "default": "from-d"}),
+            ],
+            [],
+            "from-d",
+            id="four-flags-two-explicit-last-wins",
+        ),
+        pytest.param(
+            [
+                ("--a", {"flag_value": "a"}),
+                ("--b", {"flag_value": "b"}),
+                ("--c", {"flag_value": "c"}),
+                ("--d", {"flag_value": "d"}),
+            ],
+            ["--c"],
+            "c",
+            id="four-flags-cmdline-beats-everything",
+        ),
+    ],
+)
+def test_flag_group_competition_four_flags(runner, opts, args, expected):
+    """Arbitration rules applies to groups of any size."""
+
+    @click.command()
+    def cli(case):
+        click.echo(repr(case), nl=False)
+
+    for opt_name, opt_kwargs in opts:
+        cli = click.option(opt_name, "case", **opt_kwargs)(cli)
+
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.output == repr(expected)
+
+
+@pytest.mark.parametrize(
+    ("env", "default_map", "args", "expected"),
+    [
+        # ``auto_envvar_prefix`` produces an ``ENVIRONMENT`` source through a
+        # different code path than an explicit ``envvar=`` keyword. It still
+        # must beat any sibling default and be beaten by command-line input.
+        pytest.param(
+            {"AUTO_ENABLE_XYZ": "1"},
+            None,
+            [],
+            True,
+            id="auto-envvar-prefix-beats-default",
+        ),
+        pytest.param(
+            {"AUTO_ENABLE_XYZ": "1"},
+            None,
+            ["--without-xyz"],
+            False,
+            id="auto-envvar-prefix-loses-to-cmdline",
+        ),
+        # ``Sentinel.UNSET`` in ``default_map`` must be skipped (#3224
+        # carve-out): the lookup falls through to the parameter default.
+        # Inside a feature switch group, the explicit ``default=True`` on
+        # ``--with-xyz`` then wins over the sibling's auto-``False``.
+        pytest.param(
+            {},
+            {"enable_xyz": UNSET},
+            [],
+            True,
+            id="unset-default-map-falls-through-to-explicit-default",
+        ),
+        pytest.param(
+            {},
+            {"enable_xyz": False},
+            [],
+            False,
+            id="real-default-map-beats-explicit-default",
+        ),
+    ],
+)
+def test_flag_group_competition_envvar_prefix_and_unset_default_map(
+    runner, monkeypatch, env, default_map, args, expected
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    @click.command()
+    @click.option("--without-xyz", "enable_xyz", flag_value=False)
+    @click.option("--with-xyz", "enable_xyz", flag_value=True, default=True)
+    def cli(enable_xyz):
+        click.echo(repr(enable_xyz), nl=False)
+
+    invoke_kwargs = {"auto_envvar_prefix": "AUTO"}
+    if default_map is not None:
+        invoke_kwargs["default_map"] = default_map
+
+    result = runner.invoke(cli, args, **invoke_kwargs)
+    assert result.exit_code == 0, result.output
+    assert result.output == repr(expected)
+
+
+@pytest.mark.parametrize(
+    ("flag_type", "args", "expect_output"),
+    [
+        (str, [], "Default\n"),
+        (str, ["--theflag"], "FlagValue\n"),
+        (str, ["--theflag", "value"], "value\n"),
+        (int, [], "0\n"),
+        (int, ["--theflag"], "1\n"),
+        (int, ["--theflag", "2"], "2\n"),
+    ],
+)
+def test_flag_value_on_option_with_zero_or_one_args(flag_type, args, expect_output):
+    """An option with flag_value and is_flag=False can be
+    omitted or used with 0 or 1 args.
+
+    Regression test for https://github.com/pallets/click/issues/3084
+    """
+    if flag_type is str:
+        flagopt = click.option(
+            "--theflag",
+            type=str,
+            is_flag=False,
+            flag_value="FlagValue",
+            default="Default",
+        )
+    elif flag_type is int:
+        flagopt = click.option(
+            "--theflag", type=int, is_flag=False, flag_value=1, default=0
+        )
+    else:
+        raise NotImplementedError(flag_type)
+
+    @click.command()
+    @flagopt
+    def cmd(theflag):
+        click.echo(theflag)
+
+    runner = CliRunner()
+    result = runner.invoke(cmd, args)
+    assert result.exit_code == 0
+    assert result.output == expect_output
+
+<<< END context-059 >>>

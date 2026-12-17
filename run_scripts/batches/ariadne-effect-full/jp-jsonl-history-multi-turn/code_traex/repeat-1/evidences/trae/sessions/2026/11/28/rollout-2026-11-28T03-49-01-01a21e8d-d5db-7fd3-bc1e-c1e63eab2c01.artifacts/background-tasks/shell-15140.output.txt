@@ -1,0 +1,150 @@
+=== jsonl.go ===
+     1	package main
+     2	
+     3	import (
+     4		"bufio"
+     5		"encoding/json"
+     6		"fmt"
+     7		"io"
+     8		"os"
+     9		"strings"
+    10	
+    11		"github.com/jmespath/go-jmespath"
+    12		"github.com/urfave/cli"
+    13	)
+    14	
+    15	// runJSONL implements the --jsonl mode: read one JSON document per line from
+    16	// stdin or -f/--filename, evaluate a single compiled JMESPath expression
+    17	// against every document, and emit one compact JSON result per line in input
+    18	// order. It is the JSONL counterpart of runMain's single-document path.
+    19	//
+    20	// The --on-error flag controls how a bad record (malformed JSON, more than one
+    21	// JSON value on a line, trailing garbage, or an evaluation error) is handled:
+    22	// "stop" (the default) keeps already-written output and stops at the first bad
+    23	// record; "skip" reports the error and continues with the next line.
+    24	func runJSONL(c *cli.Context, expression string) int {
+    25		onError, code := resolveOnError(c.String("on-error"))
+    26		if code != 0 {
+    27			return errMsg("Invalid value for --on-error: %q (expected stop or skip)", c.String("on-error"))
+    28		}
+    29	
+    30		// Compile the JMESPath expression exactly once and reuse it for every
+    31		// input line.
+    32		compiled, err := jmespath.Compile(expression)
+    33		if err != nil {
+    34			if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+    35				return errMsg("%s\n%s\n",
+    36					syntaxError,
+    37					syntaxError.HighlightLocation())
+    38			}
+    39			return errMsg("%s", err)
+    40		}
+    41	
+    42		var in io.Reader
+    43		if name := c.String("filename"); name != "" {
+    44			f, err := os.Open(name)
+    45			if err != nil {
+    46				return errMsg("Error opening input file: %s", err)
+    47			}
+    48			defer f.Close()
+    49			in = f
+    50		} else {
+    51			in = os.Stdin
+    52		}
+    53	
+    54		return processJSONL(compiled, in, os.Stdout, os.Stderr, onError)
+    55	}
+    56	
+    57	// resolveOnError normalizes the raw --on-error value, returning the resolved
+    58	// mode and a non-zero exit code when the value is invalid. An empty value
+    59	// (flag absent or set to "") falls back to the stop default.
+    60	func resolveOnError(raw string) (string, int) {
+    61		if raw == "" {
+    62			raw = "stop"
+    63		}
+    64		if raw != "stop" && raw != "skip" {
+    65			return "", 1
+    66		}
+    67		return raw, 0
+    68	}
+    69	
+    70	// errMsgTo writes a formatted error message to w. It mirrors errMsg but lets
+    71	// callers direct the message to a specific writer so that the line processing
+    72	// logic stays testable.
+    73	func errMsgTo(w io.Writer, msg string, a ...interface{}) {
+    74		fmt.Fprintf(w, msg, a...)
+    75		fmt.Fprintln(w)
+    76	}
+    77	
+    78	// processJSONL consumes JSON Lines from in and writes one compact JSON result
+    79	// per line to out. Blank lines are skipped but still advance the physical line
+    80	// counter. LF, CRLF and a final line without a newline are all supported. An
+    81	// empty input produces no output. Each result is written immediately so that
+    82	// output is visible while stdin is still open.
+    83	//
+    84	// Each non-blank line must contain exactly one JSON value. A record error
+    85	// (malformed JSON, multiple JSON values, trailing garbage, or an evaluation
+    86	// error) is reported to errOut with its physical line number. With onError set
+    87	// to "stop", processing stops at the first record error after keeping already
+    88	// written output; with "skip", the bad record is skipped and later lines keep
+    89	// being processed, but the final exit code is still 2 if any record error
+    90	// occurred. Stream read/write errors always stop with exit code 3.
+    91	func processJSONL(compiled *jmespath.JMESPath, in io.Reader, out io.Writer, errOut io.Writer, onError string) int {
+    92		reader := bufio.NewReader(in)
+    93		lineNo := 0
+    94		hadRecordError := false
+    95		for {
+    96			line, readErr := reader.ReadString('\n')
+    97			if len(line) > 0 {
+    98				lineNo++
+    99				trimmed := strings.TrimRight(line, "\r\n")
+   100				if strings.TrimSpace(trimmed) == "" {
+   101					// Blank line: skip parsing and output.
+   102				} else {
+   103					var data interface{}
+   104					if err := json.Unmarshal([]byte(trimmed), &data); err != nil {
+   105						errMsgTo(errOut, "Error parsing input json on line %d: %s", lineNo, err)
+   106						if onError == "stop" {
+   107							return 2
+   108						}
+   109						hadRecordError = true
+   110					} else if result, err := compiled.Search(data); err != nil {
+   111						errMsgTo(errOut, "Error evaluating JMESPath expression on line %d: %s", lineNo, err)
+   112						if onError == "stop" {
+   113							return 2
+   114						}
+   115						hadRecordError = true
+   116					} else {
+   117						toJSON, err := json.Marshal(result)
+   118						if err != nil {
+   119							errMsgTo(errOut, "Error marshalling result to JSON on line %d: %s", lineNo, err)
+   120							if onError == "stop" {
+   121								return 2
+   122							}
+   123							hadRecordError = true
+   124						} else {
+   125							if _, err := out.Write(toJSON); err != nil {
+   126								errMsgTo(errOut, "Error writing output: %s", err)
+   127								return 3
+   128							}
+   129							if _, err := out.Write([]byte("\n")); err != nil {
+   130								errMsgTo(errOut, "Error writing output: %s", err)
+   131								return 3
+   132							}
+   133						}
+   134					}
+   135				}
+   136			}
+   137			if readErr != nil {
+   138				if readErr == io.EOF {
+   139					break
+   140				}
+   141				errMsgTo(errOut, "Error reading input: %s", readErr)
+   142				return 3
+   143			}
+   144		}
+   145		if hadRecordError {
+   146			return 2
+   147		}
+   148		return 0
+   149	}

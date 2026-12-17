@@ -1,0 +1,36 @@
+修复完成。总结如下：
+
+## 复现（修复前）
+
+```
+ds = xr.Dataset({'a': 0}); da = xr.DataArray(1, name='b')
+```
+
+- `xr.merge([ds, da])` 正常，返回含 `a=0, b=1` 的 Dataset。
+- `ds.merge(da)` 抛出 `AttributeError: 'DataArray' object has no attribute 'items'`，堆栈确认路径：`Dataset.merge` (dataset.py:3607) → `dataset_merge_method` (merge.py:834) → `merge_core` (merge.py:548) → `coerce_pandas_values` (merge.py:394) 对 DataArray 调用 `obj.items()`。
+
+## 根因
+
+顶层 `xr.merge` 在调用 `merge_core` 前会把 DataArray 规范化为 Dataset（`obj.to_dataset()`，merge.py:790）；而 `dataset_merge_method` 把 `other` 原样传入 `merge_core`。`coerce_pandas_values` 只对 `Dataset` 特判，其余输入一律当作 mapping 调用 `.items()`，DataArray 因而报错。同时 `overwrite_vars` 逻辑中的 `set(other)` / `other.items()` 也假设 mapping。
+
+## 修复（xarray/core/merge.py + dataset.py）
+
+- `dataset_merge_method`：在 `overwrite_vars` 处理与 `merge_core` 之前，将 DataArray 通过 `to_dataset()` 规范化（与顶层 `xr.merge` 一致）；命名缺失时自然抛出与顶层相同的 `ValueError`。
+- 同步更新 `dataset_merge_method` 与 `Dataset.merge` 的类型注解及 docstring，注明接受 DataArray。未改动 `coerce_pandas_values`、`merge_core` 或顶层 `xr.merge` 行为，无局部特判。
+
+## 验证
+
+- 最小示例：`ds.merge(da)` 返回 Dataset，`a=0, b=1`，且与 `xr.merge([ds, da])` `identical`。
+- 带维度/坐标 DataArray、`overwrite_vars`、冲突报错（MergeError）行为均与等价的 `xr.merge`/Dataset 调用一致；`Dataset.merge(Dataset)` 与 dict 含 DataArray 的既有行为不变。
+- 仓库测试（`.swe-bench/run-tests`）：
+  ```
+  ./.swe-bench/run-tests
+  → 21 passed, 22 warnings in 3.88s
+  ```
+- 补充回归：
+  ```
+  python -m pytest -q xarray/tests/test_dataset.py xarray/tests/test_dataarray.py -k "merge or update"
+  → 8 passed, 1547 deselected
+  ```
+
+修改保留在工作区（`xarray/core/merge.py`、`xarray/core/dataset.py`），未提交、未 push、未发布。

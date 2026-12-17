@@ -1,0 +1,305 @@
+===== changes.diff =====
+diff --git a/util.go b/util.go
+index 5ea6c73..a895f48 100644
+--- a/util.go
++++ b/util.go
+@@ -5,6 +5,7 @@
+ package uuid
+ 
+ import (
++	"bytes"
+ 	"io"
+ )
+ 
+@@ -41,3 +42,26 @@ func xtob(x1, x2 byte) (byte, bool) {
+ 	b2 := xvalues[x2]
+ 	return (b1 << 4) | b2, b1 != 255 && b2 != 255
+ }
++
++// Compare returns an integer comparing two UUIDs lexicographically by their
++// full 16-byte representation.
++//
++// UUIDs are compared as unsigned byte values across the entire 16 bytes: the
++// first byte in which a and b differ determines the result, and the last byte
++// (byte 15) participates when the first 15 bytes are equal. The order is the
++// byte order of the UUID representation, not a version or timestamp order, so
++// a UUID from one version may sort before or after a UUID from another version
++// depending only on its bytes.
++//
++// The result is -1 if a < b, 0 if a == b, and +1 if a > b.
++//
++// As a compatibility example, Compare can be used directly as the less
++// function for sort.Slice:
++//
++//	sort.Slice(uuids, func(i, j int) bool { return Compare(uuids[i], uuids[j]) < 0 })
++//
++// Nil (all 16 bytes zero) compares less than every non-Nil UUID, and Max (all
++// 16 bytes 0xff) compares greater than every other UUID.
++func Compare(a, b UUID) int {
++	return bytes.Compare(a[:], b[:])
++}
+diff --git a/util_test.go b/util_test.go
+new file mode 100644
+index 0000000..705565d
+--- /dev/null
++++ b/util_test.go
+@@ -0,0 +1,180 @@
++// Copyright 2016 Google Inc.  All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package uuid
++
++import (
++	"sort"
++	"testing"
++)
++
++func TestCompare(t *testing.T) {
++	for _, tt := range []struct {
++		name string
++		a, b UUID
++		want int
++	}{
++		{"equal nil", Nil, Nil, 0},
++		{"equal max", Max, Max, 0},
++		{"equal parsed", MustParse("f47ac10b-58cc-0372-8567-0e02b2c3d479"), MustParse("f47ac10b-58cc-0372-8567-0e02b2c3d479"), 0},
++		{"nil less than max", Nil, Max, -1},
++		{"max greater than nil", Max, Nil, 1},
++		{"first byte less", MustParse("01000000-0000-0000-0000-000000000000"), MustParse("02000000-0000-0000-0000-000000000000"), -1},
++		{"first byte greater", MustParse("02000000-0000-0000-0000-000000000000"), MustParse("01000000-0000-0000-0000-000000000000"), 1},
++		{"last byte less", MustParse("00000000-0000-0000-0000-000000000001"), MustParse("00000000-0000-0000-0000-000000000002"), -1},
++		{"last byte greater", MustParse("00000000-0000-0000-0000-000000000002"), MustParse("00000000-0000-0000-0000-000000000001"), 1},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := Compare(tt.a, tt.b); got != tt.want {
++				t.Errorf("Compare(%v, %v) = %d, want %d", tt.a, tt.b, got, tt.want)
++			}
++			if got := Compare(tt.b, tt.a); got != -tt.want {
++				t.Errorf("Compare(%v, %v) = %d, want %d", tt.b, tt.a, got, -tt.want)
++			}
++		})
++	}
++}
++
++func TestCompareFull16BytesAndBoundaries(t *testing.T) {
++	// v1 and v7 UUIDs that differ only at the version nibble (byte 6).
++	v1 := MustParse("00000000-0000-1000-8000-000000000000")
++	v7 := MustParse("00000000-0000-7000-8000-000000000000")
++
++	for _, tt := range []struct {
++		name string
++		a, b UUID
++		want int
++	}{
++		{
++			// The first differing byte decides the result, even though every
++			// later byte of the smaller UUID is larger.
++			name: "first differing byte decides despite larger tail",
++			a:    MustParse("01ffffffffffffffffffffffffffffff"),
++			b:    MustParse("02000000000000000000000000000000"),
++			want: -1,
++		},
++		{
++			// The 16th byte participates when the first 15 bytes are equal.
++			name: "last byte participates with equal prefix",
++			a:    MustParse("fffffffffffffffffffffffffffffffe"),
++			b:    MustParse("ffffffffffffffffffffffffffffffff"),
++			want: -1,
++		},
++		{
++			// Bytes are compared as unsigned values: 0x80 > 0x7f even though
++			// 0x80 has its sign bit set.
++			name: "unsigned 0x80 greater than 0x7f",
++			a:    MustParse("80000000000000000000000000000000"),
++			b:    MustParse("7fffffffffffffffffffffffffffffff"),
++			want: 1,
++		},
++		{
++			name: "unsigned 0x80 greater than 0x01",
++			a:    MustParse("80000000000000000000000000000000"),
++			b:    MustParse("01000000000000000000000000000000"),
++			want: 1,
++		},
++		{
++			// The version nibble is just another byte (0x10 < 0x70), not a
++			// version-number or timestamp ordering.
++			name: "version nibble compared as raw byte",
++			a:    v1,
++			b:    v7,
++			want: -1,
++		},
++		{
++			// A v7 UUID with a smaller leading byte sorts before a v1 UUID with
++			// a larger leading byte: comparison is byte order, not version.
++			name: "byte order not version number",
++			a:    MustParse("10000000-0000-7000-8000-000000000000"),
++			b:    MustParse("20000000-0000-1000-8000-000000000000"),
++			want: -1,
++		},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := Compare(tt.a, tt.b); got != tt.want {
++				t.Errorf("Compare(%v, %v) = %d, want %d", tt.a, tt.b, got, tt.want)
++			}
++			if got := Compare(tt.b, tt.a); got != -tt.want {
++				t.Errorf("Compare(%v, %v) = %d, want %d", tt.b, tt.a, got, -tt.want)
++			}
++		})
++	}
++}
++
++func TestCompareSortingComparator(t *testing.T) {
++	// A mix of UUIDs spanning low, high and sign-bit-set leading bytes, plus a
++	// near-duplicate pair differing only in the last byte, to exercise the
++	// comparator properties on realistic sort inputs.
++	uuids := []UUID{
++		MustParse("ffffffff-ffff-ffff-ffff-ffffffffffff"),
++		MustParse("00000000-0000-0000-0000-000000000000"),
++		MustParse("80000000-0000-0000-0000-000000000000"),
++		MustParse("7fffffff-ffff-ffff-ffff-ffffffffffff"),
++		MustParse("f47ac10b-58cc-0372-8567-0e02b2c3d479"),
++		MustParse("f47ac10b-58cc-0372-8567-0e02b2c3d478"),
++	}
++
++	// Antisymmetry and reflexivity across all ordered pairs.
++	for i, a := range uuids {
++		if got := Compare(a, a); got != 0 {
++			t.Errorf("Compare(%v, %v) = %d, want 0", a, a, got)
++		}
++		for j, b := range uuids {
++			if ab, ba := Compare(a, b), Compare(b, a); ab != -ba {
++				t.Errorf("antisymmetry violated for (%d,%d): Compare(%v,%v)=%d, Compare(%v,%v)=%d",
++					i, j, a, b, ab, b, a, ba)
++			}
++		}
++	}
++
++	// Transitivity across all triples: Compare(a,b) <= 0 and Compare(b,c) <= 0
++	// must imply Compare(a,c) <= 0.
++	for i, a := range uuids {
++		for j, b := range uuids {
++			if Compare(a, b) > 0 {
++				continue
++			}
++			for k, c := range uuids {
++				if Compare(b, c) > 0 {
++					continue
++				}
++				if got := Compare(a, c); got > 0 {
++					t.Errorf("transitivity violated for (%d,%d,%d): Compare(%v,%v)<=0 and Compare(%v,%v)<=0 but Compare(%v,%v)=%d",
++						i, j, k, a, b, b, c, a, c, got)
++				}
++			}
++		}
++	}
++
++	// Snapshot the values and String() representations before any mutation.
++	before := make([]UUID, len(uuids))
++	copy(before, uuids)
++	beforeStrings := make(map[string]bool, len(uuids))
++	for _, u := range uuids {
++		beforeStrings[u.String()] = true
++	}
++
++	// Sort using Compare as the comparator.
++	sort.Slice(uuids, func(i, j int) bool { return Compare(uuids[i], uuids[j]) < 0 })
++
++	// The slice must now be in ascending order.
++	for i := 1; i < len(uuids); i++ {
++		if Compare(uuids[i-1], uuids[i]) > 0 {
++			t.Errorf("slice not sorted ascending at index %d: %v > %v", i, uuids[i-1], uuids[i])
++		}
++	}
++
++	// Values must be unchanged (as a multiset) and each String() representation
++	// must remain one of the pre-sort representations.
++	sort.Slice(before, func(i, j int) bool { return Compare(before[i], before[j]) < 0 })
++	for i := range uuids {
++		if uuids[i] != before[i] {
++			t.Errorf("UUID value changed at index %d: got %v, want %v", i, uuids[i], before[i])
++		}
++		if !beforeStrings[uuids[i].String()] {
++			t.Errorf("String() representation changed for %v: %q not in pre-sort set", uuids[i], uuids[i].String())
++		}
++	}
++}
+===== scope.json =====
+{
+  "schema_version": "dev_flow.worktree.scope/v1",
+  "recorded_at": "2026-11-27T16:34:20Z",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/google-uuid-compare-multi/code_traex/repeat-2/workspace",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/google-uuid-compare-multi/code_traex/repeat-2/workspace",
+  "worktree_root": ".",
+  "source": {
+    "paths": [
+      "dce.go",
+      "doc.go",
+      "hash.go",
+      "marshal.go",
+      "node.go",
+      "node_js.go",
+      "node_net.go",
+      "null.go",
+      "sql.go",
+      "time.go",
+      "util.go",
+      "uuid.go",
+      "version1.go",
+      "version4.go",
+      "version6.go",
+      "version7.go",
+      "go.mod"
+    ],
+    "exclude": []
+  },
+  "test": {
+    "paths": [
+      "json_test.go",
+      "null_test.go",
+      "seq_test.go",
+      "sql_test.go",
+      "util_test.go",
+      "uuid_test.go"
+    ],
+    "exclude": []
+  },
+  "review": {
+    "paths": [
+      "."
+    ],
+    "exclude": [
+      "artifacts",
+      ".dev_sim_data",
+      ".trae",
+      ".claude",
+      ".codex",
+      ".code_flow"
+    ]
+  },
+  "notes": "Go module github.com/google/uuid at business root. source = non-test .go build inputs + go.mod; test = *_test.go UT code; review = business root '.' excluding runner/tooling dirs (.trae/.claude/.codex/.code_flow), runtime state (.dev_sim_data) and outputs (artifacts). .git is auto-skipped by dev_sim snapshot. 2026-11-27T16:48Z: added util_test.go (new Compare UT) to test paths; source and review sets unchanged."
+}
+===== baseline.json (head) =====
+{
+  "schema_version": "dev_flow.worktree.baseline/v1",
+  "recorded_at": "2026-11-27T16:34:20Z",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/google-uuid-compare-multi/code_traex/repeat-2/workspace",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "review_snapshot": "84921a380022e183aff646a870670709fb659aeabde186891783e73868808ff8",
+  "command": "dev_sim snapshot . --project-root <business_root> --exclude artifacts --exclude .dev_sim_data --exclude .trae --exclude .claude --exclude .codex --exclude .code_flow --manifest --json",
+  "raw": {
+    "version": 1,
+    "algorithm": "sha256",
+    "snapshot_id": "84921a380022e183aff646a870670709fb659aeabde186891783e73868808ff8",
+    "entry_count": 31,
+    "manifest": [
+      {"path": ".github/CODEOWNERS", "type": "file", "sha256": "decd4bcb186b10c7c372ec8802ea7051d8821b52c49018576957a9083c65d4a8"},
+      {"path": ".github/release-please.yml", "type": "file", "sha256": "47dc24c37e2e40c6b43da7e2509160e08ec2ed8dc90b28cb28ba2c9472a59c95"},
+      {"path": ".github/workflows/apidiff.yaml", "type": "file", "sha256": "0667f5debb9002ed795216e35e6e2dfdd052fbda292b098b4970eb94f1241998"},
+      {"path": ".github/workflows/tests.yaml", "type": "file", "sha256": "8e746116acab51c1eb3b6e56aeef058d48b1f8ecf4b8b724084b0f09afa61a67"},
+      {"path": "CHANGELOG.md", "type": "file", "sha256": "e4edc025a0776ce0c480c6eeddbe55d2dbc94694065b19b367bb3e24b4c0e1f0"},
+      {"path": "CONTRIBUTING.md", "type": "file", "sha256": "c1e068afdc267d5cd61688fdcd16ba53b9ee2cde273053ab2991e95cbf419497"},
+      {"path": "CONTRIBUTORS", "type": "file", "sha256": "d69e90a1901a669b3cc34dc07e99d60c8627d73c88dd374de488fec4fefd7118"},
+      {"path": "LICENSE", "type": "file", "sha256": "0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d"},
+      {"path": "README.md", "type": "file", "sha256": "e9e3d6031bda6a59d6e3a49fd29ded6291100803a19424a459acf2021cfd19dd"},
+      {"path": "dce.go", "type": "file", "sha25

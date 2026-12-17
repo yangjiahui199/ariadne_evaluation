@@ -1,0 +1,111 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..6916c25 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,12 @@
++Unreleased
++==========
++
++* Evict the parser cache in FIFO order: when the cache exceeds its maximum
++  size (512 entries by default), exactly one entry — the oldest inserted —
++  is removed. Cache hits no longer change eviction order, and eviction is
++  safe under concurrent parsing.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..601cb60 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -489,8 +487,14 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
++        # Evict a single entry to keep the cache bounded at _MAX_SIZE.
++        # Delete the oldest inserted key (insertion order, i.e. FIFO) so a
++        # cache hit never reorders entries. ``pop`` with a default avoids a
++        # KeyError when a concurrent parser has already evicted the same
++        # oldest entry; eviction is only an optimization and must never let
++        # an exception escape parse().
+         oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        self._CACHE.pop(oldest_key, None)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..e9caf2f 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -348,6 +348,60 @@ class TestParserCaching(unittest.TestCase):
+ 
+         self.assertEqual(errors, [])
+ 
++    def test_cache_is_bounded_at_max_size(self):
++        # The class-level cache keeps its default bound of 512 entries and
++        # never grows past it, even when far more expressions are parsed.
++        self.assertEqual(parser.Parser._MAX_SIZE, 512)
++        parser.Parser.purge()
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE + 100):
++            p.parse('bounded%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
++    def test_cache_evicts_oldest_entry_in_fifo_order(self):
++        # When the cache overflows, exactly one entry is evicted: the oldest
++        # inserted one (FIFO), never a random or bulk subset.
++        original_max_size = parser.Parser._MAX_SIZE
++        try:
++            parser.Parser._MAX_SIZE = 3
++            parser.Parser.purge()
++            p = parser.Parser()
++            for expression in ['a', 'b', 'c']:
++                p.parse(expression)
++            self.assertEqual(list(parser.Parser._CACHE), ['a', 'b', 'c'])
++            # Inserting a fourth entry evicts only 'a', the oldest entry.
++            p.parse('d')
++            self.assertEqual(list(parser.Parser._CACHE), ['b', 'c', 'd'])
++            # The next eviction is 'b', confirming strict insertion order.
++            p.parse('e')
++            self.assertEqual(list(parser.Parser._CACHE), ['c', 'd', 'e'])
++        finally:
++            parser.Parser._MAX_SIZE = original_max_size
++            parser.Parser.purge()
++
++    def test_cache_hit_does_not_reorder_entries(self):
++        # A cache hit returns the cached result without moving the entry in
++        # eviction order (pure FIFO, not LRU).
++        original_max_size = parser.Parser._MAX_SIZE
++        try:
++            parser.Parser._MAX_SIZE = 3
++            parser.Parser.purge()
++            p = parser.Parser()
++            for expression in ['a', 'b', 'c']:
++                p.parse(expression)
++            # Hit the oldest and middle entries repeatedly; order is unchanged.
++            p.parse('a')
++            p.parse('a')
++            p.parse('b')
++            self.assertEqual(list(parser.Parser._CACHE), ['a', 'b', 'c'])
++            # 'a' is still the next entry evicted, proving the hit did not
++            # make it "recent" (which would be LRU behavior).
++            p.parse('d')
++            self.assertEqual(list(parser.Parser._CACHE), ['b', 'c', 'd'])
++        finally:
++            parser.Parser._MAX_SIZE = original_max_size
++            parser.Parser.purge()
++
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):

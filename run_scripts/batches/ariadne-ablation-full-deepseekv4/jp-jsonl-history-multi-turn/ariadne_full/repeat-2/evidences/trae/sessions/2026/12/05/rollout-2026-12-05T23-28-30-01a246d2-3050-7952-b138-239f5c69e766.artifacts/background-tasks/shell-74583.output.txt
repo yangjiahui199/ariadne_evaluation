@@ -1,0 +1,154 @@
+=== unit-test 0006 report.md ===
+# unit_test 报告（attempt 0006 · 本地核验与重新验证轮）
+
+- Node：`dev_flow_ablation/ci_test`
+- 计划：`artifacts/dev-flow/requirement-plans/plan.json`
+- 结论：**passed**（`go test ./...` 与 `go test -coverprofile=coverage.out ./...` 退出码均为 0）
+
+## 实测覆盖率（无额外阈值）
+
+- `go test -coverprofile=coverage.out ./...` → **55.3% of statements**（总语句覆盖率，本轮无额外阈值要求）
+- `go tool cover -func=coverage.out` 总行：`total: (statements) 55.3%`
+
+| 函数 | 覆盖率 |
+| --- | --- |
+| errMsgTo | 100.0% |
+| validateOnError | 100.0% |
+| validateLegacyJSONLFlags | 100.0% |
+| validateMaxRecordBytes | 100.0% |
+| validateJSONLUsage | 100.0% |
+| runJSONLFrom | 100.0% |
+| processJSONL | 81.5% |
+| readRecordLine | 100.0% |
+| appendBounded | 100.0% |
+| trimLineTerminator | 100.0% |
+| decodeLine | 100.0% |
+| writeResult | 85.7% |
+| compileExpression | 75.0% |
+| main / runMainAndExit / errMsg / getExpression / runMain / runJSON / runJSONL | 0.0%（CLI 集成路径，由 bats + JMESPath compliance 覆盖） |
+
+## 命令与退出码（本轮真实输出）
+
+| 命令 | 退出码 | 输出摘要 |
+| --- | --- | --- |
+| `go test ./...` | 0 | `ok github.com/jmespath/jp 3.031s` |
+| `go test -coverprofile=coverage.out ./...` | 0 | `ok github.com/jmespath/jp 2.879s coverage: 55.3% of statements` |
+| `go vet ./...` | 0 | 无告警 |
+| `make test` | 0 | 40 bats 用例（29 jsonl + 11 search，1 项既有 skip）全过 + JMESPath compliance `OK` |
+
+原始日志：`raw/go_test.log`、`raw/go_test_cover.log`；覆盖率：`coverage.out`、`raw/cover_func.txt`。
+
+## 语义逐项核验（对真实实现 jp.go + 真实二进制）
+
+### 1. --jsonl 基础能力（REQ-01..REQ-09）
+
+- **stdin / -f/--filename 逐行读取**（REQ-02）：`printf '{"a":1}\nnull\n{"b":2}\n' | jp --jsonl @` 与 `-f` 均按序输出，退出 0。
+- **按输入顺序紧凑输出、含 null**（REQ-03/REQ-04）：`{"a":1}\nnull\n{"b":2}` 顺序保持，null 行输出 `null`。
+- **空白行跳过但计入物理行号**（REQ-05）：`{"a":1}\n\nnot-json\n` 首行输出后，第 3 行报 `(line 3)`、退出 2。
+- **LF/CRLF/末行无换行**（REQ-06）：三种输入均按序正确输出、退出 0。
+- **空输入无输出且退出 0**（REQ-07）：`printf '' | jp --jsonl @` 无输出、退出 0。
+- **JMESPath 表达式只编译一次并复用**（REQ-08）：`runJSONLFrom` 在 `processJSONL` 循环外 `compileExpression` 一次；`TestJSONLInvalidExpressionFailsBeforeReading` 证明非法表达式在读取前失败（countingReader.reads==0）。
+- **stdin 流式即时输出**（REQ-09）：`writeResult` 逐记录写并 flush；子进程实测写入首条后（stdin 仍开启）即读到 `{"a":1}\n`，随后写第二条并关闭 stdin，读到 `{"a":2}\n`、退出 0。
+
+### 2. --on-error=stop|skip（REQ-15..REQ-19）
+
+- 默认 `stop`、非法取值退出 1：`--on-error=foo` → `Invalid --on-error value "foo"` 退出 1。
+- 记录级错误按物理行号报 stderr：
+  - 坏 JSON：`(line N)`；
+  - 同一行多个 JSON 值：`multiple JSON values on one line (line 1)`、退出 2；
+  - 尾随垃圾：`trailing data after JSON value (line 1)`、退出 2；
+  - 求值错误：`Error evaluating JMESPath expression: ... (line N)`、退出 2；
+  - 超长记录（第 5 类，见 `--max-record-bytes`）：`Record exceeds maximum size of N bytes (line N)`、退出 2。
+  > 注：任务文本描述为「四类记录级错误」，而累计需求/README 共列五类（坏 JSON、多 JSON 值、尾随垃圾、求值错误、超长记录）。实现按五类全部上报物理行号，覆盖不缺失。
+- **stop 首错退出 2**：默认 stop 遇首错即停止、保留已输出。
+- **skip 跳过但任一错误最终退出 2**：`--on-error=skip` 下 `{"a":1}\nnot-json\n{"a":3}\n` 输出 1、3 两条、报 `line 2`、退出 2；全有效记录退出 0。
+- **流读写错误退出 3**：`TestJSONLStreamReadErrorExitsThree` / `TestJSONLStreamWriteErrorExitsThree` / `TestJSONLFlushErrorExitsThree` 均退出 3。
+
+### 3. --max-record-bytes=N（REQ-20..REQ-22）
+
+- 默认 1048576：实测 N=1048576 允许（退出 0）、N+1=1048577 报 `Record exceeds maximum size of 1048576 bytes (line 1)` 退出 2。
+- 允许 1..67108864：`0` 与 `67108865` 均 `Invalid --max-record-bytes value` 退出 1。
+- 按原始字节且不含 LF/CRLF：`"abc"\r\n` 在 max=5 允许、max=4 报错（CRLF 不计）。
+- 长度 N 允许、N+1 记录错误：`TestJSONLMaxRecordBytesBoundary` 覆盖 1/5/多字节边界。
+- 空白行先查长度：`1\n   \n2\n` max=3 允许（空白行跳过）、max=2 报 `line 2` 退出 2。
+- 超长行不整条累积：`TestReadRecordLineDoesNotAccumulateOverlongRecord`（100000 字节记录 max=10 仅保留 11 字节，下一条仍可读）。
+- 非法 N 或旧模式显式传参退出 1：`--max-record-bytes=0/67108865/abc` 与旧模式 `--max-record-bytes=...` / `--on-error=...` 均退出 1。
+
+### 4. 表达式入口（REQ-32..REQ-38）
+
+- 位置表达式与 `-e/--expr-file` 分别可用（REQ-32/33）：`jp --jsonl foo` 与 `jp --jsonl -e <file>` 均正确输出、退出 0。
+- 双入口冲突退出 1（REQ-34）：`--jsonl -e <file> foo` → `Cannot specify both a positional expression and --expr-file`、退出 1、无输出。
+- 表达式语法错误退出 1（REQ-35）：`--jsonl 'foo['` → `SyntaxError ...` 退出 1、无输出。
+- `--ast` 与 `--jsonl` 组合退出 1（REQ-36）：`--jsonl --ast foo` → `--ast is not valid with --jsonl` 退出 1。
+- 实际开启的 `--unquoted` 与 `--jsonl` 组合退出 1（REQ-37）：`-u` 与 `JP_UNQUOTED=true` 两种使能均退出 1；`--unquoted=false` 不算开启、退出 0 且输出紧凑 JSON。
+- 旧 CLI 非 `--jsonl` 行为不变（REQ-38）：`search.bats` 11 项（1 skip）全过；`-u`、`--ast`、`-e` 优先级均与基线一致。
+
+### 5. 真实子进程回归（REQ-26..REQ-31）
+
+- `TestJSONLEndToEndStreamsBeforeStdinClose`：写首条记录后保持 stdin 开启即可读到首行完整输出，随后写第二条、关 stdin，退出 0。
+- `TestJSONLEndToEndSkipOverlongLineRecovers`：`--on-error=skip --max-record-bytes=5` 下输入 `1\n\n"abcdef"\n2\n`，输出 `1\n2\n`、stderr `line 3`、退出 2。
+- 子进程测试自带 5s/15s 超时、`t.TempDir` 准备程序、`finish`/`Cleanup` 回收，无泄漏。
+
+## 本轮发现的唯一实现偏差（记录、不修改）
+
+**旧模式编译顺序变化（边界场景）**：`runJSON` 现改为「先 `compileExpression` 再读取输入」。标准旧模式路径不受影响（有效表达式+非法输入仍退出 2；非法表达式+有效输入仍退出 1、`--ast`/`-u`/`-e` 优先级不变），但「非法表达式 + 非法 JSON 输入」这一组合的退出码由基线 2（先读输入报解析错误）变为 1（先编译报语法错误）。该变化在 `implementation.json` 的 REQ-35 映射中已注明为有意为之（与 `--jsonl` 保持一致、读取前报错）。实测确认：`printf 'not-json' | jp 'bax[expre]ssion'` 现退出 1（基线为 2）。属极窄边界语义变化，不影响任何既有测试与需求验收点；按要求仅记录报告、不在本 Node 修改实现。
+
+## 完整业务改动范围（本轮累计涉及文件）
+
+| 文件 | 类型 | 变更 |
+| --- | --- | --- |
+| `jp.go` | 源码 | 新增 `--jsonl`/`--on-error`/`--max-record-bytes` 及 `compileExpression`/`processJSONL`/`readRecordLine`/`appendBounded`/`trimLineTerminator`/`decodeLine`/`writeResult` 等实现 |
+| `jp_test.go` | 测试（新增） | JSONL/on-error/max-record-bytes/表达式入口/端到端子进程回归单测 |
+| `test/cases/jsonl.bats` | 测试（新增） | 29 个 bats CLI 用例 |
+| `README.md` | 文档 | 新增 JSONL Mode 章节与退出码说明 |
+
+`test/cases/search.bats`、`test/compliance/*`、`go.mod`、`go.sum` 未改动（sha256 与基线一致）；`coverage.out` 与 `artifacts/` 为生成产物。
+
+=== rule-review 0005 report.md (head) ===
+# rule_review 报告（attempt 0005）
+
+- Node：`dev_flow_ablation/ci_test`
+- 计划：`artifacts/dev-flow/requirement-plans/plan.json`（`jp-jsonl-mode`，本轮为 `--jsonl` 表达式入口与用法错误校验增量 REQ-32..REQ-40）
+- 实现：`artifacts/dev-flow/implementations/implementation.json`
+- 结论：**passed**（本轮任务范围内对当前代码的规则 review 全部通过）
+
+## 快照
+
+| 项 | 值 |
+| --- | --- |
+| baseline_snapshot | `2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b` |
+| review_snapshot | `9abd8db5d018c9fef9c6668300fe6baf023acfbdbd02e1b50c30820367d00b0b` |
+| source_snapshot | `cb999c2184d567d9dfcac8faf96684f5126efe61649bfdf0183fdb878a4e73bc` |
+| test_snapshot | `31dc1d3a0c40f12efd76e2226f1ec8d29c43f9c3e9fb9172198537e9cba277e6` |
+| 生成时间（本节点） | `2026-12-05T15:06:54Z` |
+
+三组快照均使用 `dev_sim snapshot --json` 按 `artifacts/dev-flow/worktree/scope.json` 的范围实时计算（source `cb999c21…`、test `31dc1d3a…`、review `9abd8db5…`），与当前工作区文件内容一致。
+
+## 范围核对（CON-01 / 允许目录）
+
+`git status --short` 与 review manifest 比对基线 manifest 后，业务改动仅涉及：
+
+1. `jp.go`（修改）
+2. `jp_test.go`（新增，含本轮表达式入口/用法错误回归测试与端到端子进程测试）
+3. `test/cases/jsonl.bats`（新增，含 29 项 jsonl CLI 用例）
+4. `README.md`（修改，新增 `--jsonl` 说明段落）
+
+其余未跟踪项（`.ariadne/`、`.claude/`、`.codex/`、`.trae/`、`artifacts/`、`coverage.out`、`jp` 二进制）均为工具链、产物或生成物，属 review 范围排除项（`scope.json` review.exclude），不是业务变更。未发现对受保护路径、依赖锁（`go.mod`/`go.sum`）、构建脚本（`Makefile`、`scripts/*`）或其它业务文件的改动。
+
+## 基线差异核对
+
+review manifest（entry_count 41 → 43）较基线的差异为：
+
+- `jp.go`：内容变化
+- `jp_test.go`：新增
+- `test/cases/jsonl.bats`：新增
+- `README.md`：内容变化
+
+其余文件 sha256 均与基线一致（含 `test/cases/search.bats`（`f58b3b8a…` 与基线一致）、`test/compliance/*`、`Makefile`、`go.mod`、`go.sum`、`scripts/*`、`.github/*`），无删除、无改名、无越界新增。
+
+## 表达式入口与用法错误校验核对（REQ-32..REQ-38 / CON-12）
+
+- `validateJSONLUsage` 仅在 `--jsonl` 分支（`runMain` 的 `if jsonl`）调用；旧模式走 `else if validateLegacyJSONLFlags`，互斥校验不作用于旧模式。
+- `--ast`、`c.Bool("unquoted")` 为 true、以及 `expr-file != "" && len(args) > 0` 三种组合分别向 stderr 报用法错误并返回 1。
+- `c.Bool("unquoted")` 由 urfave/cli 依据 flag 或 `JP_UNQUOTED` 环境变量求值，`--unquoted=false` 时返回 false，不触发错误（REQ-37）。
+- `getExpression` 抽取不改语义：`-e/--expr-file` 非空优先读文件，否则取 `c.Args()[0]`，无参数报 `Must provide at least o

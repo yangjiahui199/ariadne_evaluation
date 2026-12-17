@@ -1,0 +1,41 @@
+# Unit Test — attempt 0007（第 1 轮，编译前）
+
+## 结论
+
+**passed**：以隔离依赖（pytest 9.2.0，满足 `pytest>=8,<10`）运行 `PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/test_regexlexer.py`，退出码 **0**，结果 **8 passed**；三个 Kotlin 回归（匿名 companion、命名 companion、后续声明）均被收集并执行，无 skip/xfail、无断言放松、无真实外部服务。真实覆盖率：pygments 全包 line/statement 5.56%，变更文件 `pygments/lexers/jvm.py` 89.55%（180/201 statements）。
+
+## 命令与结果
+
+```bash
+PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/test_regexlexer.py
+```
+
+- 退出码：`0`
+- 结果：`8 passed`（8 passed in 0.11s）
+- 隔离依赖目录（`$test_deps`，`mktemp -d` 创建）：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/pygments-kotlin-companion-multi/ariadne_traex/repeat-1/.runtime/tmp/tmp.j4gnFUTN8g`
+- pytest 版本：`9.2.0`（`pytest>=8,<10`，通过 `pip install --target "$test_deps"` 安装）
+- 注入方式：`PYTHONPATH=".:$test_deps"`，`.`（工作区根）优先，确保实际执行工作区内的 `pygments/lexers/jvm.py` 与 `tests/test_regexlexer.py`
+
+## 回归收集与执行核对
+
+`pytest -v -rA` 实测收集 8 项，8 项全部 PASSED，无 SKIPPED / XFAILED：
+
+| 回归 | 断言 | 结果 |
+| --- | --- | --- |
+| `test_kotlin_anonymous_companion` | `{` → `Punctuation`；`val` → `Keyword.Declaration`（未被误分类为 `Name.Class`） | PASSED |
+| `test_kotlin_named_companion_and_class_names` | `Greeter`/`Foo`/`Address` → `Name.Class`；`{ } ( ) , :` → `Punctuation`；拼接 == 源文本 | PASSED |
+| `test_kotlin_next_class_after_anonymous_companion` | `class` → `Keyword.Declaration`、`Address` → `Name.Class` 不被污染；拼接 == 源文本 | PASSED |
+
+## 断言与外部服务核对
+
+- 断言均为精确 `is` 类型断言与 token 拼接完整源文本断言，无放宽、无删除旧用例。
+- 无 `@pytest.mark.skip` / `xfail`；测试全程本地执行，未访问真实外部服务。
+
+## 覆盖率（真实报告，无阈值）
+
+| 口径 | 值 |
+| --- | --- |
+| pygments 全包 line/statement | 5.5618%（888 / 15966 statements） |
+| `pygments/lexers/jvm.py` | 89.5522%（180 / 201 statements） |
+
+阈值未指定，报告真实覆盖率，不编造达标；详见 `coverage.json`、`coverage-scope.md`。

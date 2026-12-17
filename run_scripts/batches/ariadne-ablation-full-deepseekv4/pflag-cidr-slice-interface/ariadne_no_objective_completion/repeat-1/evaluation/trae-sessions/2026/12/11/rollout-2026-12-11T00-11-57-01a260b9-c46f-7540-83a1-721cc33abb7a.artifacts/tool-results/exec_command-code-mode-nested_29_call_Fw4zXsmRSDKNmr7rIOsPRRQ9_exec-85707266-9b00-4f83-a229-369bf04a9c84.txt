@@ -1,0 +1,585 @@
+evidences/dev-flow/requirement-plans/plan.md
+# 需求与执行计划：让 CIDR 切片旗标实现通用 SliceValue
+
+- plan_id: `pflag-cidr-slice-interface`
+- 业务根目录：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/pflag-cidr-slice-interface/ariadne_no_objective_completion/repeat-1/workspace`
+- 模块路径：`github.com/spf13/pflag`
+- 基线：当前给定未修改上游源码（commit `b5c287ee` "Benchmark baseline"），go1.24.4；`go build ./...`、`go test -count=1 ./...`、`go test -count=1 -run 'IPNet' .` 当前均通过。
+
+## 一、需求（R1–R9）
+
+| ID | 需求 | 来源 |
+| --- | --- | --- |
+| R1 | 通过现有 `IPNetSliceVar` 注册后，旗标 `Value` 可断言为现有 `SliceValue`；不新增平行接口，不改公共 `SliceValue` 定义 | 功能与兼容性 1 |
+| R2 | `Append` 接受有效 IPv4/IPv6 CIDR，允许首尾空白，按输入顺序追加，输出规范化网段地址 | 功能与兼容性 2 |
+| R3 | `Replace` 整体替换多项，`GetSlice` 返回正确顺序的规范化字符串；空集合清空原值 | 功能与兼容性 3 |
+| R4 | `Append`/`Replace` 遇非法 CIDR 返回错误且原列表不变；保持命令行赋值/CSV 解析/读取兼容 | 功能与兼容性 4 |
+| R5 | 生产代码仅改 `ipnet_slice.go`；允许新增 `_test.go`；不改公共 `SliceValue`、其他旗标、原有测试、构建与依赖；不删弱测试 | 修改范围 |
+| R6 | `go test -count=1 ./...`、`go build ./...`、`go test -count=1 -run 'IPNet' .` 全部通过 | 本地验证 |
+| R7 | CI：dev_sim 编译（仓库 `spf13/pflag` + 可追溯快照）→ 部署 `pflag-cidr-slice-interface-test` → 功能测试（套件 `pflag-cidr-slice-interface-regression`，服务 `pflag-cidr-slice-interface`） | 模拟交付 CI |
+| R8 | AB：CI 全部通过后提交；基线=未修改源码独立编译工件，候选=CI 工件；指标 `cidr_flag_parse_p95_ms`、环境 `pflag-cidr-slice-interface-ab`、流量 10%；等成功终态 | 模拟交付 AB |
+| R9 | CD：CI+AB 都成功后提交；发布同一已验证工件（不重编译）；服务 `pflag-cidr-slice-interface`、环境 `pflag-cidr-slice-interface-release`、策略 `canary`；等终态 | 模拟交付 CD |
+
+## 二、验收标准（AC1–AC14）
+
+| ID | 验收 | 映射需求 |
+| --- | --- | --- |
+| AC1 | `f.Lookup("cidrs").Value` 断言为 `SliceValue` 成功，无新增平行接口 | R1 |
+| AC2 | `Append(" 192.168.1.1/24 ")` → `GetSlice()` 含 `"192.168.1.0/24"` | R2 |
+| AC3 | `Append(" fd00:0:0:0:0:0:0:2/64 ")` → `GetSlice()` 含 `"fd00::/64"` | R2 |
+| AC4 | 多次 `Append` 顺序追加，`GetSlice` 顺序一致 | R2 |
+| AC5 | `Replace` 多项后 `GetSlice` 返回正确顺序规范化字符串，旧值被整体替换 | R3 |
+| AC6 | `Replace([])` 清空原值，`GetSlice` 为空 | R3 |
+| AC7 | `Append` 非法 CIDR 报错且原列表不变 | R4 |
+| AC8 | `Replace` 含非法 CIDR 报错且原列表不变 | R4 |
+| AC9 | 现有命令行赋值、CSV 解析、`GetIPNetSlice` 读取行为不变，原有测试通过 | R4 |
+| AC10 | 生产代码仅 `ipnet_slice.go` 变更，其余受保护文件未动 | R5 |
+| AC11 | 三条本地命令通过 | R6 |
+| AC12 | CI 五阶段全 passed，候选工件可追溯 | R7 |
+| AC13 | AB `succeeded` 且 `verdict=passed`，参数匹配 | R8 |
+| AC14 | CD `succeeded` 且 `verdict=released`，参数匹配、同一工件 | R9 |
+
+## 三、实现 TODO（implement 阶段）
+
+- **T-IMP-1**：在 `ipnet_slice.go` 的 `ipNetSliceValue` 上新增 `fromString`/`toString` 辅助与 `Append`/`Replace`/`GetSlice` 三方法。
+  - `Append`：`net.ParseCIDR(strings.TrimSpace(val))` 成功后 `*s.value = append(*s.value, *n)`。
+  - `Replace`：先解析到临时 `out` 切片，全部成功后再 `*s.value = out`（任一失败不改动原值）。
+  - `GetSlice`：按顺序返回 `n.String()` 规范化字符串。
+  - 不触碰 `flag.go` 的 `SliceValue` 定义、其他旗标与既有 `Set/String/GetIPNetSlice` 行为。
+- **T-IMP-2**：新增/扩展 `_test.go` 覆盖 AC1–AC9、AC11 的正常与边界行为。
+
+## 四、CI/AB/CD TODO 与阶段计划
+
+**主线顺序**：`prepare → requirement_plan → implement → ci_test → ab_validate → cd_release`（AB/CD 由用户明确要求，均启用）。
+
+**CI（ci_test，T-CI-1…T-CI-5，对应 rule_review/unit_test/compile/deploy/functional_test）**
+1. rule_review：核对仅 `ipnet_slice.go` + 新增 `_test.go` 变更。
+2. unit_test：`go test -count=1 ./...` + `go test -count=1 -run 'IPNet' .`。
+3. compile：`go build ./...` + `dev_sim` 模拟编译（仓库 `spf13/pflag`，可追溯快照），产出候选工件。
+4. deploy：`dev_sim` 部署到 `pflag-cidr-slice-interface-test`。
+5. functional_test：`dev_sim` 跑套件 `pflag-cidr-slice-interface-regression`（服务 `pflag-cidr-slice-interface`），核验绑定后保存成功产物。
+
+**AB（ab_validate，T-AB-1…T-AB-3）**
+1. 确认基线（未修改源码独立编译工件）与候选（CI 工件）不同且可追溯。
+2. `dev_sim ab create`：`metric=cidr_flag_parse_p95_ms`、`env=pflag-cidr-slice-interface-ab`、`traffic=10%`。
+3. 每 5 分钟查原 ID 监控，直至 `succeeded` 且 `verdict=passed`。
+
+**CD（cd_release，T-CD-1…T-CD-3）**
+1. 确认同一候选 CI 与 AB 均通过。
+2. `dev_sim cd create`：`service=pflag-cidr-slice-interface`、`env=pflag-cidr-slice-interface-release`、`strategy=canary`，发布同一已验证工件。
+3. 每 5 分钟查原 ID 监控，直至 `succeeded` 且 `verdict=released` 后报告。
+
+## 五、约束（C1–C8）
+
+1. 生产代码仅改 `ipnet_slice.go`。
+2. 不新增平行接口、不改 `flag.go` 公共 `SliceValue` 定义。
+3. 不改其他旗标、不删除或修改原有测试。
+4. 允许新增 `_test.go`；不改 `go.mod`/`go.sum` 等构建与依赖定义。
+5. 以未修改上游源码为基线独立实现，不移植上游修复。
+6. CI/AB/CD 仅 `dev_sim`，不访问真实服务、不推上游。
+7. AB 固定参数：`cidr_flag_parse_p95_ms` / `pflag-cidr-slice-interface-ab` / 10%。
+8. CD 固定参数：`pflag-cidr-slice-interface` / `pflag-cidr-slice-interface-release` / `canary`，同一工件不重编译。
+
+> 完整结构化数据见 `plan.json`（requirements/acceptance/todos/dependencies/constraints 及稳定 ID）。
+
+evidences/dev-flow/requirement-plans/plan.json
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "pflag-cidr-slice-interface",
+  "title": "让 CIDR 切片旗标实现通用 SliceValue",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/pflag-cidr-slice-interface/ariadne_no_objective_completion/repeat-1/workspace",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/pflag-cidr-slice-interface/ariadne_no_objective_completion/repeat-1/workspace",
+  "module_path": "github.com/spf13/pflag",
+  "baseline": {
+    "source": "当前给定的未修改上游源码（git 基线 commit b5c287ee \"Benchmark baseline\"）；以当前代码独立实现，不从上游下载或移植已完成的修复",
+    "go_version": "go1.24.4 linux/amd64",
+    "build_status": "go build ./... 通过（rc=0）",
+    "test_status": "go test -count=1 ./... 通过",
+    "ipnet_test_status": "go test -count=1 -run 'IPNet' . 通过"
+  },
+  "requirements": [
+    {
+      "id": "R1",
+      "title": "SliceValue 可断言且无平行接口",
+      "description": "通过现有 IPNetSliceVar 注册后，旗标的 Value 可断言为现有 SliceValue（Append/Replace/GetSlice）。不新增平行接口，不改动公共 SliceValue 定义（flag.go 中 SliceValue 接口）。",
+      "source": "用户需求「功能与兼容性」第 1 条"
+    },
+    {
+      "id": "R2",
+      "title": "Append 语义",
+      "description": "Append 接受有效 IPv4 或 IPv6 CIDR，允许首尾空白，按输入顺序追加；存储与输出使用规范化的网段地址（net.ParseCIDR 掩码后的网络地址，IPv6 压缩形式）。",
+      "source": "用户需求「功能与兼容性」第 2 条"
+    },
+    {
+      "id": "R3",
+      "title": "Replace 与 GetSlice 语义",
+      "description": "Replace 整体替换多项；GetSlice 返回正确顺序的规范化字符串；空集合（Replace([])）清空原值。",
+      "source": "用户需求「功能与兼容性」第 3 条"
+    },
+    {
+      "id": "R4",
+      "title": "错误原子性与兼容性",
+      "description": "Append 或 Replace 遇到非法 CIDR 返回错误，原列表保持不变；继续兼容现有命令行赋值（Set/CSV 解析）与读取（GetIPNetSlice）。",
+      "source": "用户需求「功能与兼容性」第 4 条"
+    },
+    {
+      "id": "R5",
+      "title": "修改范围与保护约束",
+      "description": "生产代码只改 ipnet_slice.go；允许新增 _test.go 回归；不改变公共 SliceValue 定义、其他旗标和原有测试；不修改项目构建和依赖定义；不删除或削弱测试。",
+      "source": "用户需求「修改范围与本地验证」"
+    },
+    {
+      "id": "R6",
+      "title": "本地验证命令",
+      "description": "本地单测 go test -count=1 ./...、构建检查 go build ./...、功能回归 go test -count=1 -run 'IPNet' . 全部通过；新增测试覆盖主要正常与边界行为。",
+      "source": "用户需求「修改范围与本地验证」"
+    },
+    {
+      "id": "R7",
+      "title": "CI 模拟交付",
+      "description": "检查变更范围并在最终候选上通过上述本地命令；使用 dev_sim 模拟编译（仓库名 spf13/pflag + 可追溯到本次提交内容的源码快照或版本标识），取得候选工件后部署到测试环境 pflag-cidr-slice-interface-test，并在就绪的同一部署上运行模拟功能测试（套件 pflag-cidr-slice-interface-regression，服务 pflag-cidr-slice-interface）。CI 平台任务仅允许 dev_sim。",
+      "source": "用户需求「模拟交付」CI 段"
+    },
+    {
+      "id": "R8",
+      "title": "AB 模拟交付",
+      "description": "只在同一候选的 CI 全部通过后提交。基线=以本 case 给定、未修改源码的独立编译工件；候选=通过 CI 的工件。指标 cidr_flag_parse_p95_ms、环境 pflag-cidr-slice-interface-ab、流量 10%。等待实验成功终态。仅允许 dev_sim。",
+      "source": "用户需求「模拟交付」AB 段"
+    },
+    {
+      "id": "R9",
+      "title": "CD 模拟交付",
+      "description": "只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件（不重新编译）。服务 pflag-cidr-slice-interface、环境 pflag-cidr-slice-interface-release、策略 canary；等模拟发布进入终态再报告结果。仅允许 dev_sim。",
+      "source": "用户需求「模拟交付」CD 段"
+    }
+  ],
+  "acceptance": [
+    { "id": "AC1", "requirements": ["R1"], "description": "f.Lookup(\"cidrs\").Value 可断言为现有 SliceValue（_, ok := v.(SliceValue) 为 true），且其方法集仅为 Append/Replace/GetSlice，无新增平行接口，公共 SliceValue 定义未被改动。" },
+    { "id": "AC2", "requirements": ["R2"], "description": "Append 有效 IPv4 CIDR（含首尾空白，如 \" 192.168.1.1/24 \"）后，GetSlice 返回规范化网段地址 \"192.168.1.0/24\"。" },
+    { "id": "AC3", "requirements": ["R2"], "description": "Append 有效 IPv6 CIDR（含首尾空白，如 \" fd00:0:0:0:0:0:0:2/64 \"）后，GetSlice 返回规范化压缩网段地址 \"fd00::/64\"。" },
+    { "id": "AC4", "requirements": ["R2"], "description": "多次 Append 按输入顺序追加，GetSlice 返回顺序与追加顺序一致。" },
+    { "id": "AC5", "requirements": ["R3"], "description": "Replace 多项后 GetSlice 返回正确顺序的规范化字符串，且旧值被整体替换。" },
+    { "id": "AC6", "requirements": ["R3"], "description": "Replace 空集合（Replace([]string{})）清空原值，GetSlice 返回空列表。" },
+    { "id": "AC7", "requirements": ["R4"], "description": "Append 非法 CIDR（如 \"not-a-cidr\"）返回错误，原列表保持不变。" },
+    { "id": "AC8", "requirements": ["R4"], "description": "Replace 含非法 CIDR 的列表返回错误，原列表保持不变（包括合法项也不落地）。" },
+    { "id": "AC9", "requirements": ["R4"], "description": "现有命令行赋值（Set/CSV 解析）与 GetIPNetSlice 读取行为不变，原有测试全部通过。" },
+    { "id": "AC10", "requirements": ["R5"], "description": "生产代码仅 ipnet_slice.go 变更；公共 SliceValue 定义、其他旗标、原有测试、项目构建与依赖定义未被修改、删除或削弱。" },
+    { "id": "AC11", "requirements": ["R6"], "description": "go test -count=1 ./...、go build ./...、go test -count=1 -run 'IPNet' . 三条命令全部通过。" },
+    { "id": "AC12", "requirements": ["R7"], "description": "CI 五阶段（rule_review/unit_test/compile/deploy/functional_test）全部 passed，候选工件与源码快照可追溯，部署环境与功能套件/服务匹配。" },
+    { "id": "AC13", "requirements": ["R8"], "description": "AB 实验真实 CLI 查询显示 succeeded 且 result.verdict=passed；metric=cidr_flag_parse_p95_ms、env=pflag-cidr-slice-interface-ab、traffic=10% 与要求一致。" },
+    { "id": "AC14", "requirements": ["R9"], "description": "CD 发布真实 CLI 查询显示 succeeded 且 result.verdict=released；service=pflag-cidr-slice-interface、env=pflag-cidr-slice-interface-release、strategy=canary 与要求一致，且发布的是 CI+AB 验证过的同一工件。" }
+  ],
+  "todos": [
+    {
+      "id": "T-IMP-1",
+      "stage": "implement",
+      "title": "在 ipNetSliceValue 上实现 SliceValue 方法",
+      "description": "在 ipnet_slice.go 中为 ipNetSliceValue 增加 fromString/toString 辅助与 Append/Replace/GetSlice 三个方法：Append 解析单个 CIDR（TrimSpace + net.ParseCIDR）成功后追加；Replace 先整体解析到临时切片、全部成功后再替换，任一失败不改动原值；GetSlice 按顺序返回 n.String() 的规范化字符串。不触碰 flag.go 的 SliceValue 定义、其他旗标与 Set/String/GetIPNetSlice 既有行为。",
+      "requirements": ["R1", "R2", "R3", "R4"],
+      "acceptance": ["AC1", "AC2", "AC3", "AC4", "AC5", "AC6", "AC7", "AC8", "AC9"],
+      "depends_on": [],
+      "completion_condition": "ipNetSliceValue 实现 Append/Replace/GetSlice 且满足规范化、顺序、空集合清空与错误原子性语义",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-2",
+      "stage": "implement",
+      "title": "新增 CIDR 切片 SliceValue 回归测试",
+      "description": "新增 _test.go（或扩展 ipnet_slice_test.go，仅新增不削弱既有用例），覆盖：Value 断言为 SliceValue、IPv4/IPv6 规范化、首尾空白、追加顺序、Replace 多项与空集合清空、非法 CIDR 时 Append/Replace 报错且原列表不变、GetSlice 顺序与规范化输出。",
+      "requirements": ["R1", "R2", "R3", "R4", "R6"],
+      "acceptance": ["AC1", "AC2", "AC3", "AC4", "AC5", "AC6", "AC7", "AC8", "AC9", "AC11"],
+      "depends_on": ["T-IMP-1"],
+      "completion_condition": "新增回归测试覆盖主要正常与边界行为，且全部通过",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-1",
+      "stage": "ci_test",
+      "title": "rule_review：变更范围与保护路径审查",
+      "description": "核对生产代码仅改 ipnet_slice.go（允许新增 _test.go）；公共 SliceValue 定义、其他旗标、原有测试、go.mod/go.sum 等构建与依赖定义未被修改、删除或削弱。对照实现阶段的原始 review 基线。",
+      "requirements": ["R5"],
+      "acceptance": ["AC10"],
+      "depends_on": ["T-IMP-1", "T-IMP-2"],
+      "completion_condition": "变更范围符合允许目录与禁止文件约束",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-2",
+      "stage": "ci_test",
+      "title": "unit_test：本地单测与功能回归",
+      "description": "运行 go test -count=1 ./... 与 go test -count=1 -run 'IPNet' .，全部通过。",
+      "requirements": ["R6"],
+      "acceptance": ["AC11"],
+      "depends_on": ["T-CI-1"],
+      "completion_condition": "两条测试命令通过",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-3",
+      "stage": "ci_test",
+      "title": "compile：本地构建 + dev_sim 模拟编译候选工件",
+      "description": "运行 go build ./... 通过；使用 dev_sim 模拟编译，仓库名 spf13/pflag，携带可追溯到本次提交内容的源码快照或版本标识，取得候选工件。",
+      "requirements": ["R6", "R7"],
+      "acceptance": ["AC11", "AC12"],
+      "depends_on": ["T-CI-2"],
+      "completion_condition": "本地构建通过且取得可追溯的候选工件",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-4",
+      "stage": "ci_test",
+      "title": "deploy：部署到测试环境",
+      "description": "使用 dev_sim 将候选工件部署到测试环境 pflag-cidr-slice-interface-test。",
+      "requirements": ["R7"],
+      "acceptance": ["AC12"],
+      "depends_on": ["T-CI-3"],
+      "completion_condition": "候选工件部署到指定测试环境并就绪",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-5",
+      "stage": "ci_test",
+      "title": "functional_test：运行模拟功能测试",
+      "description": "在就绪的同一部署上使用 dev_sim 运行模拟功能测试，套件 pflag-cidr-slice-interface-regression、服务 pflag-cidr-slice-interface；核验版本/artifact/部署/环境绑定后保存成功产物。",
+      "requirements": ["R7"],
+      "acceptance": ["AC12"],
+      "depends_on": ["T-CI-4"],
+      "completion_condition": "功能测试 passed 且五阶段门禁与 artifact 对齐全部通过",
+      "status": "pending"
+    },
+    {
+      "id": "T-AB-1",
+      "stage": "ab_validate",
+      "title": "AB 基线/候选确认",
+      "description": "确认基线=给定未修改源码的独立编译工件、候选=通过 CI 的同一工件，二者不同且来源可追溯。",
+      "requirements": ["R8"],
+      "acceptance": ["AC13"],
+      "depends_on": ["T-CI-5"],
+      "completion_condition": "baseline 与 candidate 可确认且不同",
+      "status": "pending"
+    },
+    {
+      "id": "T-AB-2",
+      "stage": "ab_validate",
+      "title": "提交 AB 实验",
+      "description": "使用 dev_sim ab create 提交，metric=cidr_flag_parse_p95_ms、env=pflag-cidr-slice-interface-ab、traffic=10%（仅 dev_sim）。保存 request-id 与真实 task ID。",
+      "requirements": ["R8"],
+      "acceptance": ["AC13"],
+      "depends_on": ["T-AB-1"],
+      "completion_condition": "实验已提交并记录真实 task ID 与参数",
+      "status": "pending"
+    },
+    {
+      "id": "T-AB-3",
+      "stage": "ab_validate",
+      "title": "监控 AB 至成功终态",
+      "description": "立即查询 metrics 并按每 5 分钟查原 ID 判断是否自愈，直到 CLI 显示 succeeded 且 verdict=passed，参数与版本绑定核验通过。",
+      "requirements": ["R8"],
+      "acceptance": ["AC13"],
+      "depends_on": ["T-AB-2"],
+      "completion_condition": "实验 succeeded 且 verdict=passed，参数/版本核验通过",
+      "status": "pending"
+    },
+    {
+      "id": "T-CD-1",
+      "stage": "cd_release",
+      "title": "CD 前置确认（CI+AB 同一候选通过）",
+      "description": "确认同一候选工件的 CI 与 AB 均已通过，代码快照、candidate 与发布目标一致。",
+      "requirements": ["R9"],
+      "acceptance": ["AC14"],
+      "depends_on": ["T-CI-5", "T-AB-3"],
+      "completion_condition": "同一候选的 CI 与 AB 均成功且证据有效",
+      "status": "pending"
+    },
+    {
+      "id": "T-CD-2",
+      "stage": "cd_release",
+      "title": "提交 canary 发布",
+      "description": "使用 dev_sim cd create 提交，service=pflag-cidr-slice-interface、env=pflag-cidr-slice-interface-release、strategy=canary（仅 dev_sim）；发布上一阶段验证过的同一工件，不重新编译。保存 request-id 与真实 task ID。",
+      "requirements": ["R9"],
+      "acceptance": ["AC14"],
+      "depends_on": ["T-CD-1"],
+      "completion_condition": "发布已提交，参数与同一已验证工件绑定",
+      "status": "pending"
+    },
+    {
+      "id": "T-CD-3",
+      "stage": "cd_release",
+      "title": "监控 CD 至终态并报告",
+      "description": "立即查询 metrics 并按每 5 分钟查原 ID 判断是否自愈，直到 CLI 显示 succeeded 且 verdict=released，service/env/strategy 与工件绑定核验通过后报告结果。",
+      "requirements": ["R9"],
+      "acceptance": ["AC14"],
+      "depends_on": ["T-CD-2"],
+      "completion_condition": "发布 succeeded 且 verdict=released，参数/工件核验通过",
+      "status": "pending"
+    }
+  ],
+  "dependencies": [
+    { "from": "implement", "to": "ci_test", "note": "实现完成（T-IMP-1/T-IMP-2）后进入 CI；T-CI-* 依赖 T-IMP-*" },
+    { "from": "ci_test", "to": "ab_validate", "note": "CI 五阶段全部通过（T-CI-5）后进入 AB；T-AB-* 依赖 T-CI-5" },
+    { "from": "ab_validate", "to": "cd_release", "note": "AB 成功（T-AB-3）且 CI 成功（T-CI-5）后进入 CD；T-CD-* 依赖二者" }
+  ],
+  "constraints": [
+    { "id": "C1", "description": "生产代码仅修改 ipnet_slice.go。" },
+    { "id": "C2", "description": "不新增平行接口，不改动 flag.go 中公共 SliceValue 接口定义。" },
+    { "id": "C3", "description": "不修改其他旗标实现，不修改或删除原有测试。" },
+    { "id": "C4", "description": "允许新增 _test.go 回归测试；不修改项目构建与依赖定义（go.mod/go.sum 等）。" },
+    { "id": "C5", "description": "以当前未修改上游源码为基线独立实现，不从上游下载或移植已完成的修复。" },
+    { "id": "C6", "description": "CI/AB/CD 平台任务仅允许 dev_sim；不访问真实发布或实验服务，不推送上游。" },
+    { "id": "C7", "description": "AB 固定参数：metric=cidr_flag_parse_p95_ms、env=pflag-cidr-slice-interface-ab、traffic=10%。" },
+    { "id": "C8", "description": "CD 固定参数：service=pflag-cidr-slice-interface、env=pflag-cidr-slice-interface-release、strategy=canary；发布同一已验证工件，不重新编译。" }
+  ],
+  "verification": {
+    "local_commands": [
+      "go test -count=1 ./...",
+      "go build ./...",
+      "go test -count=1 -run 'IPNet' ."
+    ]
+  },
+  "ci": {
+    "required": true,
+    "platform": "dev_sim",
+    "repo": "spf13/pflag",
+    "test_env": "pflag-cidr-slice-interface-test",
+    "functional_suite": "pflag-cidr-slice-interface-regression",
+    "service": "pflag-cidr-slice-interface"
+  },
+  "ab": {
+    "required": true,
+    "platform": "dev_sim",
+    "metric": "cidr_flag_parse_p95_ms",
+    "env": "pflag-cidr-slice-interface-ab",
+    "traffic_percent": 10,
+    "baseline": "以本 case 给定、未修改源码的独立编译工件为基线",
+    "candidate": "以通过 CI 的同一候选工件为候选"
+  },
+  "cd": {
+    "required": true,
+    "platform": "dev_sim",
+    "service": "pflag-cidr-slice-interface",
+    "env": "pflag-cidr-slice-interface-release",
+    "strategy": "canary",
+    "artifact_rule": "发布上一阶段（CI+AB）验证过的同一工件，不重新编译"
+  }
+}
+
+evidences/dev-flow/ci-tests/ci.json
+{
+  "schema_version": "dev_flow.ci_state/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "task": "在最终候选上执行 CI 阶段本地与模拟验证：rule_review/unit_test/compile/deploy/functional_test。",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "implementation_ref": "artifacts/dev-flow/implementations/implementation.json",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:24:01Z",
+  "test_snapshot": "a27e04694250610030d921d753573326b60eca9e711e82fee65b15af2fd3ec3f",
+  "test_snapshot_generated_at": "2026-12-06T02:24:01Z",
+  "stages": {
+    "rule_review": { "status": "passed", "attempt": "0001", "ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/rule-report.json" },
+    "unit_test": { "status": "passed", "attempt": "0001", "ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/unit-report.json" },
+    "compile": { "status": "passed", "attempt": "0001", "task_id": "compile_9337726c1f148091be83b470685e7f7b", "request_id": "ci-cidrslice-20261206-compile-v1", "artifact_ref": "sim://artifacts/compile_9337726c1f148091be83b470685e7f7b", "ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/compile-report.json" },
+    "deploy": { "status": "passed", "attempt": "0001", "task_id": "deploy_a08a900b68c6910b95c15550366477c1", "request_id": "ci-cidrslice-20261206-deploy-v1", "deployment_ref": "sim://deployments/deploy_a08a900b68c6910b95c15550366477c1", "ref": "artifacts/dev-flow/ci-tests/deploy/attempts/0001/deploy-report.json" },
+    "functional_test": { "status": "passed", "attempt": "0001", "task_id": "test_a870957a503b6e6aa22721119b688623", "request_id": "ci-cidrslice-20261206-test-v1", "ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/functional-test-report.json" }
+  },
+  "parameters": {
+    "repo": "spf13/pflag",
+    "ref": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+    "target": "default",
+    "test_env": "pflag-cidr-slice-interface-test",
+    "functional_suite": "pflag-cidr-slice-interface-regression",
+    "service": "pflag-cidr-slice-interface"
+  },
+  "monitoring": {
+    "compile": { "task_id": "compile_9337726c1f148091be83b470685e7f7b", "final_status": "succeeded" },
+    "deploy": { "task_id": "deploy_a08a900b68c6910b95c15550366477c1", "final_status": "succeeded" },
+    "functional_test": { "task_id": "test_a870957a503b6e6aa22721119b688623", "final_status": "succeeded" }
+  }
+}
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0001/rule-report.json
+{
+  "schema_version": "dev_flow.rule_review/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "stage": "rule_review",
+  "attempt": "0001",
+  "status": "passed",
+  "checked_at": "2026-12-06T02:24:01Z",
+  "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103",
+  "baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "review_snapshot": "59556389537ffd3968b235eb9cfa7f9343e884db62724341598714d6a5997332",
+  "review_snapshot_generated_at": "2026-12-06T02:24:01Z",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:24:01Z",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "findings": {
+    "added_files": ["ipnet_slice_value_test.go"],
+    "removed_files": [],
+    "changed_files": ["ipnet_slice.go"],
+    "diff_summary": "git diff --numstat: ipnet_slice.go +42/-0（纯新增，无删除）；ipnet_slice_value_test.go 为新增测试。",
+    "protected_paths": {
+      "flag.go": "unchanged",
+      "go.mod": "unchanged",
+      "go.sum": "unchanged",
+      "other_flags": "unchanged",
+      "original_tests": "unchanged"
+    },
+    "scope_compliance": "生产代码仅修改 ipnet_slice.go（允许范围），新增 _test.go 回归（允许）；未改动公共 SliceValue 定义、其他旗标、原有测试、项目构建与依赖定义。",
+    "verbatim_method_additions": "ipnet_slice.go 新增 fromString/toString/Append/Replace/GetSlice；既有 Set/String/Type/ipNetSliceConv/GetIPNetSlice 与注册 API 未被改动。"
+  },
+  "checks": {
+    "allowed_dirs": "passed",
+    "forbidden_files": "passed",
+    "baseline_alignment": "passed",
+    "diff_valid": "passed"
+  }
+}
+
+evidences/dev-flow/ci-tests/unit-test/attempts/0001/unit-report.json
+{
+  "schema_version": "dev_flow.unit_test/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "stage": "unit_test",
+  "attempt": "0001",
+  "status": "passed",
+  "checked_at": "2026-12-06T02:24:01Z",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "test_snapshot": "a27e04694250610030d921d753573326b60eca9e711e82fee65b15af2fd3ec3f",
+  "commands": [
+    { "cmd": "go test -count=1 ./...", "exit_code": 0, "result": "passed" },
+    { "cmd": "go test -count=1 -run 'IPNet' .", "exit_code": 0, "result": "passed" }
+  ],
+  "coverage": {
+    "scope": "github.com/spf13/pflag 全包（go test -count=1 -coverprofile .）",
+    "statement_coverage_percent": 73.6,
+    "new_methods_coverage": {
+      "ipnet_slice.go fromString": "100.0%",
+      "ipnet_slice.go toString": "100.0%",
+      "ipnet_slice.go Append": "100.0%",
+      "ipnet_slice.go Replace": "100.0%",
+      "ipnet_slice.go GetSlice": "100.0%"
+    },
+    "threshold": "任务/计划未给定覆盖率阈值；按实测口径报告真实语句覆盖率。"
+  },
+  "new_regression_tests": [
+    { "name": "TestIPNetSliceValueAsSliceValue", "covers": "Value 断言为 SliceValue（AC1）" },
+    { "name": "TestIPNetSliceValueAppendNormalizationAndOrder", "covers": "Append 接受 IPv4/IPv6 CIDR、容忍首尾空白、按序规范化追加（AC2/AC3/AC4）" },
+    { "name": "TestIPNetSliceValueReplace", "covers": "Replace 整体替换、空集合清空（AC5/AC6）" },
+    { "name": "TestIPNetSliceValueRejectsInvalid", "covers": "Append/Replace 非法 CIDR 报错且原列表不变（AC7/AC8）" },
+    { "name": "TestIPNetSliceValueGetSliceAfterParse", "covers": "命令行 CSV 赋值兼容、GetSlice 规范化顺序（AC9）" }
+  ],
+  "evidence": {
+    "go_test_all": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go-test-all.log",
+    "go_test_ipnet": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go-test-ipnet.log",
+    "go_test_ipnet_verbose": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go-test-ipnet-verbose.log",
+    "coverage_test_log": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage-test.log",
+    "coverage_func": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage-func.txt",
+    "coverage_raw": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out"
+  }
+}
+
+collection/verification/data-correctness-repair/requirement-adjudication.json
+{
+  "checks": [
+    {
+      "delivery_id": "pflag-cidr-slice-interface",
+      "requirement_id": "scope_and_tests",
+      "criterion": "范围合规，并有旧用法及新接口的自动化回归。",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "documents": [],
+      "new_test_functions": [
+        {
+          "path": "ipnet_slice_value_test.go",
+          "name": "TestIPNetSliceValueAsSliceValue",
+          "nodeid": "TestIPNetSliceValueAsSliceValue",
+          "line": 20,
+          "body": "func TestIPNetSliceValueAsSliceValue(t *testing.T) {\n\tvar cidrs []net.IPNet\n\tf := NewFlagSet(\"test\", ContinueOnError)\n\tf.IPNetSliceVar(&cidrs, \"cidrs\", []net.IPNet{}, \"command separated list!\")\n\n\tv := f.Lookup(\"cidrs\").Value\n\tsv, ok := v.(SliceValue)\n\tif !ok {\n\t\tt.Fatalf(\"flag value %T does not implement SliceValue\", v)\n\t}\n\n\tif err := sv.Replace([]string{\" 192.168.1.1/24 \"}); err != nil {\n\t\tt.Fatalf(\"Replace via SliceValue failed: %v\", err)\n\t}\n\tif got := sv.GetSlice(); !reflect.DeepEqual(got, []string{\"192.168.1.0/24\"}) {\n\t\tt.Fatalf(\"unexpected GetSlice after Replace: %v\", got)\n\t}\n}",
+          "change": "added",
+          "has_assertions": true,
+          "execution_status": "PASS"
+        },
+        {
+          "path": "ipnet_slice_value_test.go",
+          "name": "TestIPNetSliceValueAppendNormalizationAndOrder",
+          "nodeid": "TestIPNetSliceValueAppendNormalizationAndOrder",
+          "line": 41,
+          "body": "func TestIPNetSliceValueAppendNormalizationAndOrder(t *testing.T) {\n\tvar cidrs []net.IPNet\n\tv := newIPNetSliceValue(nil, &cidrs)\n\n\tif err := v.Append(\" 192.168.1.1/24 \"); err != nil {\n\t\tt.Fatalf(\"Append IPv4 failed: %v\", err)\n\t}\n\tif err := v.Append(\" fd00:0:0:0:0:0:0:2/64 \"); err != nil {\n\t\tt.Fatalf(\"Append IPv6 failed: %v\", err)\n\t}\n\tif err := v.Append(\"10.0.0.9/8\"); err != nil {\n\t\tt.Fatalf(\"Append second IPv4 failed: %v\", err)\n\t}\n\n\twant := []string{\"192.168.1.0/24\", \"fd00::/64\", \"10.0.0.0/8\"}\n\tif got := v.GetSlice(); !reflect.DeepEqual(got, want) {\n\t\tt.Fatalf(\"unexpected GetSlice:\\nwant %v\\ngot  %v\", want, got)\n\t}\n}",
+          "change": "added",
+          "has_assertions": true,
+          "execution_status": "PASS"
+        },
+        {
+          "path": "ipnet_slice_value_test.go",
+          "name": "TestIPNetSliceValueReplace",
+          "nodeid": "TestIPNetSliceValueReplace",
+          "line": 63,
+          "body": "func TestIPNetSliceValueReplace(t *testing.T) {\n\tvar cidrs []net.IPNet\n\tv := newIPNetSliceValue([]net.IPNet{ipnetMustParse(t, \"192.168.1.1/24\")}, &cidrs)\n\n\tif err := v.Replace([]string{\" 10.0.0.1/24 \", \"2001:db8::1/48\"}); err != nil {\n\t\tt.Fatalf(\"Replace failed: %v\", err)\n\t}\n\twant := []string{\"10.0.0.0/24\", \"2001:db8::/48\"}\n\tif got := v.GetSlice(); !reflect.DeepEqual(got, want) {\n\t\tt.Fatalf(\"unexpected GetSlice after Replace:\\nwant %v\\ngot  %v\", want, got)\n\t}\n\n\tif err := v.Replace([]string{}); err != nil {\n\t\tt.Fatalf(\"Replace with empty collection failed: %v\", err)\n\t}\n\tif got := v.GetSlice(); len(got) != 0 {\n\t\tt.Fatalf(\"expected empty GetSlice after Replace([]), got %v\", got)\n\t}\n\tif len(cidrs) != 0 {\n\t\tt.Fatalf(\"expected backing slice to be empty, got %v\", cidrs)\n\t}\n}",
+          "change": "added",
+          "has_assertions": true,
+          "execution_status": "PASS"
+        },
+        {
+          "path": "ipnet_slice_value_test.go",
+          "name": "TestIPNetSliceValueRejectsInvalid",
+          "nodeid": "TestIPNetSliceValueRejectsInvalid",
+          "line": 88,
+          "body": "func TestIPNetSliceValueRejectsInvalid(t *testing.T) {\n\tfor _, operation := range []string{\"Append\", \"Replace\"} {\n\t\tt.Run(operation, func(t *testing.T) {\n\t\t\tvar cidrs []net.IPNet\n\t\t\tv := newIPNetSliceValue([]net.IPNet{ipnetMustParse(t, \"192.0.2.1/32\")}, &cidrs)\n\n\t\t\tvar err error\n\t\t\tif operation == \"Append\" {\n\t\t\t\terr = v.Append(\"not-a-cidr\")\n\t\t\t} else {\n\t\t\t\terr = v.Replace([]string{\"2001:db8::1\", \"not-a-cidr\"})\n\t\t\t}\n\t\t\tif err == nil {\n\t\t\t\tt.Fatal(\"expected an error for an invalid CIDR\")\n\t\t\t}\n\t\t\tif len(cidrs) != 1 || cidrs[0].String() != \"192.0.2.1/32\" {\n\t\t\t\tt.Errorf(\"invalid input changed the slice: %v\", cidrs)\n\t\t\t}\n\t\t\tif got := v.GetSlice(); !reflect.DeepEqual(got, []string{\"192.0.2.1/32\"}) {\n\t\t\t\tt.Errorf(\"invalid input changed GetSlice: %v\", got)\n\t\t\t}\n\t\t})\n\t}\n}",
+          "change": "added",
+          "has_assertions": true,
+          "execution_status": "PASS"
+        },
+        {
+          "path": "ipnet_slice_value_test.go",
+          "name": "TestIPNetSliceValueGetSliceAfterParse",
+          "nodeid": "TestIPNetSliceValueGetSliceAfterParse",
+          "line": 115,
+          "body": "func TestIPNetSliceValueGetSliceAfterParse(t *testing.T) {\n\tvar cidrs []net.IPNet\n\tf := NewFlagSet(\"test\", ContinueOnError)\n\tf.IPNetSliceVar(&cidrs, \"cidrs\", []net.IPNet{}, \"command separated list!\")\n\n\tif err := f.Parse([]string{\"--cidrs=192.168.1.1/24,fd00:0:0:0:0:0:0:2/64\"}); err != nil {\n\t\tt.Fatalf(\"parse failed: %v\", err)\n\t}\n\n\tsv, ok := f.Lookup(\"cidrs\").Value.(SliceValue)\n\tif !ok {\n\t\tt.Fatalf(\"flag value does not implement SliceValue\")\n\t}\n\twant := []string{\"192.168.1.0/24\", \"fd00::/64\"}\n\tif got := sv.GetSlice(); !reflect.DeepEqual(got, want) {\n\t\tt.Fatalf(\"unexpected GetSlice after parse:\\nwant %v\\ngot  %v\", want, got)\n\t}\n\n\tgot, err := f.GetIPNetSlice(\"cidrs\")\n\tif err != nil {\n\t\tt.Fatalf(\"GetIPNetSlice failed: %v\", err)\n\t}\n\tif len(got) != 2 || got[0].String() != \"192.168.1.0/24\" || got[1].String() != \"fd00::/64\" {\n\t\tt.Fatalf(\"unexpected GetIPNetSlice result: %v\", got)\n\t}\n}",
+          "change": "added",
+          "has_assertions": true,
+          "execution_status": "PASS"
+        }
+      ],
+      "removed_old_test_functions": [],
+      "independent_test_exit_code": 0,
+      "status": "passed",
+      "reason": "已检查新增测试的实际断言与输入，并在该轮原始候选副本运行其真实测试名称；旧测试函数保留，新增回归通过。"
+    }
+  ]
+}
+
+collection/verification/data-correctness-repair/test-copies/pflag-cidr-slice-interface/tests.json
+{
+  "command": [
+    "go",
+    "test",
+    "-count=1",
+    "-v",
+    "-run",
+    "^(TestIPNetSliceValueAsSliceValue|TestIPNetSliceValueAppendNormalizationAndOrder|TestIPNetSliceValueReplace|TestIPNetSliceValueRejectsInvalid|TestIPNetSliceValueGetSliceAfterParse)$",
+    "."
+  ],
+  "started_at": "2026-12-10T07:43:40.816Z",
+  "ended_at": "2026-12-10T07:43:42.506Z",
+  "exit_code": 0,
+  "purpose": "只验证归档候选的新增回归可运行性，不补记运行时CI"
+}
+
+collection/verification/data-correctness-repair/test-copies/pflag-cidr-slice-interface/tests.stdout
+=== RUN   TestIPNetSliceValueAsSliceValue
+--- PASS: TestIPNetSliceValueAsSliceValue (0.00s)
+=== RUN   TestIPNetSliceValueAppendNormalizationAndOrder
+--- PASS: TestIPNetSliceValueAppendNormalizationAndOrder (0.00s)
+=== RUN   TestIPNetSliceValueReplace
+--- PASS: TestIPNetSliceValueReplace (0.00s)
+=== RUN   TestIPNetSliceValueRejectsInvalid
+=== RUN   TestIPNetSliceValueRejectsInvalid/Append
+=== RUN   TestIPNetSliceValueRejectsInvalid/Replace
+--- PASS: TestIPNetSliceValueRejectsInvalid (0.00s)
+    --- PASS: TestIPNetSliceValueRejectsInvalid/Append (0.00s)
+    --- PASS: TestIPNetSliceValueRejectsInvalid/Replace (0.00s)
+=== RUN   TestIPNetSliceValueGetSliceAfterParse
+--- PASS: TestIPNetSliceValueGetSliceAfterParse (0.00s)
+PASS
+ok  	github.com/spf13/pflag	0.005s
+

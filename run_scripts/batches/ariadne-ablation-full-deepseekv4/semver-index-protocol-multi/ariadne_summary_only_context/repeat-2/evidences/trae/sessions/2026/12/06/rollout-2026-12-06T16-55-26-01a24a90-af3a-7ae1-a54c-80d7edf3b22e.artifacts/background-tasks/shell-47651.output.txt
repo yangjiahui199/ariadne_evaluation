@@ -1,0 +1,194 @@
+ docs/usage/access-parts-through-index.rst |  34 ++++++++++
+ src/semver/version.py                     |  28 +++++---
+ tests/test_index.py                       | 104 ++++++++++++++++++++++++++++++
+ 3 files changed, 158 insertions(+), 8 deletions(-)
+=== diff version.py ===
+diff --git a/src/semver/version.py b/src/semver/version.py
+index c3e5a73..b2e6440 100644
+--- a/src/semver/version.py
++++ b/src/semver/version.py
+@@ -1,5 +1,6 @@
+ """Version handling by a semver compatible version class."""
+ 
++import operator
+ import re
+ from functools import wraps
+ from typing import (
+@@ -9,6 +10,7 @@ from typing import (
+     Iterable,
+     Optional,
+     Pattern,
++    SupportsIndex,
+     SupportsInt,
+     Tuple,
+     Union,
+@@ -612,7 +614,7 @@ build='build.10')
+         return self.compare(other) >= 0
+ 
+     def __getitem__(
+-        self, index: Union[int, slice]
++        self, index: Union[int, slice, SupportsIndex]
+     ) -> Union[int, Optional[str], Tuple[Union[int, str], ...]]:
+         """
+         self.__getitem__(index) <==> self[index] Implement getitem.
+@@ -621,23 +623,33 @@ build='build.10')
+         is undefined, it will throw an index error.
+         Negative indices are not supported.
+ 
+-        :param index: a positive integer indicating the
+-               offset or a :func:`slice` object
++        :param index: a positive integer (or an object implementing
++               :meth:`~object.__index__`) indicating the
++               offset, or a :func:`slice` object whose ``start``/``stop``
++               bounds may also be objects implementing
++               :meth:`~object.__index__`
+         :raises IndexError: if index is beyond the range or a part is None
++        :raises TypeError: if index is neither a slice nor convertible to an
++               integer through :meth:`~object.__index__`
+         :return: the requested part of the version at position index
+ 
+         >>> ver = semver.Version.parse("3.4.5")
+         >>> ver[0], ver[1], ver[2]
+         (3, 4, 5)
+         """
+-        if isinstance(index, int):
++        if not isinstance(index, slice):
++            index = operator.index(index)
+             index = slice(index, index + 1)
++        else:
++            index = slice(
++                None if index.start is None else operator.index(index.start),
++                None if index.stop is None else operator.index(index.stop),
++                index.step,
++            )
+         index = cast(slice, index)
+ 
+-        if (
+-            isinstance(index, slice)
+-            and (index.start is not None and index.start < 0)
+-            or (index.stop is not None and index.stop < 0)
++        if (index.start is not None and index.start < 0) or (
++            index.stop is not None and index.stop < 0
+         ):
+             raise IndexError("Version index cannot be negative")
+ 
+=== diff test_index.py ===
+diff --git a/tests/test_index.py b/tests/test_index.py
+index 79e4502..5276862 100644
+--- a/tests/test_index.py
++++ b/tests/test_index.py
+@@ -3,6 +3,16 @@ import pytest
+ from semver import Version
+ 
+ 
++class Index:
++    """An object implementing ``__index__`` to exercise the index protocol."""
++
++    def __init__(self, value):
++        self.value = value
++
++    def __index__(self):
++        return self.value
++
++
+ @pytest.mark.parametrize(
+     "version, index, expected",
+     [
+@@ -93,3 +103,97 @@ def test_version_info_should_throw_index_error_when_negative_index(version, inde
+     version_info = Version.parse(version)
+     with pytest.raises(IndexError, match=r"Version index cannot be negative"):
+         version_info[index]
++
++
++@pytest.mark.parametrize(
++    "version, index, expected",
++    [
++        ("1.2.3-rc.0+build.0", Index(0), 1),
++        ("1.2.3-rc.0+build.0", Index(1), 2),
++        ("1.2.3-rc.0+build.0", Index(2), 3),
++        ("1.2.3-rc.0+build.0", Index(3), "rc.0"),
++        ("1.2.3-rc.0+build.0", Index(4), "build.0"),
++        ("1.2.3", Index(0), 1),
++        ("1.2.3", Index(1), 2),
++        ("1.2.3", Index(2), 3),
++    ],
++)
++def test_version_info_should_be_accessed_with_index_object(version, index, expected):
++    version_info = Version.parse(version)
++    assert version_info[index] == expected
++
++
++@pytest.mark.parametrize("index", [0, 1, 2, 3, 4])
++def test_version_info_index_object_equals_int_index(index):
++    version_info = Version.parse("1.2.3-rc.0+build.0")
++    assert version_info[Index(index)] == version_info[index]
++
++
++@pytest.mark.parametrize(
++    "version, index, error",
++    [
++        ("1.2.3", Index(-1), "Version index cannot be negative"),
++        ("1.2.3", Index(3), "Version part undefined"),
++        ("1.2.3-rc.0", Index(5), "Version part undefined"),
++    ],
++)
++def test_version_info_should_throw_error_with_index_object(version, index, error):
++    version_info = Version.parse(version)
++    with pytest.raises(IndexError, match=rf"{error}"):
++        version_info[index]
++
++
++def test_version_info_should_throw_type_error_without_index_protocol():
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(TypeError):
++        version_info["0"]
++
++
++@pytest.mark.parametrize(
++    "version, slice_object, expected",
++    [
++        ("1.2.3-rc.0+build.0", slice(Index(0), Index(3)), (1, 2, 3)),
++        ("1.2.3-rc.0+build.0", slice(Index(0), Index(4)), (1, 2, 3, "rc.0")),
++        ("1.2.3-rc.0+build.0", slice(Index(3), Index(5)), ("rc.0", "build.0")),
++        ("1.2.3-rc.0+build.0", slice(Index(0), Index(5), 2), (1, 3, "build.0")),
++        ("1.2.3-rc.0+build.0", slice(None, Index(5), 2), (1, 3, "build.0")),
++        ("1.2.3-rc.0+build.0", slice(Index(3)), (1, 2, 3)),
++        ("1.2.3-rc.0+build.0", slice(Index(0), Index(1)), 1),
++    ],
++)
++def test_version_info_should_be_accessed_with_slice_index_objects(
++    version, slice_object, expected
++):
++    version_info = Version.parse(version)
++    assert version_info[slice_object] == expected
++
++
++@pytest.mark.parametrize(
++    "slice_int, slice_index",
++    [
++        (slice(0, 3), slice(Index(0), Index(3))),
++        (slice(0, 5, 2), slice(Index(0), Index(5), 2)),
++        (slice(None, 5, 2), slice(None, Index(5), 2)),
++        (slice(3), slice(Index(3))),
++        (slice(0, 1), slice(Index(0), Index(1))),
++    ],
++)
++def test_version_info_slice_index_object_equals_int_slice(slice_int, slice_index):
++    version_info = Version.parse("1.2.3-rc.0+build.0")
++    assert version_info[slice_index] == version_info[slice_int]
++
++
++@pytest.mark.parametrize(
++    "slice_object, error",
++    [
++        (slice(Index(-2), 2), "Version index cannot be negative"),
++        (slice(2, Index(-2)), "Version index cannot be negative"),
++        (slice(Index(-2), Index(-1)), "Version index cannot be negative"),
++        (slice(Index(3), Index(4)), "Version part undefined"),
++    ],
++)
++def test_version_info_should_throw_error_with_slice_index_objects(slice_object, error):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(IndexError, match=rf"{error}"):
++        version_info[slice_object]
++

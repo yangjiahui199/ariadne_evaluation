@@ -1,0 +1,176 @@
+ANALYSIS 92 Interesting! The SPECIFIER regex matches `===custom,>=` — wait no. Let me look at the output again:
+
+```
+'===custom,>= 1' -> '===custom,>='
+```
+
+Wait, that's the `===` branch. The `===` branch: `===\s*[^\s;)]+`. So `===custom,>=` — after `===`, `[^\s;)]+` matches `custom,>=` (comma is not whitespace, `;`, or `)`). So the `===` specifier token matches `===custom,>=` (including the comma and `>=` operator, but stopping at whitespace before `1`).
+
+So the whole specifier `===custom,>= 1` is actually matched by a single SPECIFIER token `===custom,>=` via the arbitrary version branch! Then in `_parse_version_many`:
+
+1. `_try_parse_specifier_set`: peek SPECIFIER_LIST. The text `===custom,>= 1` contains `===`, so returns None.
+2. Loop: `tokenizer.check("SPECIFIER")` matches `===custom,>=` (the arbitrary version branch eats the comma and `>=`). read it. `parsed_specifiers = "===custom,>="`.
+3. VERSION_PREFIX_TRAIL no. VERSION_LOCAL_LABEL_TRAIL no.
+4. consume WS: next char is ` ` (space before `1`), consumes it.
+5. check COMMA: no (next is `1`). break.
+6. return `"===custom,>="`.
+
+Then `_parse_requirement_details`: consume WS — none (position at `1`). check END — no (next is `1`). So `_parse
+ANALYSIS 100 There are existing tests around `===`. Let me look at the test file around lines 80-180, 340-370, and 760-790 to understand the existing expectations.
+ANALYSIS 113 Now let me look at the invalid tests around 760-790.
+ANALYSIS 121 Now I understand the existing tests. Key existing valid cases:
+- `"===opaque,>=1.0"` (line 87) — arbitrary `opaque` followed by `>=1.0` (no space) — this currently works.
+- `"===arbitrarystring,>=1"` — valid.
+- `">=1,===arbitrarystring"` — valid (arbitrary at end).
+- `"===bar==="` — valid.
+- `"demo===x,y"` — invalid (line 360): error message "Invalid specifier: 'y'". This is a single arbitrary version `x,y`? Wait, let me check. `demo===x,y` — arbitrary version branch `[^\s;)]+` matches `x,y` (no space). So the SPECIFIER token is `===x,y`. Then parsed_specifiers = `"===x,y"`. Then `Requirement` parses `SpecifierSet("===x,y")` which splits on comma → `===x` and `y`. `y` is invalid → "Invalid specifier: 'y'". So `demo===x,y` is invalid because SpecifierSet splits arbitrary version on comma.
+
+Wait, but `===bar===` is valid. And `===opaque,>=1.0` is valid because it splits into `===opaque` and `>=1.0`.
+
+So the behavior: `===x,y` where `y` is not a valid specifier → invalid. `===opaque,>=1.0` → splits into `===opaque` + `>=1.0`.
+
+The key: the arbitrary version regex greedily matches `[^\s;)]+` up to whitespace/semicolon/paren. So `===custom,>=` matches, then a space, then `1`.
+
+Now the f
+ANALYSIS 129 Let me check the top of the CHANGELOG to see the current version and the unreleased section.
+ANALYSIS 137 The unreleased section exists. I should add a CHANGELOG entry there (optional but allowed).
+
+Now let me focus on the actual fix. Let me trace the tokenizer more carefully to understand exactly what tokens are produced for the failing input and design a robust fix.
+
+Let me write a small script that uses the Tokenizer directly to tokenize `example===custom,>= 1` step by step, but actually let me understand the parsing flow with instrumentation.
+
+Actually let me think about the fix in `_parse_version_many`.
+
+The loop:
+```python
+parsed_specifiers = ""
+while tokenizer.check("SPECIFIER"):
+    span_start = tokenizer.position
+    specifier = tokenizer.read().text
+    parsed_specifiers += specifier
+    # ... VERSION_PREFIX_TRAIL and VERSION_LOCAL_LABEL_TRAIL checks ...
+    tokenizer.consume("WS")
+    if not tokenizer.check("COMMA"):
+        break
+    parsed_specifiers += tokenizer.read().text
+    tokenizer.consume("WS")
+```
+
+For `===custom,>= 1`:
+- First iteration: specifier = `===custom,>=` (because `[^\s;)]+` matches `custom,>=`).
+- Then `tokenizer.consume("WS")` consumes the space.
+- `tokenizer.check("COMMA")` — next is `1`, not comma. Break.
+- Return `===custom,>=`.
+
+The issue is the fi
+ANALYSIS 145 Interesting! So `SpecifierSet("===custom,>= 1")` works fine and produces `('===', 'custom'), ('>=', '1')`. The problem is purely in the tokenizer/parser: the SPECIFIER token stops at `===custom,>=`, leaving ` 1` unconsumed.
+
+So the fix in `_parser.py` must ensure that when parsing the specifier list, the arbitrary-version token doesn't stop mid-way leaving trailing content.
+
+Let me think about the actual mechanism. The problem: the arbitrary version `[^\s;)]+` greedily consumes `custom,>=` (comma + operator), but stops at the space before `1`.
+
+To fix this in `_parser.py`, I could change `_parse_version_many` to, when it reads a `===` specifier, check whether the matched text ends with a "dangling" operator and whether there's more specifier content after whitespace.
+
+Let me think about a clean and correct algorithm.
+
+Approach: The arbitrary version in a specifier list is `===` followed by `[^\s;)]+`. But `[^\s;)]+` may end with a `,` + operator, where that operator is actually the start of the next specifier (which has whitespace between operator and version).
+
+Actually, more generally: the SPECIFIER regex for `===` can over-consume into the next specifier. Consider `===custom,>=1
+ANALYSIS 153 So the failing cases are exactly when the arbitrary version is followed by `,OP ` (comma, operator, space). All operators fail when there's a space.
+
+Note `example>= 1,===custom` works because `>= 1` is parsed as a normal SPECIFIER (the `>=` branch allows `\s*`), then comma, then `===custom` as the last arbitrary version.
+
+So the fix is specifically about the arbitrary version over-consuming the comma+operator when followed by whitespace.
+
+Now let me design the fix carefully.
+
+The approach: In `_parse_version_many`, when we read a SPECIFIER token, we need to detect if it's an arbitrary-version token (`===`) that ends with a "dangling" separator+operator, and if so, split it so that the comma+operator becomes the start of the next specifier.
+
+Let me precisely determine the condition and implement the split.
+
+The token text T starts with `===`. T = `===` + body, where body = `[^\s;)]+` (plus maybe `\s*` after `===`). Actually, `===` may be followed by `\s*` then `[^\s;)]+`. For simplicity, T = `===` + (optional ws) + body.
+
+The over-consumption: body ends with `,` + OP where OP ∈ {`>=`, `<=`, `==`, `!=`, `~=`, `<`, `>`, `===`?}. Hmm. Let me consider which trailing patterns cause the 
+309 ref 305 process 4978 exit 0 status completed start/end 1795847108031 1795847108031 duration {'secs': 0, 'nanos': 427257} out compileall OK
+
+319 ref 316 process 63066 exit 0 status completed start/end 1795847117453 1795847124462 duration {'secs': 7, 'nanos': 11980034} out ........................................................................ [ 53%]
+..........
+381 ref 378 process 26113 exit 0 status completed start/end 1795847194933 1795847201578 duration {'secs': 6, 'nanos': 646577934} out ........................................................................ [ 86%]
+..........
+389 ref 386 process 57795 exit 0 status completed start/end 1795847205118 1795847214857 duration {'secs': 9, 'nanos': 741511421} out ........................................................................ [ 90%]
+..........
+397 ref 394 process 1157 exit 0 status completed start/end 1795847219439 1795847222518 duration {'secs': 3, 'nanos': 81106283} out =========================== short test summary info ============================
+ERROR tes
+443 ref 440 process 57956 exit 0 status completed start/end 1795847262991 1795847262992 duration {'secs': 0, 'nanos': 454833} out  CHANGELOG.rst              |  7 ++++++
+ src/packaging/_parser.py   | 39 +++++++++++++++++
+485 ref 482 process 58009 exit 0 status completed start/end 1795847279757 1795847279758 duration {'secs': 0, 'nanos': 644117} out /usr/bin/dev_sim
+{"version":"0.2.9"}
+exit=0
+
+546 ref 543 process 33439 exit 0 status completed start/end 1795847340341 1795847340342 duration {'secs': 0, 'nanos': 657268} out {"version":1,"algorithm":"sha256","snapshot_id":"954a3e572e7fff62aaa3830bf9b4bfed1279dcb6c
+560 ref 559 process 29719 exit 0 status completed start/end 1795847352236 1795847352237 duration {'secs': 0, 'nanos': 542241} out {"id":"compile_c6199615aa37425de56aeff99be80b4b","kind":"compile","request_id":"compile-ba
+561 ref 558 process 97677 exit 0 status completed start/end 1795847352243 1795847352245 duration {'secs': 0, 'nanos': 2206625} out {"id":"compile_9c9859201f9b5f233a5cdfa10807018e","kind":"compile","request_id":"compile-ca
+580 ref 576 process 31217 exit 0 status completed start/end 1795847400469 1795847700349 duration {'secs': 299, 'nanos': 883600782} out 
+593 ref 590 process 93407 exit 0 status completed start/end 1795847710178 1795848010057 duration {'secs': 299, 'nanos': 881904298} out 
+607 ref 604 process 80959 exit 0 status completed start/end 1795848017153 1795848317031 duration {'secs': 299, 'nanos': 880869592} out 
+620 ref 617 process 41764 exit 0 status completed start/end 1795848324480 1795848624359 duration {'secs': 299, 'nanos': 881067096} out 
+633 ref 630 process 96320 exit 0 status completed start/end 1795848632059 1795848931938 duration {'secs': 299, 'nanos': 880660863} out 
+646 ref 643 process 63457 exit 0 status completed start/end 1795848938871 1795849238749 duration {'secs': 299, 'nanos': 880448219} out 
+679 ref 676 process 49238 exit 0 status completed start/end 1795849262387 1795849562268 duration {'secs': 299, 'nanos': 883354077} out 
+692 ref 689 process 21594 exit 0 status completed start/end 1795849571660 1795849871541 duration {'secs': 299, 'nanos': 883890592} out 
+710 ref 709 process 24768 exit 0 status completed start/end 1795849885893 1795850185771 duration {'secs': 299, 'nanos': 880708783} out 
+723 ref 720 process 32277 exit 0 status completed start/end 1795850193420 1795850493299 duration {'secs': 299, 'nanos': 880467540} out 
+737 ref 734 process 37586 exit 0 status completed start/end 1795850500143 1795850800027 duration {'secs': 299, 'nanos': 886474555} out 
+758 ref 755 process 24157 exit 0 status completed start/end 1795850811747 1795851111625 duration {'secs': 299, 'nanos': 879632800} out 
+791 ref 788 process 97612 exit 0 status completed start/end 1795851132945 1795851432824 duration {'secs': 299, 'nanos': 881882207} out 
+804 ref 801 process 91686 exit 0 status completed start/end 1795851440497 1795851740375 duration {'secs': 299, 'nanos': 880460748} out 
+814 ref 813 process 97565 exit 0 status completed start/end 1795851748505 1795852048383 duration {'secs': 299, 'nanos': 880276875} out 
+824 ref 823 process 29959 exit 0 status completed start/end 1795852056883 1795852356761 duration {'secs': 299, 'nanos': 879558478} out 
+835 ref 834 process 83609 exit 0 status completed start/end 1795852363450 1795852663329 duration {'secs': 299, 'nanos': 881315402} out 
+845 ref 844 process 57323 exit 0 status completed start/end 1795852672389 1795852972269 duration {'secs': 299, 'nanos': 882403074} out 
+855 ref 854 process 37492 exit 0 status completed start/end 1795852980709 1795853280591 duration {'secs': 299, 'nanos': 885688488} out 
+868 ref 865 process 12684 exit 0 status completed start/end 1795853289000 1795853588877 duration {'secs': 299, 'nanos': 879577149} out 
+886 ref 883 process 59910 exit 0 status completed start/end 1795853602575 1795853902459 duration {'secs': 299, 'nanos': 886448674} out 
+902 ref 899 process 27339 exit 0 status completed start/end 1795853915726 1795853915727 duration {'secs': 0, 'nanos': 568292} out {"id":"ab_be41e90319c8048125ed209e1ba808ad","kind":"ab","request_id":"ab-candidate-1795853
+920 ref 917 process 84427 exit 0 status completed start/end 1795853928223 1795854228104 duration {'secs': 299, 'nanos': 882428758} out 
+933 ref 930 process 75253 exit 0 status completed start/end 1795854236011 1795854535888 duration {'secs': 299, 'nanos': 880140238} out 
+946 ref 943 process 41227 exit 0 status completed start/end 1795854543702 1795854843583 duration {'secs': 299, 'nanos': 883165542} out 
+959 ref 956 process 8697 exit 0 status completed start/end 1795854852632 1795855152512 duration {'secs': 299, 'nanos': 882601465} out 
+973 ref 970 process 89689 exit 0 status completed start/end 1795855162687 1795855462566 duration {'secs': 299, 'nanos': 882013037} out 
+983 ref 982 process 52541 exit 0 status completed start/end 1795855469886 1795855769765 duration {'secs': 299, 'nanos': 880578413} out 
+993 ref 992 process 35279 exit 0 status completed start/end 1795855778260 1795856078141 duration {'secs': 299, 'nanos': 882299259} out 
+1006 ref 1003 process 3732 exit 0 status completed start/end 1795856087992 1795856387871 duration {'secs': 299, 'nanos': 881664817} out 
+1016 ref 1015 process 1607 exit 0 status completed start/end 1795856394950 1795856694831 duration {'secs': 299, 'nanos': 884009030} out 
+1030 ref 1027 process 11415 exit 0 status completed start/end 1795856701579 1795857001457 duration {'secs': 299, 'nanos': 880847382} out 
+1040 ref 1039 process 7947 exit 0 status completed start/end 1795857009672 1795857309550 duration {'secs': 299, 'nanos': 880817066} out 
+1050 ref 1049 process 91684 exit 0 status completed start/end 1795857316407 1795857616287 duration {'secs': 299, 'nanos': 882685429} out 
+1060 ref 1059 process 55915 exit 0 status completed start/end 1795857624672 1795857924551 duration {'secs': 299, 'nanos': 881940360} out 
+1070 ref 1069 process 11110 exit 0 status completed start/end 1795857930936 1795858230814 duration {'secs': 299, 'nanos': 879334859} out 
+1081 ref 1080 process 28215 exit 0 status completed start/end 1795858237750 1795858537618 duration {'secs': 299, 'nanos': 871102603} out 
+1091 ref 1090 process 74968 exit 0 status completed start/end 1795858544285 1795858844164 duration {'secs': 299, 'nanos': 881479113} out 
+1101 ref 1100 process 8929 exit 0 status completed start/end 1795858851705 1795859151584 duration {'secs': 299, 'nanos': 881654857} out 
+1114 ref 1111 process 28674 exit 0 status completed start/end 1795859159367 1795859459246 duration {'secs': 299, 'nanos': 880313952} out 
+1124 ref 1123 process 89646 exit 0 status completed start/end 1795859466782 1795859766650 duration {'secs': 299, 'nanos': 869834333} out 
+1135 ref 1134 process 88464 exit 0 status completed start/end 1795859774165 1795860074043 duration {'secs': 299, 'nanos': 881746063} out 
+1145 ref 1144 process 99017 exit 0 status completed start/end 1795860081884 1795860381762 duration {'secs': 299, 'nanos': 881634949} out 
+1155 ref 1154 process 29961 exit 0 status completed start/end 1795860390176 1795860690054 duration {'secs': 299, 'nanos': 880734845} out 
+1165 ref 1164 process 79103 exit 0 status completed start/end 1795860697235 1795860997117 duration {'secs': 299, 'nanos': 884520660} out 
+1175 ref 1174 process 18546 exit 0 status completed start/end 1795861004056 1795861303938 duration {'secs': 299, 'nanos': 884101722} out 
+1189 ref 1186 process 17668 exit 0 status completed start/end 1795861310725 1795861610603 duration {'secs': 299, 'nanos': 880711911} out 
+1199 ref 1198 process 50911 exit 0 status completed start/end 1795861617245 1795861917121 duration {'secs': 299, 'nanos': 878716245} out 
+1209 ref 1208 process 55473 exit 0 status completed start/end 1795861925113 1795862224992 duration {'secs': 299, 'nanos': 881399469} out 
+1219 ref 1218 process 72258 exit 0 status completed start/end 1795862233033 1795862532915 duration {'secs': 299, 'nanos': 885714865} out 
+1229 ref 1228 process 6294 exit 0 status completed start/end 1795862539108 1795862838992 duration {'secs': 299, 'nanos': 886710074} out 
+1243 ref 1240 process 42136 exit 0 status completed start/end 1795862848317 1795863148197 duration {'secs': 299, 'nanos': 882181834} out 
+1261 ref 1258 process 61951 exit 0 status completed start/end 1795863159956 1795863459840 duration {'secs': 299, 'nanos': 886183018} out 
+1276 ref 1273 process 15708 exit 0 status completed start/end 1795863472568 1795863472569 duration {'secs': 0, 'nanos': 456163} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","request_id":"cd-candidate-1795863
+1294 ref 1291 process 41395 exit 0 status completed start/end 1795863493217 1795863793100 duration {'secs': 299, 'nanos': 885355141} out 
+1307 ref 1304 process 40474 exit 0 status completed start/end 1795863800636 1795864100514 duration {'secs': 299, 'nanos': 880221795} out 
+1331 ref 1328 process 96740 exit 0 status completed start/end 1795864173448 1795864473398 duration {'secs': 299, 'nanos': 953067602} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","status":"queued","observed_at":"2
+1339 ref 1336 process 2221 exit 0 status completed start/end 1795864491657 1795864791622 duration {'secs': 299, 'nanos': 966845752} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","status":"queued","observed_at":"2
+1348 ref 1345 process 99236 exit 0 status completed start/end 1795864839823 1795865139766 duration {'secs': 299, 'nanos': 945815943} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","status":"queued","observed_at":"2
+1356 ref 1353 process 91029 exit 0 status completed start/end 1795865165423 1795865465374 duration {'secs': 299, 'nanos': 953327718} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","status":"queued","observed_at":"2
+1364 ref 1361 process 99238 exit 0 status completed start/end 1795865493863 1795865793803 duration {'secs': 299, 'nanos': 942583905} out {"id":"cd_315d93cbf0733f53702901144f5aa58e","kind":"cd","status":"queued","observed_at":"2
+USAGE 198 unique 198
+sum {'input_tokens': 22090924, 'cache_creation_input_tokens': 0, 'cached_input_tokens': 21784320, 'output_tokens': 108638, 'reasoning_output_tokens': 75745, 'total_tokens': 22199562} final {'input_tokens': 22090924, 'cache_creation_input_tokens': 0, 'cached_input_tokens': 21784320, 'output_tokens': 108638, 'reasoning_output_tokens': 75745, 'total_tokens': 22199562}
+RULE CHECK {'line': 394, 'timestamp': '2026-11-28T06:26:59.090810682Z', 'call_id': 'call_j10notalkdvwsuawp97w61c2', 'name': 'Bash', 'args': {'command': 'cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-1/workspace && test_deps=$(cat /tmp/test_deps_path.txt) && PYTHONPATH="src:$test_deps" python3 -m pytest -q tests/ 2>&1 | tail -25', 'description': 'Run full test suite'}, 'output_line': 398, 'output_timestamp': '2026-11-28T06:27:02.687Z', 'output': '=========================== short test summary info ============================\nERROR tests/property/test_markers_prepared_environment.py\nERROR tests/property/test_ranges_cross_epoch.py\nERROR tests/property/test_ranges_overlapping_literals.py\nERROR tests/property/test_ranges_pep440_extended.py\nERROR tests/property/test_ranges_pubgrub.py\nERROR tests/property/test_ranges_set_algebra.py\nERROR tests/property/test_ranges_set_relations.py\nERROR tests/property/test_ranges_to_specifier_set.py\nERROR tests/property/test_specifier_comparison.py\nERROR tests/property/test_specifier_extended.py\nERROR tests/property/test_specifier_implied.py\nERROR tests/property/test_specifier_matching.py\nERROR tests/property/test_version_format.py\nERROR tests/property/test_version_normalization.py\nERROR tests/property/test_version_ordering.py\nERROR tests/property/test_version_releases.py\nERROR tests/test_manylinux.py\nERROR tests/test_musllinux.py\nERROR tests/test_pylock.py\nERROR tests/test_specifiers.py\nERROR tests/test_tags.py\nERROR tests/test_version.py\n!!!!!!!!!!!!!!!!!!! Interrupted: 22 errors during collection !!!!!!!!!!!!!!!!!!!\n22 errors in 2.93s'}

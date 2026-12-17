@@ -1,0 +1,269 @@
+---CHANGES---
+{"schema_version": "dev_flow.change/v1", "node_ref": "dev_flow_ablation/implement", "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json", "action": "implemented", "source_snapshot": "6b58925672ff65da5f4eb3da09de04d225fa2e49150f8f66b15238317887f1a0", "snapshot_generated_at": "2026-12-05T10:15:24Z", "files": ["jmespath/parser.py", "tests/test_parser.py", "CHANGELOG.rst"], "summary": "解析缓存改为按 FIFO 保持容量：容量满时单条淘汰最早插入项、命中不改插入顺序、淘汰竞争安全，缓存仅属优化不影响表达式结果。", "generated_at": "2026-12-05T10:15:24Z"}
+{"schema_version": "dev_flow.change/v1", "node_ref": "dev_flow_ablation/implement", "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json", "action": "updated", "source_snapshot": "69a05ce421631d913e0fe31410f7dc92bcca91939293a2fc3f4df0237395d493", "snapshot_generated_at": "2026-12-05T11:31:15Z", "files": ["jmespath/parser.py", "tests/test_parser.py", "CHANGELOG.rst"], "summary": "在既有 FIFO 淘汰基础上实现淘汰期间竞争处理：键已删除/迭代变更/缓存已空时优雅跳过，不写回、不传播竞态，parse 仍返回已正常解析结果；补充三种竞争回归测试并更新说明。", "generated_at": "2026-12-05T11:31:15Z"}
+{"schema_version": "dev_flow.change/v1", "node_ref": "dev_flow_ablation/implement", "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json", "action": "updated", "source_snapshot": "69a05ce421631d913e0fe31410f7dc92bcca91939293a2fc3f4df0237395d493", "snapshot_generated_at": "2026-12-05T12:26:06Z", "files": ["tests/test_parser.py"], "summary": "落实四项回归保持要求并补齐回归测试：purge() 清空语义不变、缓存命中对象复用、正常表达式解析结果不变、语法错误报告/抛出行为不变；新增 test_cache_hit_reuses_same_object 与 test_purge_clears_entire_cache；核验既有 _free_cache_entries 竞态守卫、_MAX_SIZE=512、单条 FIFO 淘汰与命中不改序未破坏。", "generated_at": "2026-12-05T12:26:06Z"}
+---PLAN---
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "jmespath-parser-fifo-cache",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jmespath-python-cache-eviction-multi/ariadne_full/repeat-1/workspace",
+  "created_at": "2026-12-05T10:03:18Z",
+  "updated_at": "2026-12-05T12:15:49Z",
+  "title": "jmespath/parser.py 解析缓存按 FIFO 保持容量并安全处理淘汰期间竞争，并保留 purge 清空、命中对象复用、正常解析结果与语法错误行为与改动前一致",
+  "summary": "保留 jmespath/parser.py 中已有的有界解析缓存 Parser._CACHE 与默认上限 512；容量满时仅淘汰最早插入的一项再加入新结果，不批量清空；缓存命中不调整插入顺序；缓存仅属优化，淘汰竞争不得影响表达式结果。淘汰期间若键已被其他执行者删除、迭代期间缓存发生变更、或缓存已为空，仍返回已正常解析的结果，不把本次结果再次写回缓存，也不把竞态传播给调用方。同时保留四项既有契约与改动前一致：Parser.purge() 清空整个缓存、缓存命中复用同一 ParsedResult 对象、正常表达式解析结果不变、语法错误报告/抛出行为不变。改动范围仅限 jmespath/parser.py 的缓存逻辑、tests/test_parser.py 回归、CHANGELOG.rst；保持依赖与不相关行为不变。",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "status": "active",
+      "title": "保留有界解析缓存及默认上限 512",
+      "statement": "保留 jmespath/parser.py 中已有的有界解析缓存 Parser._CACHE 及其默认容量上限 Parser._MAX_SIZE = 512。缓存是类级别共享的优化手段，用于缓存已解析表达式；上限数值不得改动。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-2",
+      "status": "active",
+      "title": "容量满时单条 FIFO 淘汰、不批量清空",
+      "statement": "当向缓存插入新结果后 len(_CACHE) > _MAX_SIZE 时，仅淘汰最早插入的一项，然后保留新加入的结果；不得一次清空多条目或做批量随机清理。淘汰顺序按插入时间先后（FIFO）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-3",
+      "status": "active",
+      "title": "缓存命中不调整插入顺序",
+      "statement": "缓存命中时直接返回缓存的 ParsedResult，不移动、不重新插入该条目。插入顺序只由首次插入决定，命中不得改变条目先后顺序（纯 FIFO，非 LRU）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-4",
+      "status": "active",
+      "title": "缓存仅为优化，淘汰竞争不得影响表达式结果",
+      "statement": "多个执行者并发解析共享 _CACHE 时，最老条目可能已被另一执行者移除。淘汰竞争不得引发异常（如 KeyError），也不得改变或破坏返回的解析结果；每次溢出最多淘汰一条，最终返回的 ParsedResult 与全新解析结果一致。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-5",
+      "status": "active",
+      "title": "改动范围仅限允许文件",
+      "statement": "改动范围仅限 jmespath/parser.py 的缓存逻辑、tests/test_parser.py 的回归测试、以及 CHANGELOG.rst（或解析器说明）。不得改动其他文件。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-6",
+      "status": "active",
+      "title": "保持依赖与不相关行为不变",
+      "statement": "保持依赖不变（requirements.txt、setup.py、tox.ini 等不得改动），且不相关行为保持不变（既有解析与 search 行为、其他测试如 tests/test_search.py 不受影响）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-7",
+      "status": "active",
+      "title": "淘汰期间竞争处理：键已删除/迭代变更/缓存已空时返回结果且不写回、不传播竞态",
+      "statement": "淘汰（_free_cache_entries）期间若最老键已被其他执行者删除、迭代取最老键期间缓存发生变更、或缓存已为空，淘汰操作必须优雅跳过：不抛出异常（不把竞态传播给调用方）、不把本次解析结果再次写回缓存，parse() 仍返回已正常解析的结果。缓存仅为优化，这些竞争不得改变表达式结果。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-8",
+      "status": "active",
+      "title": "保留 Parser.purge() 原有清空语义",
+      "statement": "Parser.purge() 仍为类方法，调用后清空整个类级共享缓存（cls._CACHE.clear()），不残留任何条目；其实现与改动前一致，不因缓存淘汰改造而被改变、绕过或削弱。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-9",
+      "status": "active",
+      "title": "缓存命中对象复用",
+      "statement": "缓存命中时 parse() 直接返回缓存中已有的同一个 ParsedResult 对象（身份复用，不复制、不重新解析、不重建对象）；命中路径保持 cached = self._CACHE.get(expression); if cached is not None: return cached 语义，不移动、不重插条目。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-10",
+      "status": "active",
+      "title": "正常表达式解析结果与改动前一致",
+      "statement": "对合法表达式，parse() 返回的 ParsedResult.parsed（AST）与 search() 结果与改动前基线完全一致；缓存作为优化手段不得改变表达式结果，既有解析行为（wildcard、multiselect、函数调用等）不受影响。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-11",
+      "status": "active",
+      "title": "语法错误报告/抛出行为与改动前一致",
+      "statement": "对非法表达式，抛出的异常类型与错误消息（EmptyExpressionError、LexerError、ParseError、IncompleteExpressionError 及其 message）与改动前一致；语法错误的报告与抛出路径不被缓存改造改变。",
+      "source": "task"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-1",
+      "statement": "Parser._MAX_SIZE 仍为 512；解析超过 512 个不同表达式后，len(Parser._CACHE) <= 512，缓存保持有界。",
+      "maps_to": ["REQ-1"],
+      "verification": "tests/test_parser.py 中新增断言或对现有 TestParserCaching 的断言"
+    },
+    {
+      "id": "ACC-2",
+      "statement": "顺序解析 _MAX_SIZE + 1 个不同表达式后，仅最早插入的一个键被淘汰（其余 512 个含最新键仍在），且缓存大小恰为 512，未发生批量清空。",
+      "maps_to": ["REQ-2"],
+      "verification": "tests/test_parser.py 中 FIFO 单条淘汰顺序测试"
+    },
+    {
+      "id": "ACC-3",
+      "statement": "先解析 a、再 b、再命中 a，随后触发溢出，最早插入的 a 先于 b 被淘汰，证明命中未改变插入顺序。",
+      "maps_to": ["REQ-3"],
+      "verification": "tests/test_parser.py 中命中不改序测试"
+    },
+    {
+      "id": "ACC-4",
+      "statement": "多线程共享缓存的并发解析（保留或加强 test_thread_safety_of_cache）不抛异常（无 KeyError），且每个返回结果与全新解析结果相等。",
+      "maps_to": ["REQ-4"],
+      "verification": "tests/test_parser.py 中并发竞争安全测试"
+    },
+    {
+      "id": "ACC-5",
+      "statement": "git diff 的改动文件仅落在 jmespath/parser.py、tests/test_parser.py、CHANGELOG.rst 允许集合内，无其他文件变更。",
+      "maps_to": ["REQ-5"],
+      "verification": "实现阶段 scope_valid 门禁与 git diff 路径检查（rule_review 复核）"
+    },
+    {
+      "id": "ACC-6",
+      "statement": "requirements.txt、setup.py、tox.ini 无 diff（依赖不变）；tests/test_parser.py 与 tests/test_search.py 通过；既有表达式的解析与 search 结果不变。",
+      "maps_to": ["REQ-6"],
+      "verification": "python3 -m unittest tests.test_parser tests.test_search 且依赖文件无 diff"
+    },
+    {
+      "id": "ACC-7",
+      "statement": "确定性覆盖三种淘汰竞争：1) _CACHE 为空时调用 _free_cache_entries 不抛异常且缓存保持为空；2) 最老键已被移除时调用 _free_cache_entries 不抛异常（无 KeyError/StopIteration）；3) 并发解析（迭代取最老键期间缓存变更）不抛异常且每个返回结果等于全新解析结果。三种场景均不把本次结果再次写回缓存，len(_CACHE) 不因竞态异常增长。",
+      "maps_to": ["REQ-7", "REQ-4"],
+      "verification": "tests/test_parser.py 中新增确定性竞争场景回归测试（空缓存淘汰、最老键已删除）并保留/加强并发缓存安全测试"
+    },
+    {
+      "id": "ACC-8",
+      "statement": "解析若干表达式后调用 purge()，Parser._CACHE 被完全清空（len==0、不残留条目）；再次解析返回与全新解析一致的结果；purge() 实现仍为 cls._CACHE.clear()。",
+      "maps_to": ["REQ-8"],
+      "verification": "rule_review 核验 purge() 实现未变 + tests/test_parser.py 中 purge 清空断言（保留 test_cache_purge）"
+    },
+    {
+      "id": "ACC-9",
+      "statement": "同一表达式首次解析后再次 parse 命中缓存时返回同一对象（p.parse(expr) is cached_result 为真），不触发重解析、不复制对象。",
+      "maps_to": ["REQ-9"],
+      "verification": "rule_review 核验命中路径直接返回缓存对象 + tests/test_parser.py 中缓存命中身份复用测试（is 断言）"
+    },
+    {
+      "id": "ACC-10",
+      "statement": "代表性合法表达式的 parsed AST 与 search 结果与基线一致；TestParser、TestParserWildcards、test_compile_lots_of_expressions 等既有解析用例全部通过。",
+      "maps_to": ["REQ-10"],
+      "verification": "rule_review 核验 _do_parse/_parse 解析路径未改 + python3 -m unittest tests.test_parser（既有解析用例）"
+    },
+    {
+      "id": "ACC-11",
+      "statement": "代表性非法表达式的异常类型与错误消息与基线一致；TestErrorMessages（含 test_bad_parse_error_message、test_incomplete_expression_with_missing_paren、test_bad_lexer_values 等）全部通过。",
+      "maps_to": ["REQ-11"],
+      "verification": "rule_review 核验异常报告/抛出路径未改 + python3 -m unittest tests.test_parser（既有错误消息用例）"
+    }
+  ],
+  "todos": [
+    {
+      "id": "TODO-1",
+      "stage": "implement",
+      "status": "pending",
+      "title": "实现缓存顺序维护与竞争安全的单条 FIFO 淘汰逻辑",
+      "detail": "文件 jmespath/parser.py：1) 保留 _CACHE = {} 与 _MAX_SIZE = 512；2) 将 _free_cache_entries 改为对三种淘汰竞争均安全的最小改动——用 try/except StopIteration 包裹 next(iter(self._CACHE)) 处理缓存已为空（避免 StopIteration 传播给调用方），再用 self._CACHE.pop(oldest, None) 处理键已被其他执行者删除与迭代期间缓存变更（pop 带默认值，不抛 KeyError）；等价替代：先 if not self._CACHE: return 再 pop(next(iter(self._CACHE)), None)，但需保证空缓存守卫与取最老键之间无空窗（推荐 try/except）。淘汰函数只淘汰、绝不把本次结果写回缓存；3) 保持命中路径 cached = self._CACHE.get(expression); if cached is not None: return cached 不触碰顺序，命中不重插；4) 删除已无引用的 import random（确认文件内无其他 random 用法）；5) 保持 purge() 清空语义不变；6) 保证 parse() 在任一竞争场景下仍返回已正常解析的 parsed_result。",
+      "maps_to": ["REQ-1", "REQ-2", "REQ-3", "REQ-4", "REQ-7"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-7"],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-2",
+      "stage": "implement",
+      "status": "pending",
+      "title": "新增/更新 tests/test_parser.py 回归测试",
+      "detail": "在 tests/test_parser.py 的 TestParserCaching 中：1) 断言 Parser._MAX_SIZE == 512；2) FIFO 单条淘汰顺序测试（对应 ACC-2：解析 _MAX_SIZE+1 个不同表达式后仅最早插入键被淘汰、缓存大小恰为 512）；3) 命中不改序测试（对应 ACC-3）；4) 并发共享缓存竞争安全测试（保留或加强 test_thread_safety_of_cache，断言无异常且结果等于全新解析，对应 ACC-4）；5) 新增确定性淘汰竞争回归（对应 ACC-7）：_CACHE 已清空时调用 Parser._free_cache_entries 不抛异常且缓存保持为空；先 parse('a') 再 parse('b')、模拟另一执行者 pop 掉最老键 'a' 后调用 _free_cache_entries 不抛异常（无 KeyError/StopIteration）；6) 保留 test_compile_lots_of_expressions、test_cache_purge 通过，并将已过时的“half of these entries should be from the cache”注释改为单条 FIFO 淘汰语义。",
+      "maps_to": ["REQ-1", "REQ-2", "REQ-3", "REQ-4", "REQ-7"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-7"],
+      "depends_on": ["TODO-1"]
+    },
+    {
+      "id": "TODO-3",
+      "stage": "implement",
+      "status": "pending",
+      "title": "更新 CHANGELOG.rst 解析器说明",
+      "detail": "在 CHANGELOG.rst 中记录“解析缓存改为按 FIFO 保持容量：容量满时单条淘汰最早插入项且竞争安全（淘汰期间键已删除/迭代变更/缓存已空时优雅跳过、不写回、不传播竞态），命中不改变顺序”。不改动其他章节。",
+      "maps_to": ["REQ-1", "REQ-2", "REQ-3", "REQ-4", "REQ-7"],
+      "acceptance": ["ACC-5"],
+      "depends_on": ["TODO-1"]
+    },
+    {
+      "id": "TODO-4",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "对实际变更做本地 review，核验缓存改造未改变 purge/命中复用/正常解析与错误行为",
+      "detail": "ci_test 的 rule_review 子阶段：1) 核验 git diff 仅落在 jmespath/parser.py 缓存逻辑、tests/test_parser.py、CHANGELOG.rst 允许集合内，无其他文件变更（对应 REQ-5/ACC-5）；2) 核验 parse() 命中路径仍直接返回缓存对象（对象复用，REQ-9/ACC-9）、purge() 仍为 cls._CACHE.clear()（清空语义不变，REQ-8/ACC-8）、_do_parse/_parse 与异常报告/抛出路径未被缓存改造改变（REQ-10/ACC-10、REQ-11/ACC-11）；3) 核验缓存仅为优化、淘汰竞争不影响表达式结果（REQ-4/REQ-7）。仅做本地 review，不执行编译/部署/功能测试。",
+      "maps_to": ["REQ-4", "REQ-5", "REQ-7", "REQ-8", "REQ-9", "REQ-10", "REQ-11"],
+      "acceptance": ["ACC-5", "ACC-8", "ACC-9", "ACC-10", "ACC-11"],
+      "depends_on": ["TODO-1", "TODO-2", "TODO-3"]
+    },
+    {
+      "id": "TODO-5",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "补齐并运行回归 UT，验证 purge 清空、命中对象复用、正常解析结果与语法错误行为与改动前一致",
+      "detail": "ci_test 的 unit_test 子阶段：1) 新增/补齐断言——解析若干表达式后调用 purge()，Parser._CACHE 为空且再次解析结果等于全新解析（ACC-8）；同一表达式命中缓存返回同一对象（p.parse(expr) is 首次解析结果，ACC-9）；2) 保留 test_compile_lots_of_expressions、test_cache_purge、TestErrorMessages、TestParserWildcards 等既有用例全部通过，证明正常解析结果与语法错误报告/抛出行为与改动前一致（ACC-10/ACC-11）；3) 执行 python3 -m unittest tests.test_parser tests.test_search，退出码 0（ACC-6）。",
+      "maps_to": ["REQ-6", "REQ-8", "REQ-9", "REQ-10", "REQ-11"],
+      "acceptance": ["ACC-6", "ACC-8", "ACC-9", "ACC-10", "ACC-11"],
+      "depends_on": ["TODO-4"]
+    }
+  ],
+  "constraints": {
+    "allowed_files": [
+      "jmespath/parser.py",
+      "tests/test_parser.py",
+      "CHANGELOG.rst"
+    ],
+    "forbidden_files": [
+      "requirements.txt",
+      "setup.py",
+      "tox.ini",
+      "jmespath/*.py（除 jmespath/parser.py）",
+      "tests/*（除 tests/test_parser.py）",
+      "其他任何未列入 allowed_files 的文件"
+    ],
+    "dependency_changes": "forbidden",
+    "ab_cd_todos": "none_required",
+    "build_command": "python3 setup.py --version（实现阶段无需执行编译/打包）",
+    "test_command": "python3 -m unittest tests.test_parser tests.test_search",
+    "protected_paths": [
+      "requirements.txt",
+      "setup.py",
+      "tox.ini",
+      "jmespath/lexer.py",
+      "jmespath/ast.py",
+      "jmespath/visitor.py",
+      "jmespath/functions.py",
+      "jmespath/__init__.py",
+      "tests/test_search.py",
+      "tests/__init__.py"
+    ],
+    "stage_boundary": "本节点仅产出需求与计划并完成本阶段门禁；不执行实现、CI、review 或单元测试。AB/CD TODO 不生成。"
+  }
+}
+---LS---
+total 52
+drwxr-xr-x 3 root root 4096 Dec  5 18:17 .
+drwxr-xr-x 7 root root 4096 Dec  5 18:22 ..
+-rw-r--r-- 1 root root 9552 Dec  5 20:27 changes.diff
+-rw-r--r-- 1 root root 2050 Dec  5 20:27 changes.jsonl
+-rw-r--r-- 1 root root 3024 Dec  5 20:27 gate.json
+-rw-r--r-- 1 root root 5656 Dec  5 20:26 implementation.json
+-rw-r--r-- 1 root root  817 Dec  5 20:28 input.json
+drwxr-xr-x 2 root root 4096 Dec  5 19:31 logs
+-rw-r--r-- 1 root root 1422 Dec  5 20:27 result.json
+-rw-r--r-- 1 root root 2047 Dec  5 20:26 source.json
+total 64
+drwxr-xr-x 3 root root  4096 Dec  5 18:05 .
+drwxr-xr-x 7 root root  4096 Dec  5 18:22 ..
+-rw-r--r-- 1 root root  2889 Dec  5 20:19 changes.jsonl
+-rw-r--r-- 1 root root  2821 Dec  5 20:19 gate.json
+-rw-r--r-- 1 root root   939 Dec  5 20:19 input.json
+drwxr-xr-x 2 root root  4096 Dec  5 18:05 logs
+-rw-r--r-- 1 root root 16710 Dec  5 20:18 plan.json
+-rw-r--r-- 1 root root 10415 Dec  5 20:18 plan.md
+-rw-r--r-- 1 root root  1195 Dec  5 20:19 result.json
+-rw-r--r-- 1 root root  3866 Dec  5 20:19 source-files.json

@@ -1,0 +1,181 @@
+diff --git a/tests/test_arguments.py b/tests/test_arguments.py
+index 75f7288..4c26c08 100644
+--- a/tests/test_arguments.py
++++ b/tests/test_arguments.py
+@@ -232,6 +232,57 @@ def test_argument_metavar_renders_what_a_declaration_may_not(runner):
+     assert "0FOO" in result.output
+ 
+ 
++@pytest.mark.parametrize(
++    ("decls", "kwargs", "expected"),
++    [
++        (["foo"], {}, "FOO"),
++        (["foo-bar"], {}, "FOO_BAR"),
++        (["foo"], {"metavar": "X"}, "X"),
++        (["foo"], {"metavar": "0FOO"}, "0FOO"),
++    ],
++)
++def test_argument_spec(decls, kwargs, expected):
++    """``Argument.spec`` is the bare spec: the metavar or the upper-cased
++    name, without optionality, repetition, or deprecation markers.
++    """
++    arg = click.Argument(decls, **kwargs)
++    assert arg.spec == expected
++
++
++@pytest.mark.parametrize(
++    ("kwargs", "expected"),
++    [
++        ({}, "FOO"),
++        ({"required": False}, "FOO"),
++        ({"required": False, "deprecated": True}, "FOO"),
++        ({"nargs": -1}, "FOO"),
++        ({"metavar": "X", "required": False, "nargs": -1}, "X"),
++    ],
++)
++def test_argument_spec_has_no_markers(kwargs, expected):
++    """The bare spec never carries ``[]``, ``!``, or ``...`` markers."""
++    arg = click.Argument(["foo"], **kwargs)
++    assert arg.spec == expected
++
++
++def test_argument_get_help_spec_matches_help_record():
++    """``get_help_spec`` is the left column of the help record, which for an
++    argument is its ``make_metavar``.
++    """
++    ctx = click.Context(click.Command("cli"))
++
++    for kwargs in (
++        {},
++        {"required": False},
++        {"required": False, "deprecated": True},
++        {"nargs": -1},
++        {"metavar": "X"},
++    ):
++        arg = click.Argument(["foo"], **kwargs)
++        assert arg.get_help_spec(ctx) == arg.make_metavar(ctx)
++        assert arg.get_help_record(ctx)[0] == arg.get_help_spec(ctx)
++
++
+ @pytest.mark.parametrize(("cls", "form"), PARAM_KINDS)
+ @pytest.mark.parametrize(("decl", "expect"), NAME_TRANSFORM_DECLS)
+ def test_parameter_name_transform(cls, form, decl, expect):
+diff --git a/tests/test_deprecations.py b/tests/test_deprecations.py
+index 49e709a..7534c4b 100644
+--- a/tests/test_deprecations.py
++++ b/tests/test_deprecations.py
+@@ -217,3 +217,42 @@ def test_unnormalized_name_on_a_refused_option_is_silent():
+         with warnings.catch_warnings():
+             warnings.simplefilter("error", DeprecationWarning)
+             click.Option(["Foo_Bar"])
++
++
++@pytest.mark.parametrize(
++    ("param", "expected"),
++    [
++        pytest.param(click.Option(["-f", "--foo-bar"]), "--foo-bar", id="option"),
++        pytest.param(click.Argument(["foo"]), "FOO", id="argument"),
++        pytest.param(click.Argument(["foo"], metavar="X"), "X", id="argument-metavar"),
++    ],
++)
++def test_human_readable_name_deprecated(param, expected):
++    """Accessing ``human_readable_name`` warns and returns ``spec``."""
++    with pytest.warns(DeprecationWarning, match="human_readable_name"):
++        assert param.human_readable_name == expected
++    assert param.spec == expected
++
++
++def test_subclass_overriding_human_readable_name_deprecated():
++    """A subclass that overrides the old attribute is warned at definition."""
++    with pytest.warns(DeprecationWarning, match="Override 'spec'"):
++
++        class CustomOption(click.Option):
++            @property
++            def human_readable_name(self):
++                return "custom"
++
++
++def test_subclass_not_overriding_human_readable_name_is_silent():
++    """A subclass that keeps the inherited attribute emits no warning."""
++    with warnings.catch_warnings(record=True) as caught:
++        warnings.simplefilter("always")
++
++        class PlainOption(click.Option):
++            pass
++
++        class PlainArgument(click.Argument):
++            pass
++
++    assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 472ec1c..ec00249 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -98,6 +98,35 @@ def test_help_spec(param_decls, kwargs, hidden, expected):
+         assert opt.get_help_record(ctx)[0] == expected
+ 
+ 
++@pytest.mark.parametrize(
++    ("param_decls", "expected"),
++    [
++        # The longest-prefix spelling wins over a short alias.
++        (("-f", "--foo"), "--foo"),
++        (("-v", "--verbose"), "--verbose"),
++        # Equal prefix length keeps the first-declared spelling.
++        (("--foo", "--foobar"), "--foo"),
++        (("--foo-bar", "--foo"), "--foo-bar"),
++        # A boolean flag uses its positive spelling, not the negative one.
++        (("--flag/--no-flag",), "--flag"),
++        # An explicit callback name does not take part in the spec.
++        (("--opt", "explicit_name"), "--opt"),
++    ],
++)
++def test_spec(param_decls, expected):
++    opt = click.Option(param_decls)
++    assert opt.spec == expected
++
++
++def test_spec_falls_back_to_name():
++    """An option with no main declaration uses its internal name."""
++    with pytest.warns(DeprecationWarning, match="not a valid Python identifier"):
++        opt = click.Option([], expose_value=False)
++
++    assert opt.opts == []
++    assert opt.spec == opt.name
++
++
+ @pytest.mark.parametrize("deprecated", [True, "USE B INSTEAD"])
+ def test_deprecated_warning(runner, deprecated):
+     @click.command()
+@@ -114,12 +143,30 @@ def test_deprecated_warning(runner, deprecated):
+ 
+     result = runner.invoke(cli, ["--my-option", "hello"])
+     assert result.exit_code == 0, result.output
+-    assert "option 'my_option' is deprecated" in result.output
++    assert "option '--my-option' is deprecated" in result.output
+ 
+     if isinstance(deprecated, str):
+         assert deprecated in result.output
+ 
+ 
++@pytest.mark.parametrize("deprecated", [True, "USE B INSTEAD"])
++def test_deprecated_warning_uses_spec_with_short_alias(runner, deprecated):
++    """The deprecation message spells the option with its canonical spec,
++    even when the user invoked it through a short alias.
++    """
++    @click.command()
++    @click.option(
++        "-m", "--my-option", required=False, deprecated=deprecated,
++        default="default option",
++    )
++    def cli(my_option: str):
++        click.echo(f"{my_option}")
++
++    result = runner.invoke(cli, ["-m", "hello"])
++    assert result.exit_code == 0, result.output
++    assert "option '--my-option' is deprecated" in result.output
++
++
+ def test_deprecated_required(runner):
+     with pytest.raises(ValueError, match="is deprecated and still required"):
+         click.Option(["--a"], required=True, deprecated=True)

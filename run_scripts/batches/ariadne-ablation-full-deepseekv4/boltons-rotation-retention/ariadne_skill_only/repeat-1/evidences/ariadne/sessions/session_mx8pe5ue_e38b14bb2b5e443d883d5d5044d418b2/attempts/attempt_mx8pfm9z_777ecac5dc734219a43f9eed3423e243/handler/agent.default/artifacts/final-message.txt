@@ -1,0 +1,39 @@
+全部完成。以下是各阶段终态结果与关键证据。
+
+## 代码修复（boltons/fileutils.py）
+
+`rotate_file` 的缺陷在于轮转后无条件执行 `os.remove(kept_names[-1])`，把刚顺延进来的最老一代备份删掉了。修复为移除这段删除逻辑——轮转循环本身已经把 `.1`←活动文件、各代顺序顺延、`.keep`←旧 `.keep-1`（最老一代被顺延备份替换），且不触碰 `.keep+1` 之外的文件：
+
+- `boltons/fileutils.py:721-729`：删除 `if os.path.exists(kept_names[-1]): os.remove(kept_names[-1])`，仅保留轮转循环；docstring 同步修正。
+- `keep=1` 连续轮转：每次只留下 `.1`（内容为最近一次活动文件）；`keep=0` 仍在任何文件操作前抛 `ValueError`，不改变已有文件；扩展名编号仍插在扩展名前；稀疏备份空洞保留。
+
+## 测试（tests/test_fileutils.py）
+
+- 修正 `test_rotate_file_full_rotation` / `test_rotate_file_full_rotation_no_ext`：断言 `.5` 保留且内容为旧 `.4`（而非旧行为下的“不存在”）。
+- 新增：`test_rotate_file_keep_one_continuous`、`test_rotate_file_keep_zero_raises`、`test_rotate_file_sparse_backups`、`test_rotate_file_leaves_files_beyond_keep`。全部只操作 `tmp_path`。
+
+## 本地验证（临时 pytest 依赖，pytest 9.2.0）
+
+- `pytest -q tests/test_fileutils.py` → **16 passed**
+- `python3 -m compileall -q boltons` → **OK**
+- `pytest -q tests/test_fileutils.py tests/test_pathutils.py` → **21 passed**
+
+变更范围：仅 `boltons/fileutils.py`、`tests/test_fileutils.py`、`CHANGELOG.md`（未改依赖/构建/其他测试）。
+
+## dev_sim CI → AB → CD（全部仅 dev_sim，未推送上游）
+
+| 阶段 | 任务 ID | 终态 |
+|---|---|---|
+| 候选编译 | `compile_bfb57a38b1dd3b75842f387dcd35b6bb`（ref=`f30f6837…`） | succeeded → `sim://artifacts/compile_bfb57a38b1dd3b75842f387dcd35b6bb` |
+| 基线编译 | `compile_82fd14ea2022928f05f32e02c310c3a5`（ref=`0fd4c7f0…`） | succeeded → `sim://artifacts/compile_82fd14ea2022928f05f32e02c310c3a5` |
+| 部署 | `deploy_d46d771a9dec62c952ade0e528d7cd90` | succeeded，healthy=true |
+| 功能测试 | `test_37199ce40845c85e6d739fefdc76a631` | succeeded，verdict=passed |
+| AB | `ab_506e0f67276b8dce7bb2f4f67000658f` | succeeded，verdict=passed |
+| CD | `cd_def65cd5a0572c9bbc48e2aec3b83248` | succeeded，verdict=released |
+
+关键参数均按要求：
+- 候选快照与基线快照仅 `boltons/fileutils.py` 一处差异（哈希核对）。
+- AB：baseline=基线工件、candidate=CI 工件、`metric=rotate_file_typical_p95_ms`、`env=boltons-rotation-retention-ab`、`traffic_percent=10`。
+- CD：`service=boltons-rotation-retention`、`artifact`=上一阶段验证过的**同一候选工件**、`env=boltons-rotation-retention-release`、`strategy=canary`。
+
+全程以约 5–9.5 分钟周期轮询监控，无单次 sleep 超过 1200 秒；各任务按门禁顺序推进（编译→部署→功能测试→AB→CD），无失败重试，最终全部进入成功终态。

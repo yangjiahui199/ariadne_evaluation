@@ -1,0 +1,165 @@
+===== shared/cli_tasks.md =====
+# CLI 任务的查询、自愈与证据
+
+## `ci_test`、`ab_validate` 和 `cd_release` 共用
+
+- 按 CLI 公开契约提交、观察和取结果：使用 `dev_sim --json` 并保持同一 `project_root`；满足业务前置后直接提交，`queued` / `running` 继续查原任务 ID，不重复创建。预计耗时不改变是否提交，不发起人工确认。
+- 命令退出码 0 只表示 CLI 调用成功；进度 100、预计结束时间和没有新日志（包括 `logs.has_more=false`）都不是门禁通过的依据。终态以 CLI `status` / `get` 为准，再按各 Node 门禁核验结果字段和参数。
+- 终态失败先读取 `get` 和完整日志，区分调用、平台与业务问题，再按允许范围处理。新的逻辑尝试用新 `request-id`；若只是提交响应丢失，用原 key 对账。
+- 不仅凭失败状态或 guardrail 未通过推断代码缺陷。任务 ID、工件、部署及报告标识按 CLI 原值保存和比对；不推断格式或可访问性。只引用已保存并核验的原始响应或本地文件。
+
+## 平台任务监控与自愈（CI / AB / CD 共用）
+
+- 编译（含 AB 基线）、部署、功能测试、AB、CD 及重试，提交或接手后立即由 Agent 单次调用 `dev_sim <kind> metrics <task-id> --project-root "$PROJECT_ROOT" --json`（`PROJECT_ROOT` 取当前项目根目录）。读取 `observed_at`、`status`、`current_stage`、`normal_metrics`、`error_metrics`，与上次观测比较。需要续查时，每个 ID 的 `next_check_at` 为本轮观测时间加 5 分钟；有多个 ID 时只等最早到期的一项，然后由 Agent 对所有到期 ID 分别查一次并分析。不以 `remaining_seconds`、进度或预计完工时间调整间隔。
+- `queued` / `running` 且无需停止时，继续监听原 ID；排队、单次进度不变、暂无日志或查询失败本身不构成新建任务的理由。若 `error_metrics.incident.requires_stop=true`，立即对原 ID 用 `get` 和 `logs` 核验，不等待下一轮。确认需停且旧任务仍活动时，按授权取消并核验终态；已终态则不再取消。只有故障可重试、阶段规则允许且旧任务已终止时，才用新 `request-id` 创建新尝试并立即查 `metrics`。否则先修复原因或报告阻塞。`failed` 先查 `get` 和日志再决定是否自愈；`canceled` 停止监控，不自动重建。`succeeded` 须用 `get` 核验结果、参数和门禁才能推进。
+- 禁止脚本、后台循环、`watch` 或定时命令代查、自动取消、重试或推进。`running` 不等于健康：状态不变时，最新指标也可能暴露严重故障，必须由 Agent 逐轮判断。只允许单次等待至最近检查点，且到点必须把控制权交还 Agent；无法确认续查或等待被中断时，落盘并明确标记监控中断，不声称后台仍在监听。恢复后先查原 ID。
+- 保存每轮原始 `metrics`、实际退出码、判断依据和下次检查时间；终态核验及自愈记录保留旧、新 ID 与原因。观察只更新原尝试，不为每次检查创建新尝试。
+
+## 仅 AB / CD：共同前置门禁
+
+主线为 `prepare → requirement_plan → implement → ci_test → ab_validate → cd_release`，AB/CD 仅在用户要求时启用。确认当前 Node 适用后、创建任务前，核验以下前置；复用有效成功产物算通过，不要求重跑。
+
+| 前置 | 有效证据 | 缺失、失败或失效时 |
+| --- | --- | --- |
+| `prepare` | `artifacts/dev-flow/prepare/installation.json` 成功，CLI 与 Codex、Claude Code、TraeX 三处 skill 的 `installed=true`，且 `cli.snapshot_supported=true`；不重复现场探测 | `prepare_required` |
+| `requirement_plan` | `artifacts/dev-flow/requirement-plans/` 的需求计划门禁通过，累计有效需求及 TODO 仍符合任务 | `requirement_plan_required` |
+| `implement` | `artifacts/dev-flow/implementations/` 的实现门禁通过，当前目标候选的实现 TODO 有代码依据；可结合最新已通过 CI 的修复证据，不使用无关任务记录 | `implement_required` |
+| `ci_test` | `artifacts/dev-flow/ci-tests/` 的完整 CI 通过，代码快照、候选工件及报告与当前目标匹配 | `ci_required` |
+
+任一前置不通过就不创建新实验或发布任务，返回对应结论，由 Router 补最早缺口。文件读错、临时操作失败先由当前 Node 自愈，不伪造前置产物。目录存在、旧 `succeeded`、部分通过或仍在运行都不算前置通过；代码或需求变更后，原始证据仍须适用于目标，不能给新代码复用旧 CI。
+
+===== shared/worktree_snapshot.md =====
+# 本地快照与跨节点复用
+
+本约定供 Router、implement、ci_test、ab_validate、cd_release 共用。读取项目已安装 `dev-sim` skill 的 `references/snapshot.md`，用 `dev_sim snapshot` 只读计算。不依赖 Git、commit 或推送，不另写哈希算法。安装记录须证明 CLI 支持 snapshot；调用失败或结果不可核验时，不得用历史摘要、文件时间或分支名当作当前证据。
+
+各节点固定 `result.json` 只保存最小执行状态；规划节点另存 AB/CD 的布尔决定。快照、工件、阶段详情及报告引用保存到 `implementation.json`、`ci.json`、`ab.json`、`release.json` 和原始证据中，不要求写入最小结果。下文的“成功记录”指这些业务记录与真实报告，不是让 Agent 从 `result.json` 查找详细字段。
+
+## 统一范围
+
+`implement` 首次改业务文件前，依据当前有效计划和实际项目确定业务根目录，保存 `artifacts/dev-flow/worktree/scope.json`。记录 `worktree_root`（相对 Ariadne project_root）、`source`、`test`、`review`，每组都有 `paths`、`exclude` 两个数组；路径相对业务根目录。后续各方读同一份范围，不各自猜测目录。新增会影响执行的输入未被覆盖时，显式更新范围并记录原因，使相关旧证据失效；不可缩小范围来复用旧成功。
+
+- `source`：业务源码、实际构建输入、依赖锁和构建配置。仅不参与构建或打包的测试文件可排除；构建确实依赖的测试相关文件仍须纳入。
+- `test`：UT 及其测试代码、fixtures、测试和覆盖率配置。真实功能测试额外依赖本地脚本或 fixtures 时，也要记录并核验其实际输入。
+- `review`：能发现累计违规改动，包含源码、测试、受保护路径，以及可能新增或删除的业务文件；通常选业务根 `.`，不能只扫描允许修改的目录。只排除已确认的运行状态、产物和生成物；不按 `.` 前缀一律排除。
+
+改动前对 review 范围用 `--manifest` 保存 `artifacts/dev-flow/worktree/baseline.json`，含范围、ID、生成时间和逐文件清单。已有基线不得因需求调整、修复或续跑覆盖。改动已存在而无基线时找题目原始清单或等价受控基线；没有依据时不把当前工作区冒充原始状态，也不认定范围门禁已通过。
+
+## 生成、记录与交接
+
+对每组使用 `dev_sim snapshot --project-root <业务根目录> <paths...> --exclude <path> ... --json`，无排除项时省略 `--exclude`。review 比对用 `--manifest`。保存实际返回的 `snapshot_id`，成功返回后记录 UTC ISO 8601 时间（例如 `date -u +%Y-%m-%dT%H:%M:%SZ`），以及实际根目录、范围和原始 JSON；不把命令输出文件写进扫描范围。三组 ID 分别记为 `source_snapshot`、`test_snapshot`、`review_snapshot`；时间分别记为 `snapshot_generated_at`（源码）、`test_snapshot_generated_at`、`review_snapshot_generated_at`。时间用于审计，不参加内容相等判断。空快照不等于 UT 已通过；必需的输入消失时核查并使旧记录失效。
+
+- `implement` 在接手时核对当前源码与实现 TODO；修改结束后重新计算源码，保存 `implementations/source.json`，并在 `implementations/implementation.json` 中记录实际快照和实现依据；固定 `result.json` 只发布最小通过状态。只证明已实现，不代替 CI 成功。
+- `ci_test` 开始、文件修改后和接纳长时结果前刷新相关快照；按子阶段分别找成功记录。最终源码/测试 ID 和时间记录在 `ci-tests/ci.json`，固定 `result.json` 只发布最小通过状态；每个 `attempts/<序号>/meta.json` 保留该次真正使用的 ID、时间、参数和上游工件引用。复用既有记录时，不伪造为本次执行，也不改写当时的快照时间。
+- `ab_validate` / `cd_release` 不定义自己的文件集合。先按共享范围核对当前 CI 的源码、测试及 review 证据仍有效，再把 CI 对应的 `source_snapshot`、`snapshot_generated_at` 和实际候选工件绑定到实验/发布记录。候选不再有效时先补 CI；用户未要求的阶段不执行。
+- Router 仅对可能复用的阶段只读计算相关当前 ID、比对产物。可在路由理由中引用核对的 ID 和记录路径，不写基线、不更新 Node 业务结果，也不替 Node 宣布新成功。缺范围、CLI 不可用或不能确认时，不跳过应执行的 Node，由相应 Node 检查或自愈。
+
+## 成功记录匹配规则
+
+在当前题目/工作区的产物中查找**同一 Node 或子阶段**、同一相关快照、相容的当前约束和参数、匹配的上游工件/部署，以及确实通过门禁且原始报告可核验的完成记录。不能只按文件时间、目录编号、`succeeded` 或“ID 相同”判断。新尝试在运行则续查同一 task ID；当前尝试失败不能被较早成功掩盖；显式重跑时也不能直接跳过。旧版本结果晚返回，只留历史。缺新字段的历史记录保留作参考，不能直接当作已匹配的通过证据。
+
+- 实现：有效实现 TODO 与实际代码证据；源码变化时先查差异，未必需要重写代码。
+- review：固定基线、当前 `review_snapshot`、目录与规则约束。
+- UT：当前 `source_snapshot` 和 `test_snapshot`、测试命令及覆盖率口径、实际报告；阈值变化可用同口径原始报告重新核验是否达标。
+- compile：`source_snapshot` 和构建参数/命令；compile 的 `--ref` 使用该 ID。deploy/functional 按匹配的工件、部署、环境、套件和实际本地验证输入判断。
+- AB/CD：各自参数、当前有效 CI 候选工件，以及 CD 所需的同工件 AB 证据（仅用户要求 AB 时）。
+
+只改不参与构建的 UT 时，review/UT 必须核对新内容；构建输入没变且旧工件有效，可以保留 compile，依赖不变的部署/功能结果也可保留。即使 AB/CD 复用同一工件，也必须先确认当前 CI 门禁重新通过。源码或构建输入变了，就从最早受影响阶段重验，不将旧工件上的成功当作新代码证据。
+
+===== ci_test/prompts/stages.md =====
+# CI 子阶段的执行契约
+
+## 五个子阶段与通过条件
+
+| 子阶段 | 操作与门禁 |
+| --- | --- |
+| rule_review | 对当前候选的完整业务代码/测试变更检查允许目录、禁止文件及任务规则，真实差异检查无违规 |
+| unit_test | 编写/补齐并运行真实 UT，退出码为 0，真实覆盖率按任务要求的 scope 和实际测量口径达标 |
+| compile | 完成 dev_sim compile，取得成功 get 和CLI 返回的 artifact；任务明确要求本地构建时，本地命令也必须成功 |
+| deploy | 用本轮有效 artifact 完成 dev_sim deploy，service/env 正确、任务 succeeded、healthy=true |
+| functional_test | 对本轮部署完成 dev_sim test，suite/service/env 正确且 verdict=passed；任务明确要求真实功能命令时也必须成功 |
+
+平台任务和本地命令是独立证据。规则 review、UT 与覆盖率使用本地工具；平台测试结果不替代 UT，平台编译结果不证明本地构建命令执行。任务要求的本地命令不得省略；未要求时不增加隐藏的必需命令。
+
+覆盖率阈值和 scope 来自最新有效 task/计划或任务明确采用的项目配置，不由 Node 降低。没有给定阈值时报告真实覆盖率，不编造“达到某个要求”。平台任务参数按任务/计划或项目惯例稳定解析；缺省可用 repo/项目名、default target、ci 环境与 functional suite，必须保存实际参数。
+
+## 本地验证与平台参数
+
+首次调用时查阅 CLI 的 tasks、compile、deploy、test 操作说明。工具缺失时按已有安装说明自行修复，不下载未知包。
+
+所有 dev_sim 调用使用 --json 和同一 Runtime project_root；动态参数用 argv 或正确 shell 引用传递。只通过 CLI 公开操作提交任务、查询状态、读取日志与结果。
+
+- compile create 的 repo/ref/target 对应当前代码；ref 必须用实际 source_snapshot。成功 get 返回的 artifact 才能用于后续部署。
+- deploy create 必须使用该有效 artifact，记录 service/env；成功 get 的 artifact/service/env 与提交一致、healthy=true。
+- test create 必须在本轮部署已成功后，使用其 service/env 与正确 suite。保存该测试与部署 ID 的依赖关系；成功 get 必须 verdict=passed。
+- 保存每次 create/metrics/status/get/progress/logs 的原始输出与实际退出码；每轮监控另存判断和下次检查时间。logs 的 next_after 只用于同一任务。
+
+终态 succeeded 之后还需核验 source_snapshot、artifact、deployment 与参数关系；五个子阶段应覆盖最终有效代码。平台标识不代替本地报告，按实际响应保存原始证据。
+
+UT 必须真实执行，原始覆盖率报告可核验。不得删除失败用例、降低断言、缩小统计 scope 或排除应测代码以假装达标；修复应符合原需求。按实测口径分别记录 statement、line 或 branch，不互相替代；已规定的阈值和分母范围保持一致。
+
+本地构建/功能命令是否必需取自当前 task/计划；对应 local_build_required/local_test_required 不得随意改为 false。要求执行时，成功阶段必须记录真实命令证据和退出码 0。
+
+编译、部署、功能测试及重试，提交或接手后立即由 Agent 单次查 `metrics`；继续监听时每 5 分钟查询原 ID 的状态和指标，再按共享 CLI 任务约定决定继续、核验终态或自愈。不按预计完工时间等待，不用脚本后台轮询。
+
+## 按原因自愈和失效
+
+- 规则违规：在允许范围内撤回/移动/修正变更，重新 review。
+- UT 失败或覆盖率不足：修正代码/测试并补用例；修改文件后重新 review 和 UT。
+- 本地真实编译/功能失败：根据真实日志修复；刷新受影响快照，从最早失效阶段重验。源码或构建输入改变时使旧构建及其下游失效；只改不参与构建的 UT 时，核验新 review/UT，仍可保留输入匹配的原工件。
+- 平台任务失败：依据状态、错误与完整日志定位；调用或平台问题按允许策略重试，只有存在代码缺陷证据才修改源码。
+- 部署参数或环境变化：保留仍有效的 review/UT/compile，重新 deploy 和 functional_test。
+- 运行中任务对应旧版本：保留审计，按策略取消旧任务，不拿旧任务结果证明新版本；新版本使用新提交身份。
+
+UT 阶段正常新增测试也会修改文件；必须回到 review 检查新测试，再执行 UT。继续 UT 时复用已写好的用例，不重复生成导致循环。快照只覆盖真实业务源码、测试和必要配置，排除 coverage/build 输出、运行日志和框架产物，避免工具生成文件造成无意义重跑。
+
+===== ci_test/prompts/artifacts.md =====
+# CI 产物与尝试记录
+
+## 产物目录与职责
+
+```text
+artifacts/dev-flow/ci-tests/
+  ci.json                          # 当前五阶段选择、任务身份、代码/参数、状态和日志游标
+  input.json                       # 本次 task
+  gate.json                        # 整体门禁和产物绑定核验
+  result.json                      # 固定最小执行结果，仅需 conclusion
+  results.jsonl                    # 已完成 CI 摘要，追加保存
+  rule-review/attempts/0001/        # 差异与规则报告
+  unit-test/attempts/0001/          # 第一次 UT 的 meta、真实报告、覆盖率和日志
+  unit-test/attempts/0002/          # 第二次 UT，独立保存
+  compile/attempts/0001/            # CLI 编译响应及要求的本地构建报告
+  deploy/attempts/0001/             # CLI 部署响应与参数
+  functional-test/attempts/0001/    # CLI 测试响应及要求的本地功能报告
+  logs/                           # 查询、诊断和自愈过程
+  recovery.jsonl                  # 追加失败、自愈与重试
+  failure.json                    # 前置缺失或无法继续时的诊断
+```
+
+## 保留原始证据
+
+- ci.json、input.json、gate.json、result.json 是固定的当前入口，随本次执行更新；ci.json 中的 stages 报告引用指向当前选中的有效子阶段执行；result.json 只记录最小 conclusion。
+- 每次实际执行一个子阶段，创建该阶段自己的业务测试序号目录，如 unit-test/attempts/0001/、0002/。它不是 Ariadne 的 Attempt ID，也不新增用户 input。
+- 每次目录保存 meta.json、真实报告、覆盖率原始文件（UT）、命令/任务响应和日志。meta.json 记录该次实际 task、代码快照、相关约束/参数、依赖产物、真实任务 ID 与最终状态，并按共享约定记录实际使用的快照 ID 和生成时间。
+- 同一CLI 任务的多次查询仍属于同一次执行，只更新运行状态、保存观察响应并追加日志；任务结束后该执行的报告与结果不再改写。重跑命令或新建CLI 任务才使用新的序号。
+- 已完成的整次 CI 摘要追加到 results.jsonl；当前入口 result.json 发布最新最小执行结果。历史摘要引用各自的历史报告，不把全部日志复制进摘要。
+
+## 更新当前结果
+
+1. 真正开始重验某个子阶段前，记录新执行身份与输入，把当前阶段指向新目录并标记 running/pending，整体门禁改为未通过；旧成功的 current result 不再有效，撤下成功入口。旧执行报告和已追加摘要保留。
+2. 执行期间更新新目录的状态和观察记录。新执行失败时，当前阶段保持 failed，整体门禁不能由旧成功记录兜底；在 Node 内自愈后创建下一次执行。
+3. 新执行成功且输入/版本/依赖仍符合当前请求时，把当前阶段引用更新为这次成功报告。其他可复用阶段保持原引用，不强行重跑或改写其报告。
+4. 五项当前引用都通过，并且版本/产物/环境对齐后，按同一次逻辑执行身份去重追加最终摘要，再原子发布最新 result.json。
+
+例如版本 A 的 UT 在 0001 通过；代码修改后版本 B 的 UT 在 0002 失败，此时当前 UT 和整体 gate 都不能继续显示成功。修复后的版本 C 在 0003 通过后，当前引用指向 0003，0001/0002 留作历史；其他受代码变更影响的阶段也要重验。
+
+每个阶段可以引用不同的执行序号，只要它们都符合当前代码与相关规则/参数、依赖关系。不能简单挑最大序号或最后返回的 succeeded 拼成完整 CI；旧版本异步任务晚到的成功只落其历史目录，不替换当前阶段。显式要求重新测试时，旧成功报告不能让该新测试直接跳过或掩盖新失败。
+
+主 ci.json 在原位置持续更新；子阶段报告按 attempts/序号保留，已完成 CI 摘要追加 results.jsonl。当前引用更新不改写历史报告。开始修改/重验时使旧成功结果失效，五项通过并保存完整证据后最后原子发布成功 result.json。
+
+## 输出前校验
+
+- 从当前尝试和仍有效的复用记录得到完整的五阶段 `stages` 并保存在 ci.json；从这些 `stages.<阶段>.status` 逐项生成 `gate.checks.<阶段>`，不能独立推断或从旧门禁复制。`artifact_alignment` 单独依据当前产物绑定核验；未核验则为 `not_run`，不能用它覆盖任一阶段状态。业务主产物包含五阶段，固定 result.json 不要求这些详细字段；未执行且无可复用证据的阶段为 `not_run`，不造任务 ID 或平台报告。
+- 先核对五项一致并保存当前 `gate.json`；确实失败或前置缺失时另写 `failure.json`，记录最早阻塞、实际状态及已有证据，不发布成功入口。返回输出前复查其状态与已写入的门禁一致。
+- 业务记录里的本地引用和证据由 Agent 核验存在、可读取且对应当前尝试；平台标识来自已保存的 CLI 原始响应。
+- 分开呈现本地命令与平台阶段；按原始覆盖率报告口径填对应字段。Schema 不能证明文件存在或版本绑定，Node 必须核查。

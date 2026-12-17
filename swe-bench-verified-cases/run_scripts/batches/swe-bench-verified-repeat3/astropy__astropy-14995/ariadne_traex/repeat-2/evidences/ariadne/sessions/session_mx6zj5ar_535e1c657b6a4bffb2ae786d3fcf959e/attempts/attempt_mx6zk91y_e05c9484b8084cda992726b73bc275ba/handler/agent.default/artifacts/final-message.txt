@@ -1,0 +1,50 @@
+修复完成，最终变更保留在工作区。
+
+## 根因
+
+`astropy/nddata/mixins/ndarithmetic.py:485` 的 `_arithmetic_mask` 只覆盖了三种情况：双方都无 mask、`self.mask is None`、`operand is None`（collapse 操作）。当 `self.mask` 存在而 `operand.mask is None` 时落入最后分支，调用 `handle_mask(self.mask, None)`：
+
+- `np.bitwise_or(mask_array, None)` → `TypeError: unsupported operand type(s) for |: 'int' and 'NoneType'`
+- 默认的 `np.logical_or` 虽不抛错，但会静默生成含 `None` 的 object 数组（错误结果），这也是既有测试未暴露该缺陷的原因。
+
+## 修复（仅源码，未改测试）
+
+```diff
+diff --git a/astropy/nddata/mixins/ndarithmetic.py b/astropy/nddata/mixins/ndarithmetic.py
+index 4153dfc..b82c41b 100644
+--- a/astropy/nddata/mixins/ndarithmetic.py
++++ b/astropy/nddata/mixins/ndarithmetic.py
+@@ -520,7 +520,9 @@ class NDArithmeticMixin:
+         elif self.mask is None and operand is not None:
+             # Make a copy so there is no reference in the result.
+             return deepcopy(operand.mask)
+-        elif operand is None:
++        elif operand is None or operand.mask is None:
++            # If only ``self`` has a mask (or this is a collapse operation),
++            # there is nothing to combine it with, so just copy it.
+             return deepcopy(self.mask)
+         else:
+             # Now lets calculate the resulting mask (operation enforces copy)
+```
+
+这与该函数 docstring 声明的契约一致：“If only one mask was present this mask is returned.”，且不改动双方均有 mask 时的 `handle_mask` 行为。
+
+## 验证
+
+**issue 全部情形（本地复现脚本，`handle_mask=np.bitwise_or`）均 PASS：**
+
+| 情形 | 结果 |
+|---|---|
+| 无 mask × 常量 | `mask=None` |
+| 无 mask × 无 mask | `mask=None` |
+| mask × 常量 | 原 mask 完整复制 |
+| mask × mask | 原 mask（逐元素 `\|`） |
+| mask × 无 mask | 原 mask 完整复制 |
+
+另额外验证通过：反向顺序（无 mask × mask）、`add/subtract/multiply/divide` 四种运算、类方法双操作数调用、输出 mask 为深拷贝（修改输出不影响原 mask）、`mask \| mask2` 组合语义不变、默认 `logical_or` 现在也返回正确的 int 数组而非含 `None` 的 object 数组。
+
+**仓库测试（`.swe-bench/run-tests`）：**
+- `astropy/nddata/mixins/tests/test_ndarithmetic.py`：**179 passed**
+- `astropy/nddata` 全目录（含 CCDData 等复用该 mixin 的测试）：**1033 passed**
+
+工作区仅有 `astropy/nddata/mixins/ndarithmetic.py` 一处修改，无新增/未跟踪文件，未执行任何网络或安装操作。

@@ -1,0 +1,477 @@
+--- initial/README.md
++++ candidate/README.md
+@@ -154,6 +154,9 @@
+ result.Map() map[string]gjson.Result
+ result.Get(path string) Result
+ result.ForEach(iterator func(key, value Result) bool)
++result.All() iter.Seq2[Result, Result]
++result.Keys() iter.Seq[Result]
++result.Values() iter.Seq[Result]
+ result.Less(token Result, caseSensitive bool) bool
+ ```
+ 
+@@ -350,6 +353,35 @@
+ 	return true // keep iterating
+ })
+ ```
++
++Requires Go 1.23 or later. The `All` method provides the same iteration as `ForEach`
++but as an iterator that can be used directly with a `range` statement:
++
++```go
++for key, value := range result.All() {
++	println(key.String(), value.String())
++}
++```
++
++`Keys` and `Values` project only the keys or only the values of that sequence:
++
++```go
++for key := range result.Keys() {
++	println(key.String())
++}
++
++for value := range result.Values() {
++	println(value.String())
++}
++```
++
++All three iterators match `ForEach` semantics. For an object, keys are the member
++names in their original JSON order; for an array, keys are the numeric indexes
++starting at zero; for a missing value or an empty container no items are yielded;
++for any other scalar exactly one item is yielded (with a zero-value key). Keys and
++values are not reordered or deduplicated, the original result is never modified,
++and breaking out of the loop (or the iterator's yield returning `false`) stops
++iteration immediately.
+ 
+ ## Simple Parse and Get
+ 
+--- initial/gjson.go
++++ candidate/gjson.go
+@@ -8,6 +8,7 @@
+ package gjson
+ 
+ import (
++	"iter"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -304,6 +305,144 @@
+ 			return
+ 		}
+ 		idx++
++	}
++}
++
++// All returns an iterator over the key/value pairs of the result.
++//
++// If the result represents a non-existent value, then no pairs will be
++// iterated. If the result is an Object, the key and value of each item are
++// yielded in the original order of the raw JSON. If the result is an Array,
++// the numeric index, starting at zero, is yielded as the key. If the result is
++// not a JSON array or object, exactly one pair is yielded with a zero-value key
++// and the result as the value.
++//
++// The returned iterator can be used directly with a range statement:
++//
++//	for key, value := range result.All() {
++//		println(key.String(), value.String())
++//	}
++//
++// Breaking out of the loop, or returning false from the yield function, stops
++// iteration immediately. The semantics match ForEach.
++func (t Result) All() iter.Seq2[Result, Result] {
++	return func(yield func(Result, Result) bool) {
++		if !t.Exists() {
++			return
++		}
++		if t.Type != JSON {
++			yield(Result{}, t)
++			return
++		}
++		json := t.Raw
++		var obj bool
++		var i int
++		var key, value Result
++		for ; i < len(json); i++ {
++			if json[i] == '{' {
++				i++
++				key.Type = String
++				obj = true
++				break
++			} else if json[i] == '[' {
++				i++
++				key.Type = Number
++				key.Num = -1
++				break
++			}
++			if json[i] > ' ' {
++				return
++			}
++		}
++		var str string
++		var vesc bool
++		var ok bool
++		var idx int
++		for ; i < len(json); i++ {
++			if obj {
++				if json[i] != '"' {
++					continue
++				}
++				s := i
++				i, str, vesc, ok = parseString(json, i+1)
++				if !ok {
++					return
++				}
++				if vesc {
++					key.Str = unescape(str[1 : len(str)-1])
++				} else {
++					key.Str = str[1 : len(str)-1]
++				}
++				key.Raw = str
++				key.Index = s + t.Index
++			} else {
++				key.Num += 1
++			}
++			for ; i < len(json); i++ {
++				if json[i] <= ' ' || json[i] == ',' || json[i] == ':' {
++					continue
++				}
++				break
++			}
++			s := i
++			i, value, ok = parseAny(json, i, true)
++			if !ok {
++				return
++			}
++			if t.Indexes != nil {
++				if idx < len(t.Indexes) {
++					value.Index = t.Indexes[idx]
++				}
++			} else {
++				value.Index = s + t.Index
++			}
++			if !yield(key, value) {
++				return
++			}
++			idx++
++		}
++	}
++}
++
++// Keys returns an iterator over just the keys that would be yielded by All.
++//
++// It can be used directly with a range statement:
++//
++//	for key := range result.Keys() {
++//		println(key.String())
++//	}
++//
++// The keys are not reordered or deduplicated, and the original result is not
++// modified. The semantics match All and ForEach, including stopping immediately
++// on break or when the yield function returns false.
++func (t Result) Keys() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		for key := range t.All() {
++			if !yield(key) {
++				return
++			}
++		}
++	}
++}
++
++// Values returns an iterator over just the values that would be yielded by All.
++//
++// It can be used directly with a range statement:
++//
++//	for value := range result.Values() {
++//		println(value.String())
++//	}
++//
++// The values are not reordered or deduplicated, and the original result is not
++// modified. The semantics match All and ForEach, including stopping immediately
++// on break or when the yield function returns false.
++func (t Result) Values() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		for _, value := range t.All() {
++			if !yield(value) {
++				return
++			}
++		}
+ 	}
+ }
+ 
+--- initial/go.mod
++++ candidate/go.mod
+@@ -1,6 +1,6 @@
+ module github.com/tidwall/gjson
+ 
+-go 1.12
++go 1.23
+ 
+ require (
+ 	github.com/tidwall/match v1.1.1
+--- initial/iter_test.go
++++ candidate/iter_test.go
+@@ -0,0 +1,261 @@
++package gjson
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++)
++
++// sameResult compares all exported fields of two Results, including the
++// Indexes slice, so that iteration-invariance can be asserted exactly.
++func sameResult(a, b Result) bool {
++	return a.Type == b.Type &&
++		a.Raw == b.Raw &&
++		a.Str == b.Str &&
++		a.Num == b.Num &&
++		a.Index == b.Index &&
++		reflect.DeepEqual(a.Indexes, b.Indexes)
++}
++
++// collectForEach gathers the exact key/value sequence produced by ForEach for
++// comparison against the new iterator methods.
++func collectForEach(res Result) (keys, vals []Result) {
++	res.ForEach(func(k, v Result) bool {
++		keys = append(keys, k)
++		vals = append(vals, v)
++		return true
++	})
++	return
++}
++
++func collectAll(res Result) (keys, vals []Result) {
++	for k, v := range res.All() {
++		keys = append(keys, k)
++		vals = append(vals, v)
++	}
++	return
++}
++
++func countAll(res Result) int {
++	keys, _ := collectAll(res)
++	return len(keys)
++}
++
++func TestResultAllObjectOrder(t *testing.T) {
++	res := Parse(`{"z":1,"a":{"n":2},"m":[3,4]}`)
++	var keys, raw []string
++	for k, v := range res.All() {
++		assert(t, k.Type == String)
++		keys = append(keys, k.String())
++		raw = append(raw, v.Raw)
++	}
++	assert(t, strings.Join(keys, ",") == "z,a,m")
++	assert(t, strings.Join(raw, ",") == "1,{\"n\":2},[3,4]")
++}
++
++func TestResultAllArrayIndexKeys(t *testing.T) {
++	res := Parse(`[10,20,30]`)
++	var keys []int
++	var raw []string
++	for k, v := range res.All() {
++		assert(t, k.Type == Number)
++		assert(t, k.Num == float64(len(keys)))
++		keys = append(keys, int(k.Num))
++		raw = append(raw, v.Raw)
++	}
++	assert(t, len(keys) == 3)
++	assert(t, keys[0] == 0 && keys[1] == 1 && keys[2] == 2)
++	assert(t, strings.Join(raw, ",") == "10,20,30")
++}
++
++func TestResultAllBoundaries(t *testing.T) {
++	// Non-existent value yields nothing.
++	assert(t, countAll(Get(`{"a":1}`, "missing")) == 0)
++	// Empty object and empty array yield nothing.
++	assert(t, countAll(Parse(`{}`)) == 0)
++	assert(t, countAll(Parse(`[]`)) == 0)
++
++	// Scalar (non-JSON) yields exactly one pair: zero key and the value itself.
++	for _, scalar := range []Result{
++		{Type: String, Str: "hello"},
++		{Type: Number, Num: 42},
++		{Type: True},
++		{Type: False},
++	} {
++		keys, vals := collectAll(scalar)
++		assert(t, len(keys) == 1)
++		assert(t, len(vals) == 1)
++		assert(t, sameResult(keys[0], Result{}))
++		assert(t, sameResult(vals[0], scalar))
++	}
++
++	// A JSON null exists, so it is treated like any other scalar.
++	null := Get(`{"a":null}`, "a")
++	keys, vals := collectAll(null)
++	assert(t, len(keys) == 1)
++	assert(t, len(vals) == 1)
++	assert(t, sameResult(keys[0], Result{}))
++	assert(t, vals[0].Type == Null && vals[0].Raw == "null")
++}
++
++func TestResultAllMatchesForEach(t *testing.T) {
++	corpus := []string{
++		`{"name":{"first":"Janet","last":"Prichard"},"age":47}`,
++		`[1,2,{"a":[3,4]},null,true,"x"]`,
++		`{"a":1,"b":2,"c":3}`,
++		`[]`,
++		`{}`,
++		`"scalar"`,
++		`47`,
++		`true`,
++		`null`,
++	}
++	for _, js := range corpus {
++		res := Parse(js)
++		fk, fv := collectForEach(res)
++		ak, av := collectAll(res)
++		assert(t, len(fk) == len(ak))
++		for i := range fk {
++			assert(t, sameResult(fk[i], ak[i]))
++			assert(t, sameResult(fv[i], av[i]))
++		}
++	}
++}
++
++func TestResultAllBreakStops(t *testing.T) {
++	res := Parse(`[1,2,3,4,5]`)
++	count := 0
++	for k, v := range res.All() {
++		_ = k
++		_ = v
++		count++
++		break
++	}
++	assert(t, count == 1)
++
++	// Returning false from the yield function also stops immediately.
++	count = 0
++	res.All()(func(k, v Result) bool {
++		_ = k
++		_ = v
++		count++
++		return false
++	})
++	assert(t, count == 1)
++}
++
++func TestResultKeysValuesProjection(t *testing.T) {
++	res := Parse(`{"z":1,"a":[1,1,2],"m":"x"}`)
++
++	var keys []string
++	for k := range res.Keys() {
++		assert(t, k.Type == String)
++		keys = append(keys, k.String())
++	}
++	assert(t, strings.Join(keys, ",") == "z,a,m")
++
++	var vals []string
++	for v := range res.Values() {
++		vals = append(vals, v.Raw)
++	}
++	assert(t, strings.Join(vals, ",") == "1,[1,1,2],\"x\"")
++
++	// Keys/Values preserve duplicates and do not reorder or deduplicate.
++	dup := Parse(`[7,7,8,8,9]`)
++	var dk []int
++	var dv []string
++	for k := range dup.Keys() {
++		dk = append(dk, int(k.Num))
++	}
++	for v := range dup.Values() {
++		dv = append(dv, v.Raw)
++	}
++	assert(t, len(dk) == 5)
++	assert(t, dk[0] == 0 && dk[1] == 1 && dk[2] == 2 && dk[3] == 3 && dk[4] == 4)
++	assert(t, strings.Join(dv, ",") == "7,7,8,8,9")
++}
++
++func TestResultKeysValuesBoundaries(t *testing.T) {
++	// Missing and empty containers yield nothing.
++	assert(t, len(collectKeys(Get(`{"a":1}`, "missing"))) == 0)
++	assert(t, len(collectKeys(Parse(`{}`))) == 0)
++	assert(t, len(collectValues(Parse(`{}`))) == 0)
++	assert(t, len(collectKeys(Parse(`[]`))) == 0)
++	assert(t, len(collectValues(Parse(`[]`))) == 0)
++
++	// Scalar: Keys yields one zero key, Values yields one scalar value.
++	scalar := Result{Type: Number, Num: 42}
++	ks := collectKeys(scalar)
++	vs := collectValues(scalar)
++	assert(t, len(ks) == 1 && sameResult(ks[0], Result{}))
++	assert(t, len(vs) == 1 && sameResult(vs[0], scalar))
++}
++
++func collectKeys(res Result) []Result {
++	var out []Result
++	for k := range res.Keys() {
++		out = append(out, k)
++	}
++	return out
++}
++
++func collectValues(res Result) []Result {
++	var out []Result
++	for v := range res.Values() {
++		out = append(out, v)
++	}
++	return out
++}
++
++func TestResultKeysValuesBreakStops(t *testing.T) {
++	res := Parse(`[1,2,3,4,5]`)
++
++	count := 0
++	for range res.Keys() {
++		count++
++		break
++	}
++	assert(t, count == 1)
++
++	count = 0
++	for range res.Values() {
++		count++
++		break
++	}
++	assert(t, count == 1)
++
++	count = 0
++	res.Keys()(func(k Result) bool {
++		_ = k
++		count++
++		return false
++	})
++	assert(t, count == 1)
++
++	count = 0
++	res.Values()(func(v Result) bool {
++		_ = v
++		count++
++		return false
++	})
++	assert(t, count == 1)
++}
++
++func TestResultIteratorsDoNotModifyOriginal(t *testing.T) {
++	res := Parse(`{"a":[1,2],"b":{"c":3}}`)
++	before := res
++
++	for k, v := range res.All() {
++		_ = k
++		_ = v
++	}
++	assert(t, sameResult(res, before))
++
++	for range res.Keys() {
++	}
++	assert(t, sameResult(res, before))
++
++	for range res.Values() {
++	}
++	assert(t, sameResult(res, before))
++}

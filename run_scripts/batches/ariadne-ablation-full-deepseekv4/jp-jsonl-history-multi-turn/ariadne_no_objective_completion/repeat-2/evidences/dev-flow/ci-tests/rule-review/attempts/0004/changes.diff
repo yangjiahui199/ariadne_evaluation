@@ -1,0 +1,210 @@
+# turn5 增量真实差异（turn4 jp_test.go → turn5 jp_test.go）
+# turn4 jp_test.go 由 artifacts/dev-flow/ci-tests/rule-review/attempts/0003/changes.diff 中 jp_test.go 新增段重构得到
+# jp.go / go.mod / go.sum 本轮未改动（source_snapshot 与 turn4 相同）
+
+--- /tmp/turn4_jp_test.go	2026-12-05 22:23:26.628952560 +0800
++++ jp_test.go	2026-12-05 22:12:27.058653197 +0800
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"errors"
+ 	"fmt"
+@@ -475,31 +476,56 @@
+ // parsing and stdin/-f paths.
+ 
+ var (
+-	buildOnce sync.Once
+-	builtJP   string
+-	buildErr  error
++	builtJP  string
++	buildErr error
++	builtDir string
+ )
+ 
+-func jpBinary(t *testing.T) string {
+-	t.Helper()
+-	buildOnce.Do(func() {
+-		dir, err := os.MkdirTemp("", "jp-test-bin-*")
+-		if err != nil {
+-			buildErr = err
+-			return
+-		}
++// TestMain builds the jp binary once into a temporary directory and removes it
++// when the test binary exits, so the subprocess-based regression tests never
++// leave a compiled binary or its directory behind.
++func TestMain(m *testing.M) {
++	dir, err := os.MkdirTemp("", "jp-test-bin-*")
++	if err != nil {
++		buildErr = err
++	} else {
++		builtDir = dir
+ 		builtJP = filepath.Join(dir, "jp")
+-		out, err := exec.Command("go", "build", "-o", builtJP, ".").CombinedOutput()
+-		if err != nil {
+-			buildErr = fmt.Errorf("go build: %v: %s", err, out)
++		out, buildOut := exec.Command("go", "build", "-o", builtJP, ".").CombinedOutput()
++		if buildOut != nil {
++			buildErr = fmt.Errorf("go build: %v: %s", buildOut, out)
+ 		}
+-	})
++	}
++	code := m.Run()
++	if builtDir != "" {
++		_ = os.RemoveAll(builtDir)
++	}
++	os.Exit(code)
++}
++
++func jpBinary(t *testing.T) string {
++	t.Helper()
+ 	if buildErr != nil {
+ 		t.Fatalf("building jp: %v", buildErr)
+ 	}
+ 	return builtJP
+ }
+ 
++// waitCmd waits for cmd to exit, killing it and failing the wait with an error
++// if it does not exit within timeout. It must only be called once per process.
++func waitCmd(cmd *exec.Cmd, timeout time.Duration) error {
++	done := make(chan error, 1)
++	go func() { done <- cmd.Wait() }()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(timeout):
++		_ = cmd.Process.Kill()
++		<-done
++		return fmt.Errorf("jp did not exit within %s", timeout)
++	}
++}
++
+ func runJP(t *testing.T, stdin string, args ...string) (int, string, string) {
+ 	t.Helper()
+ 	cmd := exec.Command(jpBinary(t), args...)
+@@ -713,3 +739,123 @@
+ 		t.Fatalf("--max-record-bytes: stderr missing option name: %q", stderr)
+ 	}
+ }
++
++// The two tests below exercise the real jp subprocess rather than the in-process
++// runJSONL helper, proving the streaming and skip-recovery behaviour across a
++// true process boundary. Each manages its own stdin/stdout pipes, waits for the
++// process with an explicit timeout, and reaps the child and its pipes even when
++// an assertion fails partway through.
++
++func TestCLIJSONLSubprocessStreamsBeforeEOF(t *testing.T) {
++	cmd := exec.Command(jpBinary(t), "--jsonl", "foo")
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var stderr bytes.Buffer
++	cmd.Stderr = &stderr
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++
++	waited := false
++	defer func() {
++		_ = stdin.Close()
++		_ = stdout.Close()
++		if !waited {
++			_ = cmd.Wait()
++		}
++	}()
++
++	// Write the first complete record and keep stdin open: the result must be
++	// readable before stdin is closed (i.e. before the process sees EOF).
++	if _, err := stdin.Write([]byte(`{"foo":"bar"}` + "\n")); err != nil {
++		t.Fatal(err)
++	}
++
++	firstLine := make(chan string, 1)
++	readErr := make(chan error, 1)
++	go func() {
++		r := bufio.NewReader(stdout)
++		line, err := r.ReadString('\n')
++		if err != nil && err != io.EOF {
++			readErr <- err
++			return
++		}
++		firstLine <- line
++	}()
++
++	select {
++	case line := <-firstLine:
++		if line != "\"bar\"\n" {
++			t.Fatalf("first streamed line = %q, want %q", line, "\"bar\"\n")
++		}
++	case err := <-readErr:
++		t.Fatalf("reading first output line: %v (stderr=%q)", err, stderr.String())
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for first output before stdin was closed")
++	}
++
++	// Now close stdin and confirm the process exits cleanly.
++	if err := stdin.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := waitCmd(cmd, 10*time.Second); err != nil {
++		t.Fatalf("jp exited with error: %v (stderr=%q)", err, stderr.String())
++	}
++	waited = true
++}
++
++func TestCLIJSONLSubprocessSkipOverlongRecovers(t *testing.T) {
++	cmd := exec.Command(jpBinary(t), "--jsonl", "--on-error=skip", "--max-record-bytes=9", "foo")
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var stdout, stderr bytes.Buffer
++	cmd.Stdout = &stdout
++	cmd.Stderr = &stderr
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++
++	waited := false
++	defer func() {
++		_ = stdin.Close()
++		if !waited {
++			_ = cmd.Wait()
++		}
++	}()
++
++	// One valid record, one overlong record (10 bytes at N=9) and one more valid
++	// record; the overlong one must be bounded-discarded and the next processed.
++	if _, err := io.WriteString(stdin, `{"foo":1}`+"\n"+`{"foo":10}`+"\n"+`{"foo":3}`+"\n"); err != nil {
++		t.Fatal(err)
++	}
++	if err := stdin.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	err = waitCmd(cmd, 10*time.Second)
++	waited = true
++	if err == nil {
++		t.Fatalf("expected exit code 2, got success; stdout=%q stderr=%q", stdout.String(), stderr.String())
++	}
++	ee, ok := err.(*exec.ExitError)
++	if !ok {
++		t.Fatalf("running jp: %v", err)
++	}
++	if code := ee.ExitCode(); code != 2 {
++		t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
++	}
++	if stdout.String() != "1\n3\n" {
++		t.Fatalf("unexpected output: %q", stdout.String())
++	}
++	if !strings.Contains(stderr.String(), "line 2") {
++		t.Fatalf("stderr missing physical line number: %q", stderr.String())
++	}
++}

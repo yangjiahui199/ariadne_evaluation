@@ -1,0 +1,152 @@
+diff --git a/README.md b/README.md
+index ef4efaf..cb84d5e 100644
+--- a/README.md
++++ b/README.md
+@@ -105,6 +105,80 @@ $ jp -f /tmp/input.json foo.bar
+ "baz"
+ ```
+ 
++## JSON Lines Mode
++
++Use ``--jsonl`` to treat the input as [JSON Lines](http://jsonlines.org): one
++JSON value per line. Each line is evaluated independently against the same
++JMESPath expression (compiled once) and printed as one compact JSON value per
++line, in input order. Results are emitted immediately as each line is read,
++without waiting for EOF or reading the whole input into memory.
++
++```
++$ printf '{"a":1}\n{"a":2}' | jp --jsonl a
++1
++2
++```
++
++Input comes from stdin or ``-f/--filename``, exactly as in the single-document
++mode. Line endings may be LF, CRLF, or a final line with no newline. Blank
++lines (containing only JSON whitespace) are skipped. Every non-blank line must
++contain exactly one valid JSON value; a line with multiple values or trailing
++non-whitespace content is an invalid record. The expression may be a positional
++argument or read from ``-e/--expr-file``, and an empty result is printed as
++``null``:
++
++```
++$ printf '{"a":1}\n{"b":2}' | jp --jsonl a
++1
++null
++```
++
++The ``-c/--compact`` option may be combined with ``--jsonl``; JSON Lines output
++is always compact, so ``-c`` has no effect. ``--jsonl`` cannot be combined with
++``--ast`` or with an enabled ``-u/--unquoted`` (including ``JP_UNQUOTED``).
++
++### Error handling
++
++``--on-error=stop|skip`` controls what happens on a bad record. The default is
++``stop``: ``jp`` writes a diagnostic to stderr and exits immediately, keeping
++any results already printed. With ``skip``, ``jp`` writes a diagnostic, skips
++the bad record, continues with the following records, and exits non-zero if any
++record was skipped.
++
++A record can fail in three ways, each reported on stderr with its 1-based
++physical line number and an error category:
++
++* ``invalid-json`` — the line is not exactly one valid JSON value.
++* ``record-too-long`` — the line exceeds ``--max-record-bytes``.
++* ``evaluation-error`` — the JMESPath expression failed to evaluate.
++
++Fatal errors are never skipped: a missing or unreadable expression file, a
++syntax error in the expression, an input file that cannot be opened, a stream
++read/write failure, and a result that cannot be encoded as JSON all terminate
++immediately.
++
++### Length limit
++
++``--max-record-bytes=N`` bounds a single record's length in bytes (default
++``10485776``, range ``1..67108864``). The length counts the record's raw bytes
++including in-line whitespace but excludes the LF or CRLF terminator. A record of
++exactly ``N`` bytes is allowed; ``N+1`` bytes is ``record-too-long``. The length
++check happens before the blank-line check, so an over-long line is always
++reported even if it is only whitespace. In ``skip`` mode, an over-long line is
++discarded using bounded memory, without buffering the whole line.
++
++### Exit codes
++
++| Code | Meaning |
++| --- | --- |
++| 0 | All records processed successfully. |
++| 1 | Usage/configuration error or fatal error (invalid options, expression read/compile failure, input file cannot be opened, stream read/write failure). |
++| 2 | A record-level error occurred (invalid JSON, record too long, or evaluation error), subject to ``--on-error``. |
++| 3 | A result could not be encoded as JSON. |
++
++``--on-error`` and ``--max-record-bytes`` are only valid with ``--jsonl``; using
++either without ``--jsonl`` exits with code 1.
++
+ ## Unquoted Output
+ 
+ [[Notice]] the output of the above command is ``"baz"``, that is,
+diff --git a/jp.go b/jp.go
+index c8e284b..4d2d278 100644
+--- a/jp.go
++++ b/jp.go
+@@ -41,6 +41,20 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Treat input as JSON Lines: one JSON value per line, evaluated independently and printed as one compact JSON value per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "JSON Lines error policy: \"stop\" (default, exit at the first bad record) or \"skip\" (skip bad records, exit non-zero at the end).",
++		},
++		cli.IntFlag{
++			Name:  "max-record-bytes",
++			Value: 10485776,
++			Usage: "JSON Lines maximum record length in bytes (1..67108864, default 10485776).",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -57,7 +71,41 @@ func errMsg(msg string, a ...interface{}) int {
+ 	return 1
+ }
+ 
++// validateJSONLOptions checks the JSON Lines related options. It returns 0
++// when the invocation is valid, or a non-zero exit code after writing a
++// diagnostic to stderr.
++func validateJSONLOptions(c *cli.Context) int {
++	jsonl := c.Bool("jsonl")
++	if !jsonl {
++		if c.IsSet("on-error") || c.IsSet("max-record-bytes") {
++			return errMsg("The --on-error and --max-record-bytes options require --jsonl.")
++		}
++		return 0
++	}
++	if c.Bool("ast") {
++		return errMsg("--jsonl cannot be combined with --ast.")
++	}
++	if c.Bool("unquoted") {
++		return errMsg("--jsonl cannot be combined with --unquoted (or the JP_UNQUOTED environment variable).")
++	}
++	onError := c.String("on-error")
++	if onError != "stop" && onError != "skip" {
++		return errMsg("Invalid --on-error value %q: must be \"stop\" or \"skip\".", onError)
++	}
++	maxRecordBytes := c.Int("max-record-bytes")
++	if maxRecordBytes < 1 || maxRecordBytes > maxMaxRecordBytes {
++		return errMsg("Invalid --max-record-bytes value %d: must be between 1 and %d.", maxRecordBytes, maxMaxRecordBytes)
++	}
++	return 0
++}
++
+ func runMain(c *cli.Context) int {
++	if code := validateJSONLOptions(c); code != 0 {
++		return code
++	}
++	if c.Bool("jsonl") {
++		return runJSONL(c)
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))

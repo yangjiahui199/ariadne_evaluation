@@ -1,0 +1,41 @@
+本地 review 与 UT 已完成。结论如下。
+
+## 复核结果
+
+### 1. `jmespath/parser.py` 缓存逻辑（jmespath/parser.py:70-97, 496-516）
+
+- **保留 `Parser._CACHE` 与默认上限 512**：`_CACHE = {}`、`_MAX_SIZE = 512` 仍为类属性（第 76-77 行）。
+- **FIFO 有界单条逐出**：`_free_cache_entries()` 逐出 `next(iter(self._CACHE))`（插入序 dict 的最早键），一次只删一条、不批量清空；逐出发生在写入新结果**之前**，因此缓存不会瞬时超出上限（第 90-96 行）。
+- **淘汰期竞争处理**：`_free_cache_entries()` 捕获迭代的 `StopIteration`/`RuntimeError` 与 `del` 的 `KeyError` 并返回 `False`；`parse()` 在满且逐出失败时直接返回已解析结果、**不写缓存**、不把竞态异常抛给调用方（第 496-511、90-95 行）。
+
+### 2. 原有契约保持
+
+- **`Parser.purge()`**：实现未变（`cls._CACHE.clear()`，第 513-516 行）；生产代码仅 `perf/perftest.py` 使用，签名/语义不变。
+- **缓存命中对象复用**：`parse()` 命中路径未变（`if cached is not None: return cached`），返回同一 `ParsedResult` 对象；`test_cache_hit_reuses_same_object` 用 `assertIs` 断言同一性。
+- **正常表达式结果与语法错误**：`_do_parse`/`_parse` 未改动，解析异常仍先于任何缓存写入前抛出；缓存命中/未命中均返回正确的 `ParsedResult`。
+
+### 3. `tests/test_parser.py` 回归
+
+新增 `TestParserCacheEvictionFifo`（8 个用例）：容量不超上限、FIFO 单条逐出、命中不重排、对象复用、purge 语义、三种竞态（最老键被并发删/迭代期变更/缓存被清空）下结果正确且不写缓存。`setUp`/`tearDown` 重置类级 `_CACHE`，避免顺序依赖与竞态子类泄漏。原有 `TestParserCaching` 用例保留。
+
+### 4. `CHANGELOG.rst`
+
+`Unreleased` 段准确描述了 FIFO 有界、单条逐出、命中不重排及竞态不回传行为，与实现一致。
+
+### 5. 范围确认
+
+`git status` 仅 `jmespath/parser.py`、`tests/test_parser.py`、`CHANGELOG.rst` 三个文件被修改，均在允许范围内；未执行编译/部署/功能测试/AB/CD。
+
+## UT 执行结果（已保存）
+
+- **命令**：`python3 -m unittest tests.test_parser tests.test_search`
+- **退出码**：`0`
+- **结果**：`Ran 55 tests in 0.139s` → `OK (skipped=1)`
+
+已保存到：
+- `artifacts/dev-flow/ci-tests/unit-test/attempts/0003/result.txt`
+- `artifacts/dev-flow/ci-tests/unit-test/attempts/0003/meta.json`
+
+（`skipped=1` 为既有平台相关跳过，与本次缓存改动无关；测试数较上轮 53 增至 55，对应新增 FIFO 用例，全部通过。）
+
+本次仅做本地 review 与 UT，无需人工确认，任务完成。

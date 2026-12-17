@@ -1,0 +1,719 @@
+=== time.py ===
+     1	"""Time humanizing functions.
+     2	
+     3	These are largely borrowed from Django's `contrib.humanize`.
+     4	"""
+     5	
+     6	from __future__ import annotations
+     7	
+     8	__lazy_modules__ = {"humanize.i18n", "humanize.number"}
+     9	
+    10	from enum import Enum
+    11	from functools import total_ordering
+    12	
+    13	from .i18n import _gettext as _
+    14	from .i18n import _ngettext
+    15	from .number import intcomma
+    16	
+    17	TYPE_CHECKING = False
+    18	if TYPE_CHECKING:
+    19	    import datetime as dt
+    20	    from collections.abc import Iterable
+    21	    from typing import Any
+    22	
+    23	__all__ = [
+    24	    "naturaldate",
+    25	    "naturalday",
+    26	    "naturaldelta",
+    27	    "naturaltime",
+    28	    "precisedelta",
+    29	]
+    30	
+    31	
+    32	@total_ordering
+    33	class Unit(Enum):
+    34	    MICROSECONDS = 0
+    35	    MILLISECONDS = 1
+    36	    SECONDS = 2
+    37	    MINUTES = 3
+    38	    HOURS = 4
+    39	    DAYS = 5
+    40	    MONTHS = 6
+    41	    YEARS = 7
+    42	
+    43	    def __lt__(self, other: Any) -> Any:
+    44	        if self.__class__ is other.__class__:
+    45	            return self.value < other.value
+    46	        return NotImplemented
+    47	
+    48	
+    49	def _now() -> dt.datetime:
+    50	    import datetime as dt
+    51	
+    52	    return dt.datetime.now()  # noqa: DTZ005  # naive local time is intentional
+    53	
+    54	
+    55	def _abs_timedelta(delta: dt.timedelta) -> dt.timedelta:
+    56	    """Return an "absolute" value for a timedelta, always representing a time distance.
+    57	
+    58	    Args:
+    59	        delta (datetime.timedelta): Input timedelta.
+    60	
+    61	    Returns:
+    62	        datetime.timedelta: Absolute timedelta.
+    63	    """
+    64	    if delta.days < 0:
+    65	        now = _now()
+    66	        return now - (now + delta)
+    67	    return delta
+    68	
+    69	
+    70	def _date_and_delta(
+    71	    value: Any, *, now: dt.datetime | None = None, precise: bool = False
+    72	) -> tuple[Any, Any]:
+    73	    """Turn a value into a date and a timedelta which represents how long ago it was.
+    74	
+    75	    If that's not possible, return `(None, value)`.
+    76	    """
+    77	    import datetime as dt
+    78	
+    79	    if not now:
+    80	        now = _now()
+    81	    if isinstance(value, dt.datetime):
+    82	        date = value
+    83	        delta = now - value
+    84	    elif isinstance(value, dt.timedelta):
+    85	        date = now - value
+    86	        delta = value
+    87	    else:
+    88	        try:
+    89	            value = value if precise else round(value)
+    90	            delta = dt.timedelta(seconds=value)
+    91	            date = now - delta
+    92	        except (ValueError, TypeError):
+    93	            return None, value
+    94	    return date, _abs_timedelta(delta)
+    95	
+    96	
+    97	def naturaldelta(
+    98	    value: dt.timedelta | float,
+    99	    months: bool = True,
+   100	    minimum_unit: str = "seconds",
+   101	) -> str:
+   102	    """Return a natural representation of a timedelta or number of seconds.
+   103	
+   104	    This is similar to `naturaltime`, but does not add tense to the result.
+   105	
+   106	    The timedelta will be rounded to the nearest unit that makes sense.
+   107	
+   108	    Args:
+   109	        value (datetime.timedelta, int or float): A timedelta or a number of seconds.
+   110	        months (bool): If `True`, then a number of months (based on 30.5 days) will be
+   111	            used for fuzziness between years.
+   112	        minimum_unit (str): The lowest unit that can be used.
+   113	
+   114	    Returns:
+   115	        str (str or `value`): A natural representation of the amount of time
+   116	            elapsed unless `value` is not datetime.timedelta or cannot be
+   117	            converted to int (cannot be float due to 'inf' or 'nan').
+   118	            In that case, a `value` is returned unchanged.
+   119	
+   120	    Raises:
+   121	        OverflowError: If `value` is too large to convert to datetime.timedelta.
+   122	
+   123	    Examples:
+   124	        Compare two timestamps in a custom local timezone::
+   125	
+   126	        ```pycon
+   127	        >>> import datetime as dt
+   128	        >>> from dateutil.tz import gettz
+   129	
+   130	        >>> berlin = gettz("Europe/Berlin")
+   131	        >>> now = dt.datetime.now(tz=berlin)
+   132	        >>> later = now + dt.timedelta(minutes=30)
+   133	
+   134	        >>> naturaldelta(later - now)
+   135	        '30 minutes'
+   136	
+   137	        ```
+   138	
+   139	    """
+   140	    import datetime as dt
+   141	
+   142	    tmp = Unit[minimum_unit.upper()]
+   143	    if tmp not in (Unit.SECONDS, Unit.MILLISECONDS, Unit.MICROSECONDS):
+   144	        msg = f"Minimum unit '{minimum_unit}' not supported"
+   145	        raise ValueError(msg)
+   146	    min_unit = tmp
+   147	
+   148	    if isinstance(value, dt.timedelta):
+   149	        delta = value
+   150	    else:
+   151	        try:
+   152	            int(value)  # Explicitly don't support string such as "NaN" or "inf"
+   153	            value = float(value)
+   154	            delta = dt.timedelta(seconds=value)
+   155	        except (ValueError, TypeError):
+   156	            return str(value)
+   157	        except OverflowError:
+   158	            # `int(value)` raises OverflowError for non-finite floats (inf/-inf),
+   159	            # which, like NaN, are returned unchanged. A too-large *finite* value
+   160	            # (whose OverflowError comes from `timedelta`) is still raised, per
+   161	            # the documented `OverflowError` contract.
+   162	            import math
+   163	
+   164	            if not math.isfinite(value):
+   165	                return str(value)
+   166	            raise
+   167	
+   168	    use_months = months
+   169	
+   170	    delta = abs(delta)
+   171	    years = delta.days // 365
+   172	    days = delta.days % 365
+   173	    num_months = round(days / 30.5)
+   174	
+   175	    if years == 0 and days < 1:
+   176	        if delta.seconds == 0:
+   177	            if min_unit == Unit.MICROSECONDS and delta.microseconds < 1000:
+   178	                return (
+   179	                    _ngettext("%d microsecond", "%d microseconds", delta.microseconds)
+   180	                    % delta.microseconds
+   181	                )
+   182	
+   183	            if min_unit == Unit.MILLISECONDS or (
+   184	                min_unit == Unit.MICROSECONDS and 1000 <= delta.microseconds < 1_000_000
+   185	            ):
+   186	                milliseconds = delta.microseconds / 1000
+   187	                return (
+   188	                    _ngettext("%d millisecond", "%d milliseconds", int(milliseconds))
+   189	                    % milliseconds
+   190	                )
+   191	            return _("a moment")
+   192	
+   193	        if delta.seconds == 1:
+   194	            return _("a second")
+   195	
+   196	        if delta.seconds < 60:
+   197	            return _ngettext("%d second", "%d seconds", delta.seconds) % delta.seconds
+   198	
+   199	        if 60 <= delta.seconds < 3600:
+   200	            minutes = round(delta.seconds / 60)
+   201	            if minutes == 1:
+   202	                return _("a minute")
+   203	
+   204	            if minutes == 60:
+   205	                return _("an hour")
+   206	
+   207	            return _ngettext("%d minute", "%d minutes", minutes) % minutes
+   208	
+   209	        if 3600 <= delta.seconds:
+   210	            hours = round(delta.seconds / 3600)
+   211	            if hours == 1:
+   212	                return _("an hour")
+   213	
+   214	            if hours == 24:
+   215	                return _("a day")
+   216	
+   217	            return _ngettext("%d hour", "%d hours", hours) % hours
+   218	
+   219	    elif years == 0:
+   220	        if days == 1:
+   221	            return _("a day")
+   222	
+   223	        if not use_months:
+   224	            return _ngettext("%d day", "%d days", days) % days
+   225	
+   226	        if num_months == 0:
+   227	            return _ngettext("%d day", "%d days", days) % days
+   228	
+   229	        if num_months == 1:
+   230	            return _("a month")
+   231	
+   232	        if num_months == 12:
+   233	            return _("a year")
+   234	
+   235	        return _ngettext("%d month", "%d months", num_months) % num_months
+   236	
+   237	    elif years == 1:
+   238	        if num_months == 0 and days == 0:
+   239	            return _("a year")
+   240	
+   241	        if num_months == 0:
+   242	            return _ngettext("1 year, %d day", "1 year, %d days", days) % days
+   243	
+   244	        if use_months:
+   245	            if num_months == 1:
+   246	                return _("1 year, 1 month")
+   247	
+   248	            if num_months == 12:
+   249	                years += 1
+   250	                return _ngettext("%d year", "%d years", years) % years
+   251	
+   252	            return (
+   253	                _ngettext("1 year, %d month", "1 year, %d months", num_months)
+   254	                % num_months
+   255	            )
+   256	
+   257	        return _ngettext("1 year, %d day", "1 year, %d days", days) % days
+   258	
+   259	    years = round(delta.days / 365)
+   260	    return _ngettext("%d year", "%d years", years).replace("%d", "%s") % intcomma(years)
+   261	
+   262	
+   263	def naturaltime(
+   264	    value: dt.datetime | dt.timedelta | float,
+   265	    future: bool = False,
+   266	    months: bool = True,
+   267	    minimum_unit: str = "seconds",
+   268	    when: dt.datetime | None = None,
+   269	) -> str:
+   270	    """Return a natural representation of a time in a resolution that makes sense.
+   271	
+   272	    This is more or less compatible with Django's `naturaltime` filter.
+   273	
+   274	    The time will be rounded to the nearest unit that makes sense.
+   275	
+   276	    Args:
+   277	        value (datetime.datetime, datetime.timedelta, int or float): A `datetime`, a
+   278	            `timedelta`, or a number of seconds.
+   279	        future (bool): Ignored for `datetime`s and `timedelta`s, where the tense is
+   280	            always figured out based on the current time. For integers and floats, the
+   281	            return value will be past tense by default, unless future is `True`.
+   282	        months (bool): If `True`, then a number of months (based on 30.5 days) will be
+   283	            used for fuzziness between years.
+   284	        minimum_unit (str): The lowest unit that can be used.
+   285	        when (datetime.datetime): Point in time relative to which _value_ is
+   286	            interpreted.  Defaults to the current time in the local timezone.
+   287	
+   288	    Returns:
+   289	        str: A natural representation of the input in a resolution that makes sense.
+   290	    """
+   291	    import datetime as dt
+   292	
+   293	    value = _convert_aware_datetime(value)
+   294	    when = _convert_aware_datetime(when)
+   295	
+   296	    now = when or _now()
+   297	
+   298	    date, delta = _date_and_delta(value, now=now)
+   299	    if date is None:
+   300	        return str(value)
+   301	    # determine tense by value only if datetime/timedelta were passed
+   302	    if isinstance(value, (dt.datetime, dt.timedelta)):
+   303	        future = date > now
+   304	
+   305	    ago = _("%s from now") if future else _("%s ago")
+   306	    delta = naturaldelta(delta, months, minimum_unit)
+   307	
+   308	    if delta == _("a moment"):
+   309	        return _("now")
+   310	
+   311	    return str(ago % delta)
+   312	
+   313	
+   314	def _convert_aware_datetime(
+   315	    value: dt.datetime | dt.timedelta | float | None,
+   316	) -> Any:
+   317	    """Convert aware datetime to naive datetime and pass through any other type."""
+   318	    if value is None:
+   319	        return None
+   320	
+   321	    import datetime as dt
+   322	
+   323	    if isinstance(value, dt.datetime) and value.tzinfo is not None:
+   324	        value = dt.datetime.fromtimestamp(value.timestamp())  # noqa: DTZ006
+   325	    return value
+   326	
+   327	
+   328	def naturalday(value: dt.date | dt.datetime, format: str = "%b %d") -> str:
+   329	    """Return a natural day.
+   330	
+   331	    For date values that are tomorrow, today or yesterday compared to
+   332	    present day return representing string. Otherwise, return a string
+   333	    formatted according to `format`.
+   334	
+   335	    """
+   336	    import datetime as dt
+   337	
+   338	    try:
+   339	        # When value is a tz-aware datetime, compute "today" in that timezone
+   340	        # so the comparison uses the correct local date.
+   341	        if isinstance(value, dt.datetime) and value.tzinfo is not None:
+   342	            today = dt.datetime.now(value.tzinfo).date()
+   343	        else:
+   344	            today = dt.date.today()  # noqa: DTZ011
+   345	        value = dt.date(value.year, value.month, value.day)
+   346	    except AttributeError:
+   347	        # Passed value wasn't date-ish
+   348	        return str(value)
+   349	    except (OverflowError, ValueError):
+   350	        # Date arguments out of range
+   351	        return str(value)
+   352	    delta = value - today
+   353	
+   354	    if delta.days == 0:
+   355	        return _("today")
+   356	
+   357	    if delta.days == 1:
+   358	        return _("tomorrow")
+   359	
+   360	    if delta.days == -1:
+   361	        return _("yesterday")
+   362	
+   363	    return value.strftime(format)
+   364	
+   365	
+   366	def naturaldate(value: dt.date | dt.datetime) -> str:
+   367	    """Like `naturalday`, but append a year for dates more than ~five months away."""
+   368	    import datetime as dt
+   369	
+   370	    original_value = value
+   371	    try:
+   372	        if isinstance(value, dt.datetime) and value.tzinfo is not None:
+   373	            today = dt.datetime.now(value.tzinfo).date()
+   374	        else:
+   375	            today = dt.date.today()  # noqa: DTZ011
+   376	        value = dt.date(value.year, value.month, value.day)
+   377	    except AttributeError:
+   378	        # Passed value wasn't date-ish
+   379	        return str(value)
+   380	    except (OverflowError, ValueError):
+   381	        # Date arguments out of range
+   382	        return str(value)
+   383	    delta = _abs_timedelta(value - today)
+   384	    if delta.days >= 5 * 365 / 12:
+   385	        return naturalday(original_value, "%b %d %Y")
+   386	    return naturalday(original_value)
+   387	
+   388	
+   389	def _quotient_and_remainder(
+   390	    value: float,
+   391	    divisor: float,
+   392	    unit: Unit,
+   393	    minimum_unit: Unit,
+   394	    suppress: Iterable[Unit],
+   395	    format: str,
+   396	) -> tuple[float, float]:
+   397	    """Divide `value` by `divisor`, returning the quotient and remainder.
+   398	
+   399	    If `unit` is `minimum_unit`, the quotient will be the rounding of `value / divisor`
+   400	    according to the `format` string and the remainder will be zero. The rationale is
+   401	    that if `unit` is the unit of the quotient, we cannot represent the remainder
+   402	    because it would require a unit smaller than the `minimum_unit`.
+   403	
+   404	    >>> from humanize.time import _quotient_and_remainder, Unit
+   405	    >>> _quotient_and_remainder(36, 24, Unit.DAYS, Unit.DAYS, [], "%0.2f")
+   406	    (1.5, 0)
+   407	
+   408	    If `unit` is in `suppress`, the quotient will be zero and the remainder will be the
+   409	    initial value. The idea is that if we cannot use `unit`, we are forced to use a
+   410	    lower unit, so we cannot do the division.
+   411	
+   412	    >>> _quotient_and_remainder(36, 24, Unit.DAYS, Unit.HOURS, [Unit.DAYS], "%0.2f")
+   413	    (0, 36)
+   414	
+   415	    In other cases, return the quotient and remainder as `divmod` would do it.
+   416	
+   417	    >>> _quotient_and_remainder(36, 24, Unit.DAYS, Unit.HOURS, [], "%0.2f")
+   418	    (1, 12)
+   419	
+   420	    """
+   421	    if unit == minimum_unit:
+   422	        return _rounding_by_fmt(format, value / divisor), 0
+   423	
+   424	    if unit in suppress:
+   425	        return 0, value
+   426	
+   427	    # Convert the remainder back to integer is necessary for months. 1 month is 30.5
+   428	    # days on average, but if we have 31 days, we want to count is as a whole month,
+   429	    # and not as 1 month plus a remainder of 0.5 days.
+   430	    q, r = divmod(value, divisor)
+   431	    return q, int(r)
+   432	
+   433	
+   434	def _suitable_minimum_unit(min_unit: Unit, suppress: Iterable[Unit]) -> Unit:
+   435	    """Return a minimum unit suitable that is not suppressed.
+   436	
+   437	    If not suppressed, return the same unit:
+   438	
+   439	    >>> from humanize.time import _suitable_minimum_unit, Unit
+   440	    >>> _suitable_minimum_unit(Unit.HOURS, []).name
+   441	    'HOURS'
+   442	
+   443	    But if suppressed, find a unit greater than the original one that is not
+   444	    suppressed:
+   445	
+   446	    >>> _suitable_minimum_unit(Unit.HOURS, [Unit.HOURS]).name
+   447	    'DAYS'
+   448	
+   449	    >>> _suitable_minimum_unit(Unit.HOURS, [Unit.HOURS, Unit.DAYS]).name
+   450	    'MONTHS'
+   451	    """
+   452	    if min_unit in suppress:
+   453	        for unit in Unit:
+   454	            if unit > min_unit and unit not in suppress:
+   455	                return unit
+   456	
+   457	        msg = "Minimum unit is suppressed and no suitable replacement was found"
+   458	        raise ValueError(msg)
+   459	
+   460	    return min_unit
+   461	
+   462	
+   463	def _suppress_lower_units(min_unit: Unit, suppress: Iterable[Unit]) -> set[Unit]:
+   464	    """Extend suppressed units (if any) with all units lower than the minimum unit.
+   465	
+   466	    >>> from humanize.time import _suppress_lower_units, Unit
+   467	    >>> [x.name for x in sorted(_suppress_lower_units(Unit.SECONDS, [Unit.DAYS]))]
+   468	    ['MICROSECONDS', 'MILLISECONDS', 'DAYS']
+   469	    """
+   470	    suppress = set(suppress)
+   471	    for unit in Unit:
+   472	        if unit == min_unit:
+   473	            break
+   474	        suppress.add(unit)
+   475	
+   476	    return suppress
+   477	
+   478	
+   479	def precisedelta(
+   480	    value: dt.timedelta | float | None,
+   481	    minimum_unit: str = "seconds",
+   482	    suppress: Iterable[str] = (),
+   483	    format: str = "%0.2f",
+   484	) -> str:
+   485	    """Return a precise representation of a timedelta or number of seconds.
+   486	
+   487	    ```pycon
+   488	    >>> import datetime as dt
+   489	    >>> from humanize.time import precisedelta
+   490	
+   491	    >>> delta = dt.timedelta(seconds=3633, days=2, microseconds=123000)
+   492	    >>> precisedelta(delta)
+   493	    '2 days, 1 hour and 33.12 seconds'
+   494	
+   495	    ```
+   496	
+   497	    A custom `format` can be specified to control how the fractional part
+   498	    is represented:
+   499	
+   500	    ```pycon
+   501	    >>> precisedelta(delta, format="%0.4f")
+   502	    '2 days, 1 hour and 33.1230 seconds'
+   503	
+   504	    ```
+   505	
+   506	    Instead, the `minimum_unit` can be changed to have a better resolution;
+   507	    the function will still readjust the unit to use the greatest of the
+   508	    units that does not lose precision.
+   509	
+   510	    For example setting microseconds but still representing the date with milliseconds:
+   511	
+   512	    ```pycon
+   513	    >>> precisedelta(delta, minimum_unit="microseconds")
+   514	    '2 days, 1 hour, 33 seconds and 123 milliseconds'
+   515	
+   516	    ```
+   517	
+   518	    If desired, some units can be suppressed: you will not see them represented and the
+   519	    time of the other units will be adjusted to keep representing the same timedelta:
+   520	
+   521	    ```pycon
+   522	    >>> precisedelta(delta, suppress=['days'])
+   523	    '49 hours and 33.12 seconds'
+   524	
+   525	    ```
+   526	
+   527	    Note that microseconds precision is lost if the seconds and all
+   528	    the units below are suppressed:
+   529	
+   530	    ```pycon
+   531	    >>> delta = dt.timedelta(seconds=90, microseconds=100)
+   532	    >>> precisedelta(delta, suppress=['seconds', 'milliseconds', 'microseconds'])
+   533	    '1.50 minutes'
+   534	
+   535	    ```
+   536	
+   537	    If the delta is too small to be represented with the minimum unit,
+   538	    a value of zero will be returned:
+   539	
+   540	    ```pycon
+   541	    >>> delta = dt.timedelta(seconds=1)
+   542	    >>> precisedelta(delta, minimum_unit="minutes")
+   543	    '0.02 minutes'
+   544	
+   545	    >>> delta = dt.timedelta(seconds=0.1)
+   546	    >>> precisedelta(delta, minimum_unit="minutes")
+   547	    '0 minutes'
+   548	
+   549	    ```
+   550	    """
+   551	    date, delta = _date_and_delta(value, precise=True)
+   552	    if date is None:
+   553	        return str(value)
+   554	
+   555	    suppress_set = {Unit[s.upper()] for s in suppress}
+   556	
+   557	    # Find a suitable minimum unit (it can be greater than the one that the
+   558	    # user gave us, if that one is suppressed).
+   559	    min_unit = Unit[minimum_unit.upper()]
+   560	    min_unit = _suitable_minimum_unit(min_unit, suppress_set)
+   561	    del minimum_unit
+   562	
+   563	    # Expand the suppressed units list/set to include all the units
+   564	    # that are below the minimum unit
+   565	    suppress_set = _suppress_lower_units(min_unit, suppress_set)
+   566	
+   567	    # handy aliases
+   568	    days = delta.days
+   569	    secs = delta.seconds
+   570	    usecs = delta.microseconds
+   571	
+   572	    MILLISECONDS = Unit.MILLISECONDS
+   573	    SECONDS = Unit.SECONDS
+   574	    MINUTES = Unit.MINUTES
+   575	    HOURS = Unit.HOURS
+   576	    DAYS = Unit.DAYS
+   577	    MONTHS = Unit.MONTHS
+   578	    YEARS = Unit.YEARS
+   579	
+   580	    # Given DAYS compute YEARS and the remainder of DAYS as follows:
+   581	    #   if YEARS is the minimum unit, we cannot use DAYS so
+   582	    #   we will use a float for YEARS and 0 for DAYS:
+   583	    #       years, days = years/days, 0
+   584	    #
+   585	    #   if YEARS is suppressed, use DAYS:
+   586	    #       years, days = 0, days
+   587	    #
+   588	    #   otherwise:
+   589	    #       years, days = divmod(years, days)
+   590	    #
+   591	    # The same applies for months, hours, minutes and milliseconds below
+   592	    years, days = _quotient_and_remainder(
+   593	        days, 365, YEARS, min_unit, suppress_set, format
+   594	    )
+   595	    months, days = _quotient_and_remainder(
+   596	        days, 30.5, MONTHS, min_unit, suppress_set, format
+   597	    )
+   598	
+   599	    secs = days * 24 * 3600 + secs
+   600	    days, secs = _quotient_and_remainder(
+   601	        secs, 24 * 3600, DAYS, min_unit, suppress_set, format
+   602	    )
+   603	
+   604	    hours, secs = _quotient_and_remainder(
+   605	        secs, 3600, HOURS, min_unit, suppress_set, format
+   606	    )
+   607	    minutes, secs = _quotient_and_remainder(
+   608	        secs, 60, MINUTES, min_unit, suppress_set, format
+   609	    )
+   610	
+   611	    usecs = secs * 1e6 + usecs
+   612	    secs, usecs = _quotient_and_remainder(
+   613	        usecs, 1e6, SECONDS, min_unit, suppress_set, format
+   614	    )
+   615	
+   616	    msecs, usecs = _quotient_and_remainder(
+   617	        usecs, 1000, MILLISECONDS, min_unit, suppress_set, format
+   618	    )
+   619	
+   620	    # Due to rounding, it could be that a unit is high enough to be promoted to a higher
+   621	    # unit. Example: 59.9 minutes was rounded to 60 minutes, and thus it should become 0
+   622	    # minutes and one hour more.
+   623	    if msecs >= 1_000 and SECONDS not in suppress_set:
+   624	        msecs -= 1_000
+   625	        secs += 1
+   626	    if secs >= 60 and MINUTES not in suppress_set:
+   627	        secs -= 60
+   628	        minutes += 1
+   629	    if minutes >= 60 and HOURS not in suppress_set:
+   630	        minutes -= 60
+   631	        hours += 1
+   632	    if hours >= 24 and DAYS not in suppress_set:
+   633	        hours -= 24
+   634	        days += 1
+   635	    # When adjusting we should not deal anymore with fractional days as all rounding has
+   636	    # been already made. We promote 31 days to an extra month.
+   637	    if days >= 31 and MONTHS not in suppress_set:
+   638	        days -= 31
+   639	        months += 1
+   640	    if months >= 12 and YEARS not in suppress_set:
+   641	        months -= 12
+   642	        years += 1
+   643	
+   644	    fmts = [
+   645	        ("%d year", "%d years", years),
+   646	        ("%d month", "%d months", months),
+   647	        ("%d day", "%d days", days),
+   648	        ("%d hour", "%d hours", hours),
+   649	        ("%d minute", "%d minutes", minutes),
+   650	        ("%d second", "%d seconds", secs),
+   651	        ("%d millisecond", "%d milliseconds", msecs),
+   652	        ("%d microsecond", "%d microseconds", usecs),
+   653	    ]
+   654	
+   655	    import math
+   656	
+   657	    texts: list[str] = []
+   658	    for unit, fmt in zip(reversed(Unit), fmts):
+   659	        singular_txt, plural_txt, fmt_value = fmt
+   660	        if fmt_value > 0 or (not texts and unit == min_unit):
+   661	            _fmt_value = 2 if 1 < fmt_value < 2 else int(fmt_value)
+   662	            fmt_txt = _ngettext(singular_txt, plural_txt, _fmt_value)
+   663	            if unit == min_unit and math.modf(fmt_value)[0] > 0:
+   664	                fmt_txt = fmt_txt.replace("%d", format)
+   665	            elif unit == YEARS:
+   666	                if math.modf(fmt_value)[0] == 0:
+   667	                    fmt_value = int(fmt_value)
+   668	                fmt_txt = fmt_txt.replace("%d", "%s")
+   669	                texts.append(fmt_txt % intcomma(fmt_value))
+   670	                continue
+   671	
+   672	            texts.append(fmt_txt % fmt_value)
+   673	
+   674	        if unit == min_unit:
+   675	            break
+   676	
+   677	    if len(texts) == 1:
+   678	        return texts[0]
+   679	
+   680	    head = ", ".join(texts[:-1])
+   681	    tail = texts[-1]
+   682	
+   683	    return _("%s and %s") % (head, tail)
+   684	
+   685	
+   686	def _rounding_by_fmt(format: str, value: float) -> float | int:
+   687	    """Round a number according to the string format provided.
+   688	
+   689	    The string format is the old printf-style string formatting.
+   690	
+   691	    If we are using a format which truncates the value, such as "%d" or "%i", the
+   692	    returned value will be of type `int`.
+   693	
+   694	    If we are using a format which rounds the value, such as "%.2f" or even "%.0f",
+   695	    we will return a float.
+   696	    """
+   697	    result = format % value
+   698	
+   699	    try:
+   700	        value = int(result)
+   701	    except ValueError:
+   702	        value = float(result)
+   703	
+   704	    return value
+=== ls src/humanize ===
+total 84
+drwxrwxr-x  4 root root  4096 Nov 28 00:56 .
+drwxrwxr-x  3 root root  4096 Nov  3 04:59 ..
+-rw-rw-r--  1 root root  1072 Nov  3 04:59 __init__.py
+drwxr-xr-x  2 root root  4096 Nov 28 00:56 __pycache__
+-rw-r--r--  1 root root    22 Nov 28 00:56 _version.py
+-rw-rw-r--  1 root root  2874 Nov  3 04:59 filesize.py
+-rw-rw-r--  1 root root  5479 Nov  3 04:59 i18n.py
+-rw-rw-r--  1 root root  1015 Nov  3 04:59 lists.py
+drwxrwxr-x 38 root root  4096 Nov  3 04:59 locale
+-rw-rw-r--  1 root root 17254 Nov  3 04:59 number.py
+-rw-rw-r--  1 root root     0 Nov  3 04:59 py.typed
+-rw-rw-r--  1 root root 21758 Nov  3 04:59 time.py

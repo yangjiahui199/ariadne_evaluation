@@ -1,0 +1,131 @@
+ CHANGES                  |  6 ++++
+ pygments/lexers/jvm.py   |  3 ++
+ tests/test_regexlexer.py | 79 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 87 insertions(+), 1 deletion(-)
+===== FULL DIFF =====
+diff --git a/CHANGES b/CHANGES
+index e179a49..4064cb7 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -37,6 +37,12 @@ Version 2.21.0
+     rather than the start of a heredoc (#760)
+   * Kotlin: Don't let a nullable type marker (``?``) consume the following
+     character, so ``Foo?,`` and ``a?:b`` tokenize correctly (#2964)
++  * Kotlin: In an anonymous ``companion object`` (``companion object { ... }``),
++    highlight the opening ``{`` as punctuation and leave the class-name state,
++    so the tokens following the brace are no longer highlighted as class
++    names. This only changes the anonymous form: a named companion such as
++    ``companion object Named { ... }`` still highlights ``Named`` as a class
++    name, and other JVM lexers are unchanged.
+   * YAML: Add ``yml`` alias (#3169)
+   * Swift: Keep ``func`` a keyword in ``class func`` type methods (#1125)
+   * Mathematica: Recognize ``\[Name]`` named-character escapes such as
+diff --git a/pygments/lexers/jvm.py b/pygments/lexers/jvm.py
+index 4f0b089..4f003ea 100644
+--- a/pygments/lexers/jvm.py
++++ b/pygments/lexers/jvm.py
+@@ -1183,6 +1183,9 @@ class KotlinLexer(RegexLexer):
+             (r'' + kt_id + r'(\?(?![.:]))?', Name)
+         ],
+         'class': [
++            # An anonymous object or companion object (``companion object {``)
++            # has no class name; end the class-name state on the opening brace.
++            (r'\{', Punctuation, '#pop'),
+             (kt_id, Name.Class, '#pop')
+         ],
+         'variable': [
+diff --git a/tests/test_regexlexer.py b/tests/test_regexlexer.py
+index 82665cd..9e7cb70 100644
+--- a/tests/test_regexlexer.py
++++ b/tests/test_regexlexer.py
+@@ -8,8 +8,9 @@
+ 
+ import pytest
+ 
+-from pygments.token import Text, Whitespace
++from pygments.token import Text, Whitespace, Keyword, Name, Punctuation, Error
+ from pygments.lexer import RegexLexer, default
++from pygments.lexers.jvm import KotlinLexer
+ 
+ 
+ @pytest.fixture(scope='module')
+@@ -63,3 +64,79 @@ def test_pop_empty_regular(lexer):
+ def test_pop_empty_tuple(lexer):
+     toks = list(lexer.get_tokens_unprocessed('@e'))
+     assert toks == [(0, Text.Root, '@'), (1, Text.Root, 'e')]
++
++
++def test_kotlin_anonymous_companion_object():
++    """An anonymous companion object (``companion object { fun make() {} }``)
++    has no name: the opening brace is punctuation and ends the class-name
++    state, so the body is not read as a class name."""
++    src = 'companion object { fun make() {} }'
++    toks = list(KotlinLexer().get_tokens_unprocessed(src))
++    assert [(tok, val) for _, tok, val in toks] == [
++        (Keyword.Declaration, 'companion'),
++        (Whitespace, ' '),
++        (Keyword.Declaration, 'object'),
++        (Whitespace, ' '),
++        (Punctuation, '{'),
++        (Whitespace, ' '),
++        (Keyword.Declaration, 'fun'),
++        (Whitespace, ' '),
++        (Name.Function, 'make'),
++        (Punctuation, '('),
++        (Punctuation, ')'),
++        (Whitespace, ' '),
++        (Punctuation, '{'),
++        (Punctuation, '}'),
++        (Whitespace, ' '),
++        (Punctuation, '}'),
++    ]
++    # The body is never read as a class name and no token is an Error.
++    assert not any(tok is Name.Class for _, tok, _ in toks)
++    assert not any(tok is Error for _, tok, _ in toks)
++    # Every character of the source is preserved.
++    assert ''.join(val for _, _, val in toks) == src
++
++
++def test_kotlin_anonymous_companion_then_class():
++    """A class declaration following a class containing an anonymous
++    companion object must not inherit the abandoned class-name state: its name
++    is a Name.Class and no source text or token is lost."""
++    src = (
++        'class Outer {\n'
++        '    companion object {\n'
++        '        fun bar() {}\n'
++        '    }\n'
++        '}\n'
++        'class Next(val x: Int)\n'
++    )
++    toks = list(KotlinLexer().get_tokens_unprocessed(src))
++    # The following declaration's name is a class, not a stray identifier.
++    assert (Name.Class, 'Next') in [(tok, val) for _, tok, val in toks]
++    # No token is mis-emitted as an Error.
++    assert not any(tok is Error for _, tok, val in toks)
++    # Every character of the source is preserved.
++    assert ''.join(val for _, _, val in toks) == src
++
++
++def test_kotlin_named_companion_object():
++    """A named companion (``companion object Foo {``) keeps its name a
++    Name.Class just like an ordinary class, and the surrounding braces remain
++    punctuation with no stray Error tokens."""
++    src = (
++        'class Bar {\n'
++        '    companion object Foo {\n'
++        '        fun baz() {}\n'
++        '    }\n'
++        '}\n'
++        'class Qux\n'
++    )
++    toks = list(KotlinLexer().get_tokens_unprocessed(src))
++    pairs = [(tok, val) for _, tok, val in toks]
++    # The companion name and the class names are all classes.
++    for name in ('Bar', 'Foo', 'Qux'):
++        assert (Name.Class, name) in pairs
++    # Braces stay punctuation.
++    assert all(tok is Punctuation for tok, val in pairs if val in '{}')
++    # No stray Error tokens and no source text is lost.
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == src

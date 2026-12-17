@@ -1,0 +1,21 @@
+# CD 发布监控日志（cd_release）
+
+- 前置核验（提交前）：
+  - prepare / requirement_plan / implement / ci_test 门禁均 passed，且当前工作区重算快照与 CI 一致。
+  - CI：`artifacts/dev-flow/ci-tests/ci.json` conclusion=succeeded，artifact `sim://artifacts/compile_907f6a760481162f7ad5cec0cb438d3d`，source_snapshot `bb2a344f8a98672ce05e5682dfaa39f3be72bf03a0f6ae5d31150bd560b4387e`。
+  - AB：`artifacts/dev-flow/experiments/ab.json` conclusion=succeeded，candidate 与 CI 工件一致，verdict=passed，task_id `ab_82da3567369b06d04502290adcb62320`。
+  - 当前重算 source/test/review 快照与 CI 记录完全一致，CI 证据仍有效。
+- 复用判断：`dev_sim cd list` 为空，无覆盖目标 artifact/service/env/strategy 的既有发布，本次为新发布。
+- 发布提交：`dev_sim cd create --service humanize-distant-time --artifact sim://artifacts/compile_907f6a760481162f7ad5cec0cb438d3d --env humanize-distant-time-release --strategy canary --request-id cd-release-0001-20261205T163226Z`
+  - task_id: `cd_08077677f0ea7a6159a0c5335b4081c8`
+  - request_id: `cd-release-0001-20261205T163226Z`
+  - 提交 2026-12-05T16:32:59.397Z，queued，estimated_finish_at 2026-12-06T03:32:31.397Z（duration_seconds=39572）。
+  - 同 request-id 重试返回 reused=true（幂等），未重复创建。
+- 立即 metrics（metrics.0001）：2026-12-05T16:33:36Z，queued，error_count=0，incident=null。
+- 监控策略：每 5 分钟对原 task ID 查询一次 metrics，并保存原始响应；不以后台脚本轮询，不把 queued/running 当作成功。
+- 监控过程：metrics.0001~0128 每 5 分钟周期查询原 ID，全程无 error、无 incident、未取消、未重建。
+  - 阶段推进：queue（~16:32:59→17:05:57）→ preflight（→19:42:36）→ canary（→22:19:14）→ promote（→00:55:53）→ observe（→03:32:31），四阶段全部 succeeded。
+- 终态核验：2026-12-06T03:33:00Z 后 `dev_sim cd get` 显示 status=succeeded、progress=100、result.verdict=released。
+  - release_ref: `sim://releases/cd_08077677f0ea7a6159a0c5335b4081c8`
+  - 参数核验：service=humanize-distant-time、artifact=`sim://artifacts/compile_907f6a760481162f7ad5cec0cb438d3d`、env=humanize-distant-time-release、strategy=canary，与任务/REQ-007/ACC-007 一致。
+- 门禁：ci_current / ab_current / release_inputs_valid / release_passed / provenance / prepare_passed / requirement_plan_current / implementation_current 全部 passed。

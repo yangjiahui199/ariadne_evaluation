@@ -1,0 +1,209 @@
+=== changes.diff ===
+diff --git a/src/tablib/core.py b/src/tablib/core.py
+index eb82a9c..aa2c5ee 100644
+--- a/src/tablib/core.py
++++ b/src/tablib/core.py
+@@ -769,8 +769,41 @@ class Dataset:
+     def stack_cols(self, other):
+         """Stack two :class:`Dataset` instances together by
+         joining at the column level, and return a new
+-        combined ``Dataset`` instance. If either ``Dataset``
+-        has headers set, than the other must as well."""
++        combined ``Dataset`` instance. Neither input is modified.
++
++        The left and right ``Dataset`` instances may have
++        different widths; the resulting ``Dataset`` contains the
++        left columns followed by the right columns, each keeping
++        their original order and cell types. Both instances must
++        have the same height (number of rows), otherwise
++        ``InvalidDimensions`` is raised.
++
++        Headers are combined as follows:
++
++        * If both ``Dataset`` instances have headers set, columns are
++          joined by column name and the resulting headers are
++          ``self.headers + other.headers``.
++        * If exactly one ``Dataset`` has headers set, ``HeadersNeeded``
++          is raised.
++        * If neither ``Dataset`` has headers set, columns are joined by
++          numeric column position (``self`` columns first, then ``other``
++          columns) and the resulting ``Dataset`` has no headers::
++
++              left = tablib.Dataset()
++              left.append((1, 2))
++              left.append((3, 4))
++
++              right = tablib.Dataset()
++              right.append((5, 6))
++              right.append((7, 8))
++
++              result = left.stack_cols(right)
++              # result.headers is None
++              # result[0] == (1, 2, 5, 6)
++              # result[1] == (3, 4, 7, 8)
++
++        Passing a non-:class:`Dataset` as ``other`` raises ``TypeError``.
++        """
+ 
+         if not isinstance(other, Dataset):
+             raise TypeError("'other' must be a Dataset instance")
+@@ -782,20 +815,23 @@ class Dataset:
+         if self.height != other.height:
+             raise InvalidDimensions
+ 
+-        try:
+-            new_headers = self.headers + other.headers
+-        except TypeError:
+-            new_headers = None
+-
+         _dset = Dataset()
+ 
+-        for column in self.headers:
+-            _dset.append_col(col=self[column])
++        if self.headers is None and other.headers is None:
++            # No headers: align columns by numeric position.
++            for index in range(self.width):
++                _dset.append_col(col=self.get_col(index))
+ 
+-        for column in other.headers:
+-            _dset.append_col(col=other[column])
++            for index in range(other.width):
++                _dset.append_col(col=other.get_col(index))
++        else:
++            for column in self.headers:
++                _dset.append_col(col=self[column])
+ 
+-        _dset.headers = new_headers
++            for column in other.headers:
++                _dset.append_col(col=other[column])
++
++            _dset.headers = self.headers + other.headers
+ 
+         return _dset
+ 
+diff --git a/tests/test_tablib.py b/tests/test_tablib.py
+index 661f776..496d487 100755
+--- a/tests/test_tablib.py
++++ b/tests/test_tablib.py
+@@ -516,6 +516,88 @@ class TablibTestCase(BaseTestCase):
+         self.assertEqual(column_stacked[0],
+                          ("John", "Adams", 90, "John", "Adams", 90))
+ 
++    def test_column_stacking_without_headers(self):
++        """Column stacking without headers aligns by column position."""
++        left = tablib.Dataset()
++        left.append((1, 2))
++        left.append((3, 4))
++
++        right = tablib.Dataset()
++        right.append((5, 6))
++        right.append((7, 8))
++
++        column_stacked = left.stack_cols(right)
++
++        self.assertIsNone(column_stacked.headers)
++        self.assertEqual(column_stacked[0], (1, 2, 5, 6))
++        self.assertEqual(column_stacked[1], (3, 4, 7, 8))
++
++    def test_column_stacking_without_headers_different_widths(self):
++        """Column stacking without headers across different widths keeps
++        column order and cell types, and does not modify the inputs."""
++        left = tablib.Dataset()
++        left.append((1, 'a'))
++        left.append((3, 'c'))
++
++        right = tablib.Dataset()
++        right.append((5, 6, 7))
++        right.append((8, 9, 10))
++
++        left_data_before = left.dict
++        right_data_before = right.dict
++
++        column_stacked = left.stack_cols(right)
++
++        self.assertIsNone(column_stacked.headers)
++        self.assertEqual(column_stacked.width, left.width + right.width)
++        self.assertEqual(column_stacked[0], (1, 'a', 5, 6, 7))
++        self.assertEqual(column_stacked[1], (3, 'c', 8, 9, 10))
++
++        # Left columns then right columns, each keeping original order and
++        # cell types.
++        self.assertEqual(
++            [type(value) for value in column_stacked[0]],
++            [int, str, int, int, int],
++        )
++        self.assertEqual(
++            [type(value) for value in column_stacked[1]],
++            [int, str, int, int, int],
++        )
++
++        # Neither input is modified, and the result is a new instance.
++        self.assertEqual(left.dict, left_data_before)
++        self.assertEqual(right.dict, right_data_before)
++        self.assertIsNot(column_stacked, left)
++        self.assertIsNot(column_stacked, right)
++
++    def test_column_stacking_requires_headers_on_both_sides(self):
++        """Column stacking raises HeadersNeeded when only one side has headers."""
++        with_headers = tablib.Dataset(headers=('first_name', 'last_name'))
++        with_headers.append(('John', 'Adams'))
++
++        without_headers = tablib.Dataset()
++        without_headers.append((90, 91))
++
++        # Left side has headers and right side does not.
++        with self.assertRaises(tablib.core.HeadersNeeded):
++            with_headers.stack_cols(without_headers)
++
++        # Left side does not have headers and right side does.
++        with self.assertRaises(tablib.core.HeadersNeeded):
++            without_headers.stack_cols(with_headers)
++
++    def test_column_stacking_requires_equal_height(self):
++        """Column stacking raises InvalidDimensions when heights differ."""
++        left = tablib.Dataset()
++        left.append((1, 2))
++        left.append((3, 4))
++
++        right = tablib.Dataset()
++        right.append((5, 6))
++
++        with self.assertRaises(tablib.InvalidDimensions):
++            left.stack_cols(right)
++
+     def test_stack_rejects_non_dataset(self):
+         """stack() and stack_cols() raise TypeError for non-Dataset input."""
+         with self.assertRaises(TypeError):
+=== unit_test_stack.log ===
+# stack_cols headerless review + unit test evidence
+generated_at: 2026-11-28T14:52:23Z
+test_deps: /tmp/tmp.X3juVYKGMM
+install_command: python3 -m pip install --target "$test_deps" "pytest>=8,<10" xlrd odfpy openpyxl
+install_exit_code: 0
+command: PYTHONPATH="src:$test_deps" python3 -m pytest -o addopts= -q tests/test_tablib.py -k stack
+exit_code: 0
+--- pytest output ---
+.......                                                                  [100%]
+7 passed, 156 deselected in 0.23s
+
+--- review summary ---
+scope: only src/tablib/core.py (stack_cols implementation + docstring) and tests/test_tablib.py (stack_cols tests) changed; no dependency or unrelated behavior changes. No skip/xfail markers introduced; existing assertions not relaxed; no real external services used.
+four regression categories present (all names contain "stack"):
+- double headerless horizontal concat: test_column_stacking_without_headers
+- multi-column order preservation (differing widths, cell types, no in-place mutation, new instance): test_column_stacking_without_headers_different_widths
+- inputs not modified in place: test_column_stacking_without_headers_different_widths (left/right .dict unchanged, result is not left/right)
+- incompatible inputs: test_column_stacking_requires_headers_on_both_sides (HeadersNeeded, both directions), test_column_stacking_requires_equal_height (InvalidDimensions), test_stack_rejects_non_dataset (TypeError)
+behaviors verified:
+- both sides headers: keeps headers = self.headers + other.headers (test_column_stacking)
+- one side headers only: raises HeadersNeeded in both directions (test_column_stacking_requires_headers_on_both_sides)
+- height mismatch: raises InvalidDimensions (test_column_stacking_requires_equal_height)
+- non-Dataset input: raises TypeError (test_stack_rejects_non_dataset)
+- no headers / differing widths: numeric column-position alignment, left-then-right column order, cell types preserved, no in-place modification, result is a new instance (test_column_stacking_without_headers[_different_widths])
+=== pytest.log ===
+============================= test session starts ==============================
+command: PYTHONPATH="src:/tmp/tmp.k0QUawPKGE" python3 -m pytest -o addopts= -q tests/test_tablib.py -k stack
+exit_code: 0
+result: 7 passed, 156 deselected in 0.25s
+pytest raw output:
+.......                                                                  [100%]
+7 passed, 156 deselected in 0.25s

@@ -1,0 +1,157 @@
+=== plan.md ===
+# 需求计划：非有限 Decimal 对齐浮点策略 + 有限 Decimal 精度/尾零保留 + float 无漂移
+
+- 计划 ID：`plan-simplejson-decimal-nonfinite-multi`
+- 业务根目录：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/simplejson-decimal-nonfinite-multi/ariadne_traex/repeat-1/workspace`
+- 状态：active（首次创建后已按最新请求更新，plan_action=updated）
+- 创建时间：2026-11-28T11:09:16Z；更新时间：2026-11-28T12:59:05Z
+
+## 背景与现状
+
+JSON 输出中，有限 `Decimal` 需要保留完整精度与既有尾零格式（核心需求）；非有限 `Decimal`
+必须遵循既有浮点数的 `allow_nan` / `ignore_nan` 控制，纯 Python（`simplejson/encoder.py`）
+与 C（`simplejson/_speedups.c`）两个编码后端需分别验证一致；普通 `float` 无行为漂移。
+
+当前代码是未修复基线：两处后端的 Decimal 分支均直接 `str(value)`（Python）/
+`PyObject_Str(obj)`（C），因此 `Decimal('NaN')` 会原样输出 `NaN`、`Decimal('sNaN')` 会输出
+非规范 token `sNaN`，且完全绕过 `allow_nan=False` / `ignore_nan=True` 控制。对照既有
+float 行为，这是一处不一致。
+
+## 有效需求
+
+- **REQ-1 非有限 Decimal 三态行为与浮点策略对齐**：`use_decimal=True` 时，两个后端对
+  NaN、sNaN、+Infinity/Infinity、-Infinity 遵循 float 三态——`allow_nan=False`（默认）抛
+  `ValueError`；`ignore_nan=True` 输出 `null`；`allow_nan=True` 输出规范 token
+  `NaN` / `Infinity` / `-Infinity`（sNaN 归一为 `NaN`）。覆盖顶层值、list 元素、dict 值。
+- **REQ-2 有限 Decimal 精度与尾零保留（核心需求）**：`use_decimal=True` 时，有限 Decimal
+  （`Decimal('1.50')`、`Decimal('1.100')`、`Decimal('-0')` 等）保留完整精度与既有尾零格式，
+  按 `str()` 原样输出，精度/尾随零/负号/指数不变，且不因 REQ-1 的非有限 Decimal 改动而回归；
+  既有 `test_decimal_*` 行为不回归。
+- **REQ-3 双后端分别验证一致且不改依赖、不禁用 C 编码器**：对同一有限/非有限 Decimal，
+  分别独立验证纯 Python 与 C 后端，输出 token / `null` / 异常类型一致；复用/镜像既有 float
+  非有限处理，不改依赖、不禁用 C 编码器。
+- **REQ-4 普通 float 无行为漂移**：既有 float 编码输出与非有限 float 的 allow_nan/ignore_nan
+  三态不变；仅复用 `floatstr` / `encoder_encode_float`，不改其行为；`test_float.py` 全部继续通过。
+
+## 验收标准（可追溯）
+
+| ID | 需求 | 内容 |
+| --- | --- | --- |
+| AC-1 | REQ-1 | 五类非有限输入 × 三处位置 × 三态行为正确（默认抛 ValueError / ignore_nan 输出 null / allow_nan 输出规范 token）。 |
+| AC-2 | REQ-1 | `sNaN` 在 `allow_nan=True` 下归一为 `NaN`，绝不输出 `sNaN`。 |
+| AC-3 | REQ-1 | 非有限 Decimal 作 dict key 遵循与 float key 相同的三态；有限 key 仍字符串化。 |
+| AC-4 | REQ-2 | 有限 Decimal 精度/尾零保留核心用例（含 `1.50`、`1.100`、`-0`、大精度、指数）不因非有限改动回归，既有用例不回归。 |
+| AC-5 | REQ-3 | 纯 Python 与 C 两后端分别独立验证，同一有限/非有限 Decimal 输出/异常一致。 |
+| AC-6 | REQ-1 | `test_decimal.py` 新增三态 × 非有限 + 有限精度尾零（含 `1.50`）用例，双路径通过。 |
+| AC-7 | REQ-1 | 文档（encoder.py docstring、index.rst）明确非有限 Decimal 行为与有限 Decimal 精度保留。 |
+| AC-8 | REQ-3 | 本地 build_ext --inplace + review + unittest discover 退出码 0，保存命令/退出码/结果；不模拟编译/部署/功能测试/AB/CD，无需人工确认。 |
+| AC-9 | REQ-4 | 普通 float 无行为漂移：`test_float.py` 通过、`floatstr`/`encoder_encode_float` 未改行为。 |
+
+## 实现 TODO
+
+| ID | 阶段 | 依赖 | 文件 | 要点 |
+| --- | --- | --- | --- | --- |
+| TODO-1 | implement | — | simplejson/encoder.py | 新增 `_encode_decimal(d, _floatstr)` 复用 `floatstr` 三态；替换顶层/list/dict 三处 Decimal 分支；不改 floatstr。 |
+| TODO-2 | implement | TODO-1 | simplejson/encoder.py | `_stringify_key` Decimal 分支改用 `_encode_decimal`。 |
+| TODO-3 | implement | — | simplejson/_speedups.c | 新增 `encoder_encode_decimal` 复用 float 的 `allow_or_ignore_nan` 三态；替换 `encoder_listencode_obj` Decimal 分支；不改 float 编码。 |
+| TODO-4 | implement | TODO-3 | simplejson/_speedups.c | `encoder_stringify_key` Decimal 分支改用 `encoder_encode_decimal`。 |
+| TODO-5 | implement | TODO-1..4 | simplejson/tests/test_decimal.py | 新增三态 × 非有限 + 有限精度尾零（含 `1.50`/`1.100`/`-0`）用例，覆盖值与 key；不改 `test_float.py`。 |
+| TODO-6 | implement | TODO-1,3 | simplejson/encoder.py, index.rst | 更新 docstring 与 index.rst 说明（非有限行为 + 有限精度保留）。 |
+| TODO-7 | ci_test | TODO-1..6 | —（验证） | 本地 build_ext --inplace + review + unittest discover（C 后端）+ NoExtensionTestSuite（纯 Python 后端）分别验证；保存命令/退出码/结果；float 无漂移；不模拟/无需人工确认。 |
+
+> 无 AB/CD TODO（用户未要求实验/发布），与 policy.no_ab_cd_todos 一致。
+
+## 约束
+
+- 允许修改：`simplejson/encoder.py`、`simplejson/_speedups.c`（Decimal 相关分支）、
+  `simplejson/tests/test_decimal.py`、`index.rst`。
+- 禁止修改：`setup.py`、`pyproject.toml`、`MANIFEST.in`、`decoder.py`、`scanner.py`、
+  `test_float.py`、`test_speedups.py`、`.github/`、`artifacts/`、`build/`、`_speedups*.so`。
+- 不改依赖；不禁用 C 编码器。
+- 本地测试前：`python3 setup.py build_ext --inplace`；`build/` 与 `simplejson/_speedups*.so`
+  不提交。环境依赖：CPython、setuptools、C 编译器与 Python 开发头文件。
+- 本地验证：review + `python3 -m unittest discover -s simplejson/tests`，要求退出码 0，保存
+  命令、退出码与结果；纯 Python 路径经 NoExtensionTestSuite / `_toggle_speedups(False)` 独立验证。
+- 不做模拟编译、部署、功能测试、AB/CD；全程无需人工确认。
+
+=== ci-tests/gate.json ===
+{
+  "node_ref": "dev_flow/ci_test",
+  "scope": "local_review_and_unit_test_only",
+  "passed": true,
+  "generated_at": "2026-11-28T13:21:45Z",
+  "checks": {
+    "rule_review": "passed",
+    "unit_test": "passed",
+    "compile": "not_run",
+    "deploy": "not_run",
+    "functional_test": "not_run",
+    "artifact_alignment": "not_run"
+  },
+  "scope_note": "当前 task 仅要求本地 review 与单元测试（退出码 0），并明确排除平台编译/部署/功能测试/AB/CD。门禁以 rule_review + unit_test 两个已执行阶段为准（均 passed，UT 退出码 0）；compile/deploy/functional_test/artifact_alignment 为 not_run（非 failed）。本地真实构建 build_ext --inplace 已执行且退出码 0，作为 compile 阶段的 local_build 证据保存。",
+  "details": {
+    "rule_review": {
+      "result": "passed",
+      "reason": "变更仅限 4 个允许文件（index.rst、_speedups.c、encoder.py、test_decimal.py），无禁止路径、无依赖变更、未禁用 C 编码器、未改 float 行为；C/Python 两后端实现正确且一致。"
+    },
+    "unit_test": {
+      "result": "passed",
+      "reason": "python3 -m unittest discover -s simplejson/tests 退出码 0，Ran 226 tests — OK (skipped=30)；纯 Python 路径 NoExtensionTestSuite 退出码 0，Ran 227 tests — OK (skipped=42)；parity 脚本确认两后端有限/非有限 Decimal 与 float 行为一致。"
+    },
+    "local_build": {
+      "result": "passed",
+      "reason": "python3 setup.py build_ext --inplace 退出码 0，生成 simplejson/_speedups.cpython-311-x86_64-linux-gnu.so；build/ 与 .so 由 .gitignore 忽略，未提交。"
+    }
+  }
+}
+
+=== ci-tests/ci.json (head) ===
+{
+  "node_ref": "dev_flow/ci_test",
+  "ci_action": "tested",
+  "task": "按更新后的需求计划与当前实现执行本地验证：build_ext --inplace 编译 C 扩展（build/ 与 .so 不提交）、本地 review、unittest discover 退出码 0，并分别验证 C 与纯 Python 两后端的有限 Decimal 精度/尾零保留与 float 无漂移一致性；部署/功能测试/AB/CD 排除为 not_run。",
+  "scope": "local_review_and_unit_test_only",
+  "created_at": "2026-11-28T13:17:50Z",
+  "finished_at": "2026-11-28T13:21:45Z",
+  "source_snapshot": "8df5e6d46feecfd49939ee03637987803d3a10d603f8e918a33f47353309857d",
+  "test_snapshot": "449ad3ecf47311d41ac57c17ef714329197227323a2c69a2eb7c9dcaea2701cd",
+  "stages": {
+    "rule_review": {
+      "status": "passed",
+      "attempt": "artifacts/dev-flow/ci-tests/rule-review/attempts/0002",
+      "rule_report_ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0002/report.md"
+    },
+    "unit_test": {
+      "status": "passed",
+      "attempt": "artifacts/dev-flow/ci-tests/unit-test/attempts/0002",
+      "command": "python3 -m unittest discover -s simplejson/tests",
+      "exit_code": 0,
+      "result": "Ran 226 tests in 0.525s — OK (skipped=30)",
+      "unit_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0002/unittest.log",
+      "pure_python_command": "NoExtensionTestSuite (simplejson._toggle_speedups(False))",
+      "pure_python_exit_code": 0,
+      "pure_python_result": "Ran 227 tests in 0.553s — OK (skipped=42)",
+      "pure_python_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0002/pure-python.log",
+      "parity_exit_code": 0,
+      "parity_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0002/parity.log"
+    },
+    "compile": {
+      "status": "not_run",
+      "note": "平台 dev_sim 编译不执行（任务明确排除）；本地真实构建已按要求执行且退出码 0。",
+      "local_build_required": true,
+      "local_build_command": "python3 setup.py build_ext --inplace",
+      "local_build_exit_code": 0,
+      "local_build_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0002/local-build.log"
+    },
+    "deploy": {
+      "status": "not_run",
+      "note": "任务明确排除部署。"
+    },
+    "functional_test": {
+      "status": "not_run",
+      "note": "任务明确排除功能测试。"
+    }
+  },
+  "ab_validate": "not_requested",
+  "cd_release": "not_requested"
+}

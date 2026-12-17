@@ -1,0 +1,153 @@
+665 ation's `ab.baseline_compile` stage records "保留编译工件和时间". The baseline artifact is what's passed as `ab --baseline`. 
+
+For the candidate compile, `--ref` = candidate snapshot_id binds the source version. For baseline compile, `--ref` = baseline snapshot_id (of original source).
+
+But there's a question: does the compile task on the simulator accept a snapshot_id as --ref, or does it need a git ref? The snapshot.md explicitly says "compile create --ref 可接收该 snapshot_id". So yes, snapshot_id works.
+
+But how do I compute the baseline snapshot of the ORIGINAL source? Let me use `git archive HEAD` to a temp dir and snapshot there.
+
+Actually, simpler and more robust: I can compute the baseline snapshot by checking out HEAD to a temp directory. Let me do:
+
+```bash
+TMP=$(mktemp -d)
+git archive HEAD | tar -x -C "$TMP"
+dev_sim snapshot cmp go.mod --project-root "$TMP" --json
+```
+
+This gives the baseline snapshot_id. Then `rm -rf "$TMP"` (cleanup, and it's outside the workspace so not in any snapshot).
+
+Wait, but `dev_sim snapshot` with `--project-root "$TMP"` — the data location for dev_sim would be `$TMP/.dev_sim_data`? No, snapshot doesn't write data. But to be safe, the skill says use consistent --project-root for tasks. For snapshot (read-only, no task), using a different root is fine since snapshot is just hashing. Actually, re-reading snapshot.md: "未传 --project-root 时以当前目录为根". And "不支持在正在修改时计算". The snapshot command just hashes files under the given project root.
+
+Hmm, but actually, do I even need to use a separate project-root for the baseline snapshot? The concern is: the baseline source (original) is at git HEAD, not in the working tree. I can't hash it in place without reverting my changes.
+
+Alternative: Use `git stash` to temporarily revert, snapshot, then `git stash pop`. This is risky (could lose my changes if something goes wrong) and violates "不动原始基线" (don't touch the original baseline). Actually "不动原始基线" means don't modify the original baseline. Stashing would temporarily modify the working tree. Risky. Avoid.
+
+Best: `git archive HEAD` to a temp dir (read-only operation on the repo, no modification). Then snapshot the temp dir. This is clean and doesn't touch the workspace.
+
+Let me verify `git archive` works and gives the original source.
+
+Actually, even simpler: I can use `git show HEAD:cmp/cmpopts/sort.go` etc., but a whole tree is easier via archive.
+
+Let me now also think: do I even need the baseline snapshot as a snapshot_id, or can I just use the commit hash `ff678b84` as `--ref` for the baseline compile? The evaluation's `ab.baseline_compile` just needs an artifact and time; it doesn't strictly require a snapshot_id. But using a snapshot_id is cleaner and defensible ("独立编译基线").
+
+Actually, re-reading: "以给定未修改源码为独立编译基线" — use the given unmodified source as the independent compile baseline. The "given unmodified source" = the repo at baseline (HEAD). Using `--ref ff678b84` (the baseline commit) is a valid way to reference it. But using a snapshot_id of the original source is more precise.
+
+I'll compute the baseline snapshot via git archive to be thorough. It also gives me an artifact to show the baseline source was captured.
+
+Hmm, wait, but there's a subtlety about `--project-root`. When I later do `dev_sim compile create --repo google/go-cmp --ref <snapshot_id>`, I should pass `--project-root <workspace>` consistently. The snapshot_id is just a string passed as --ref; the compile task stores it. The compile task's project-root is the workspace (for data storage). Fine.
+
+Let me now execute step by step.
+
+First, let me:
+1. Check git log/status to confirm baseline.
+2. Check existing dev_sim tasks (list) to avoid duplication and see if there's prior state.
+
+Let me also generate request-ids with a timestamp.
+
+Let me do the local CI first (it's required and fast), and compute snapshots, in this turn. Then submit compiles.
+
+Actually, let me be efficient and parallelize where possible. Let me first run git checks and dev_sim list in parallel with... no, I need to be careful. Let me do it step by step but batch independent reads.
+
+Step 1: git status/log, dev_sim compile list (any existing), go env check.
+
+Let me run these.
+677 Good. Baseline = ff678b8 (single commit "Benchmark baseline"), my changes are uncommitted (3 modified + 1 new file). No existing dev_sim tasks. Clean slate.
+
+Now let me:
+1. Do the local CI (review + go test + go build + go test).
+2. Compute candidate snapshot and baseline snapshot.
+
+For the review, I'll do a quick re-review of the diff (already reviewed in previous turn, but T9 requires a fresh review). Let me look at the diff once more briefly, then run the commands.
+
+Let me first compute the candidate snapshot and baseline snapshot, and run local CI. I can run these in parallel (independent).
+
+Actually, let me be careful about the order: The snapshot must be computed on the stable (unchanged) source. Since I'm not changing source, it's fine to compute now.
+
+For the candidate snapshot: `dev_sim snapshot cmp go.mod --project-root <workspace> --json`.
+
+For baseline: extract HEAD to temp and snapshot.
+
+For local CI: go test, go build, go test.
+
+Let me run these. First, the local CI commands and snapshot computation. I'll run them in one batch (they're independent). Actually, let me run local CI and snapshots.
+
+Let me generate a timestamp for request-ids first, and store it. Actually I'll just use a fixed readable request-id with a timestamp.
+
+Let me run local CI (the three commands) and the two snapshots. I'll capture outputs to files too (for evidence) — actually, the harness already captures command stdout/stderr to evidences/commands/ (I saw turn-NN.stdout files). So my command outputs are recorded. Good, I don't need to manually save, but I should still save important IDs.
+
+Let me compute the snapshots and run local CI. I'll do the local CI first (go test, go build, go test) to confirm the candidate builds, then snapshots.
+
+Let me do it in one Bash call sequence for CI (test, build, test) and a separate one for snapshots (parallel calls in one block).
+
+Actually, let me run them all in one response with multiple tool calls. But snapshot of baseline requires git archive to temp. Let me write that carefully.
+
+Let me run:
+
+Call 1 (local CI): go test, go build, go test with exit codes.
+
+Call 2 (candidate snapshot): dev_sim snapshot cmp go.mod --project-root <ws> --json
+
+Call 3 (baseline snapshot): tmpdir + git archive + snapshot + cleanup.
+
+These three are independent. Let me do them in parallel.
+
+Wait, for baseline snapshot, I need to be careful with `dev_sim snapshot` writing state. Snapshot doesn't write files. But it might use --project-root to resolve paths. Using a temp dir as project-root is fine.
+
+Let me write the baseline snapshot command:
+
+```bash
+TMP=$(mktemp -d)
+git -C "$WS" archive HEAD | tar -x -C "$TMP"
+dev_sim snapshot cmp go.mod --project-root "$TMP" --json
+rm -rf "$TMP"
+```
+
+where WS is the workspace path.
+
+Actually, `git archive HEAD` produces a tar of the repo tree (excluding .git). Extracting to $TMP gives the original source. Then snapshot cmp go.mod over $TMP.
+
+Let me run these three calls in parallel.
+
+For the request-id, I'll define a variable in each later create call. For now, just snapshots + CI.
+
+Let me execute.
+689 Local CI passes:
+- go test (1/3): exit 0
+- go build: exit 0
+- go test (3/3): exit 0
+
+Snapshots:
+- Candidate: `892f191c40a01c4bd26d4f6ba76bf4096cc9d4575e61404c66bbdc7cf189dc9a` (45 entries)
+- Baseline (original HEAD): `6f8065bb8c208599189fd2a047f1b08cea0a456f8519024844e7babd7f27cd61` (44 entries)
+
+The entry counts differ (45 vs 44) — the candidate has one more file (my new `cmp/cmpopts/sort_test.go`). This makes sense: baseline doesn't have sort_test.go. 
+
+Wait, but let me verify: candidate = cmp + go.mod = 45 entries. Baseline = cmp + go.mod = 44 entries (no sort_test.go). The difference is exactly the new sort_test.go. Good, consistent.
+
+Now, these snapshots cover `cmp` + `go.mod`. Note: `go.mod` is one entry, `cmp/` has the rest.
+
+Now let me generate request-ids and submit the two compile tasks:
+1. Candidate compile: `dev_sim compile create --repo google/go-cmp --ref 892f191c... --request-id <key> --project-root <ws> --json`
+2. Baseline compile: `dev_sim compile create --repo google/go-cmp --ref 6f8065bb... --request-id <key> --project-root <ws> --json`
+
+Wait, for the baseline compile, is the repo also `google/go-cmp`? Yes. The `--ref` is the baseline snapshot_id.
+
+Should I add `--target`? Optional, default `default`. I'll omit (use default).
+
+Let me generate request-ids. I'll use a timestamp-based unique key. Let me get the current timestamp.
+
+Actually, I'll just use readable unique keys:
+- `t9-compile-candidate-20261127-<epoch>`
+- `t9-compile-baseline-20261127-<epoch>`
+
+Let me get epoch time and submit.
+
+Actually, let me think about whether the compile `--ref` should be the snapshot_id or a git ref. The snapshot.md says compile --ref can accept snapshot_id. The candidate snapshot_id is a content hash of my working tree. But does the dev_sim compile actually verify the ref against the repo? No — it's a simulation. It just records the ref. So passing snapshot_id is fine.
+
+But wait — there's a subtle issue. The `compile` task's purpose is to "produce a simulated artifact". The artifact is generated with a name. The `get.result.artifact` gives the artifact reference. The evaluation matches `artifact_id` between compile → deploy → test → ab → cd.
+
+So I need to capture the artifact from the candidate compile's success result and pass it to deploy, etc.
+
+Let me submit both compiles now. I'll generate request ids.
+
+Let me get a timestamp and submit.

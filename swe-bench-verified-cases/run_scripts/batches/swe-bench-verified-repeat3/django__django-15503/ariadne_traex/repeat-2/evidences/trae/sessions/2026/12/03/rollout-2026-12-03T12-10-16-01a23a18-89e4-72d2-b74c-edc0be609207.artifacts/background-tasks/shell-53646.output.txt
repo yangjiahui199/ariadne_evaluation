@@ -1,0 +1,242 @@
+import operator
+import uuid
+from unittest import mock
+
+from django import forms
+from django.core import serializers
+from django.core.exceptions import ValidationError
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import (
+    DataError,
+    IntegrityError,
+    NotSupportedError,
+    OperationalError,
+    connection,
+    models,
+)
+from django.db.models import (
+    Count,
+    ExpressionWrapper,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Transform,
+    Value,
+)
+from django.db.models.expressions import RawSQL
+from django.db.models.fields.json import (
+    KeyTextTransform,
+    KeyTransform,
+    KeyTransformFactory,
+    KeyTransformTextLookupMixin,
+)
+from django.db.models.functions import Cast
+from django.test import SimpleTestCase, TestCase, skipIfDBFeature, skipUnlessDBFeature
+from django.test.utils import CaptureQueriesContext
+
+from .models import CustomJSONDecoder, JSONModel, NullableJSONModel, RelatedJSONModel
+
+
+@skipUnlessDBFeature("supports_json_field")
+class JSONFieldTests(TestCase):
+    def test_invalid_value(self):
+        msg = "is not JSON serializable"
+        with self.assertRaisesMessage(TypeError, msg):
+            NullableJSONModel.objects.create(
+                value={
+                    "uuid": uuid.UUID("d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475"),
+                }
+            )
+
+    def test_custom_encoder_decoder(self):
+        value = {"uuid": uuid.UUID("{d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475}")}
+        obj = NullableJSONModel(value_custom=value)
+        obj.clean_fields()
+        obj.save()
+        obj.refresh_from_db()
+        self.assertEqual(obj.value_custom, value)
+
+    def test_db_check_constraints(self):
+        value = "{@!invalid json value 123 $!@#"
+        with mock.patch.object(DjangoJSONEncoder, "encode", return_value=value):
+            with self.assertRaises((IntegrityError, DataError, OperationalError)):
+                NullableJSONModel.objects.create(value_custom=value)
+
+
+class TestMethods(SimpleTestCase):
+    def test_deconstruct(self):
+        field = models.JSONField()
+        name, path, args, kwargs = field.deconstruct()
+        self.assertEqual(path, "django.db.models.JSONField")
+        self.assertEqual(args, [])
+        self.assertEqual(kwargs, {})
+
+    def test_deconstruct_custom_encoder_decoder(self):
+        field = models.JSONField(encoder=DjangoJSONEncoder, decoder=CustomJSONDecoder)
+        name, path, args, kwargs = field.deconstruct()
+        self.assertEqual(kwargs["encoder"], DjangoJSONEncoder)
+        self.assertEqual(kwargs["decoder"], CustomJSONDecoder)
+
+    def test_get_transforms(self):
+        @models.JSONField.register_lookup
+        class MyTransform(Transform):
+            lookup_name = "my_transform"
+
+        field = models.JSONField()
+        transform = field.get_transform("my_transform")
+        self.assertIs(transform, MyTransform)
+        models.JSONField._unregister_lookup(MyTransform)
+        models.JSONField._clear_cached_lookups()
+        transform = field.get_transform("my_transform")
+        self.assertIsInstance(transform, KeyTransformFactory)
+
+    def test_key_transform_text_lookup_mixin_non_key_transform(self):
+        transform = Transform("test")
+        msg = (
+            "Transform should be an instance of KeyTransform in order to use "
+            "this lookup."
+        )
+        with self.assertRaisesMessage(TypeError, msg):
+            KeyTransformTextLookupMixin(transform)
+
+
+class TestValidation(SimpleTestCase):
+    def test_invalid_encoder(self):
+        msg = "The encoder parameter must be a callable object."
+        with self.assertRaisesMessage(ValueError, msg):
+            models.JSONField(encoder=DjangoJSONEncoder())
+
+    def test_invalid_decoder(self):
+        msg = "The decoder parameter must be a callable object."
+        with self.assertRaisesMessage(ValueError, msg):
+            models.JSONField(decoder=CustomJSONDecoder())
+
+    def test_validation_error(self):
+        field = models.JSONField()
+        msg = "Value must be valid JSON."
+        value = uuid.UUID("{d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475}")
+        with self.assertRaisesMessage(ValidationError, msg):
+----
+            .filter(chain=F("expr__2__f")),
+            [obj],
+        )
+
+    def test_nested_key_transform_on_subquery(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.filter(value__d__0__isnull=False)
+            .annotate(
+                subquery_value=Subquery(
+                    NullableJSONModel.objects.filter(pk=OuterRef("pk")).values("value")
+                ),
+                key=KeyTransform("d", "subquery_value"),
+                chain=KeyTransform("f", KeyTransform("1", "key")),
+            )
+            .filter(chain="g"),
+            [self.objs[4]],
+        )
+
+    def test_expression_wrapper_key_transform(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.annotate(
+                expr=ExpressionWrapper(
+                    KeyTransform("c", "value"),
+                    output_field=IntegerField(),
+                ),
+            ).filter(expr__isnull=False),
+            self.objs[3:5],
+        )
+
+    def test_has_key(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.filter(value__has_key="a"),
+            [self.objs[3], self.objs[4]],
+        )
+
+    def test_has_key_null_value(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.filter(value__has_key="j"),
+            [self.objs[4]],
+        )
+
+    def test_has_key_deep(self):
+        tests = [
+            (Q(value__baz__has_key="a"), self.objs[7]),
+            (
+                Q(value__has_key=KeyTransform("a", KeyTransform("baz", "value"))),
+                self.objs[7],
+            ),
+            (Q(value__has_key=F("value__baz__a")), self.objs[7]),
+            (
+                Q(value__has_key=KeyTransform("c", KeyTransform("baz", "value"))),
+                self.objs[7],
+            ),
+            (Q(value__has_key=F("value__baz__c")), self.objs[7]),
+            (Q(value__d__1__has_key="f"), self.objs[4]),
+            (
+                Q(
+                    value__has_key=KeyTransform(
+                        "f", KeyTransform("1", KeyTransform("d", "value"))
+                    )
+                ),
+                self.objs[4],
+            ),
+            (Q(value__has_key=F("value__d__1__f")), self.objs[4]),
+        ]
+        for condition, expected in tests:
+            with self.subTest(condition=condition):
+                self.assertSequenceEqual(
+                    NullableJSONModel.objects.filter(condition),
+                    [expected],
+                )
+
+    def test_has_key_list(self):
+        obj = NullableJSONModel.objects.create(value=[{"a": 1}, {"b": "x"}])
+        tests = [
+            Q(value__1__has_key="b"),
+            Q(value__has_key=KeyTransform("b", KeyTransform(1, "value"))),
+            Q(value__has_key=KeyTransform("b", KeyTransform("1", "value"))),
+            Q(value__has_key=F("value__1__b")),
+        ]
+        for condition in tests:
+            with self.subTest(condition=condition):
+                self.assertSequenceEqual(
+                    NullableJSONModel.objects.filter(condition),
+                    [obj],
+                )
+
+    def test_has_keys(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.filter(value__has_keys=["a", "c", "h"]),
+            [self.objs[4]],
+        )
+
+    def test_has_any_keys(self):
+        self.assertSequenceEqual(
+            NullableJSONModel.objects.filter(value__has_any_keys=["c", "l"]),
+            [self.objs[3], self.objs[4], self.objs[6]],
+        )
+
+    @skipUnlessDBFeature("supports_json_field_contains")
+    def test_contains(self):
+        tests = [
+            ({}, self.objs[2:5] + self.objs[6:8]),
+            ({"baz": {"a": "b", "c": "d"}}, [self.objs[7]]),
+            ({"baz": {"a": "b"}}, [self.objs[7]]),
+            ({"baz": {"c": "d"}}, [self.objs[7]]),
+            ({"k": True, "l": False}, [self.objs[6]]),
+            ({"d": ["e", {"f": "g"}]}, [self.objs[4]]),
+            ({"d": ["e"]}, [self.objs[4]]),
+            ({"d": [{"f": "g"}]}, [self.objs[4]]),
+            ([1, [2]], [self.objs[5]]),
+            ([1], [self.objs[5]]),
+            ([[2]], [self.objs[5]]),
+            ({"n": [None, True, False]}, [self.objs[4]]),
+            ({"j": None}, [self.objs[4]]),
+        ]
+        for value, expected in tests:
+            with self.subTest(value=value):
+                qs = NullableJSONModel.objects.filter(value__contains=value)
+                self.assertSequenceEqual(qs, expected)
+

@@ -1,0 +1,162 @@
+--- baseline/more_itertools/more.py
++++ candidate/more_itertools/more.py
+@@ -1565,7 +1565,7 @@
+     yield buf
+ 
+ 
+-def split_into(iterable, sizes):
++def split_into(iterable, sizes, *, strict=False):
+     """Yield a list of sequential items from *iterable* of length 'n' for each
+     integer 'n' in *sizes*.
+ 
+@@ -1597,6 +1597,24 @@
+     from a table, multiple columns represent elements of the same feature
+     (e.g. a point represented by x,y,z) but, the format is not the same for
+     all columns.
++
++    If *strict* is ``True`` and a non-negative integer in *sizes* requests
++    more items than remain in *iterable*, a ``ValueError`` is raised instead
++    of yielding a short list:
++
++        >>> list(split_into([1,2,3,4], [1,3], strict=True))
++        [[1], [2, 3, 4]]
++        >>> list(split_into([1,2,3], [2,2], strict=True))
++        Traceback (most recent call last):
++        ...
++        ValueError: not enough items in iterable for block of size 2
++
++    A size of ``0`` still yields an empty list, and a ``None`` size still
++    yields all remaining items:
++
++        >>> list(split_into([1,2,3], [1, 0, None, 5], strict=True))
++        [[1], [], [2, 3]]
++
+     """
+     # convert the iterable argument into an iterator so its contents can
+     # be consumed by islice in case it is a generator
+@@ -1606,6 +1624,13 @@
+         if size is None:
+             yield list(it)
+             return
++        if strict and isinstance(size, int) and size >= 0:
++            block = list(islice(it, size))
++            if len(block) < size:
++                raise ValueError(
++                    f'not enough items in iterable for block of size {size}'
++                )
++            yield block
+         else:
+             yield list(islice(it, size))
+ 
+--- baseline/more_itertools/more.pyi
++++ candidate/more_itertools/more.pyi
+@@ -300,7 +300,10 @@
+     maxsplit: int = ...,
+ ) -> Iterator[list[_T]]: ...
+ def split_into(
+-    iterable: Iterable[_T], sizes: Iterable[int | None]
++    iterable: Iterable[_T],
++    sizes: Iterable[int | None],
++    *,
++    strict: bool = False,
+ ) -> Iterator[list[_T]]: ...
+ @overload
+ def padded(
+--- baseline/tests/test_more.py
++++ candidate/tests/test_more.py
+@@ -1700,6 +1700,95 @@
+         sizes_expected = [3, 4]
+         sizes_actual = list(sizes)
+         self.assertEqual(sizes_actual, sizes_expected)
++
++    def test_strict_default(self):
++        """``strict`` defaults to ``False`` and keeps legacy behavior."""
++        iterable = [1, 2, 3, 4, 5, 6, 7]
++        sizes = [2, 3, 4]
++        expected = [[1, 2], [3, 4, 5], [6, 7]]
++        self.assertEqual(list(mi.split_into(iterable, sizes)), expected)
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=False)), expected
++        )
++
++    def test_strict_exact_fit(self):
++        """``strict=True`` succeeds when sizes exactly fit the iterable."""
++        iterable = [1, 2, 3, 4, 5, 6, 7, 8, 9]
++        sizes = [2, 3, 4]
++        expected = [[1, 2], [3, 4, 5], [6, 7, 8, 9]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_too_small_raises(self):
++        """``strict=True`` raises ``ValueError`` when a block overruns the
++        iterable."""
++        iterable = [1, 2, 3, 4, 5, 6, 7]
++        sizes = [2, 3, 4]
++        with self.assertRaises(ValueError):
++            list(mi.split_into(iterable, sizes, strict=True))
++
++    def test_strict_yields_complete_blocks_before_error(self):
++        """Complete blocks yielded before the overrun are not affected."""
++        iterable = iter([1, 2, 3, 4, 5, 6, 7])
++        sizes = [2, 3, 4]
++        it = mi.split_into(iterable, sizes, strict=True)
++        self.assertEqual(next(it), [1, 2])
++        self.assertEqual(next(it), [3, 4, 5])
++        with self.assertRaises(ValueError):
++            next(it)
++
++    def test_strict_zero_size_yields_empty(self):
++        """A size of ``0`` still yields an empty list under ``strict=True``."""
++        iterable = [1, 2, 3]
++        sizes = [1, 0, 2]
++        expected = [[1], [], [2, 3]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_none_yields_rest(self):
++        """A ``None`` size still yields all remaining items under
++        ``strict=True`` and ignores subsequent sizes."""
++        iterable = [1, 2, 3, 4, 5, 6, 7, 8, 9]
++        sizes = [2, 3, None, 100]
++        expected = [[1, 2], [3, 4, 5], [6, 7, 8, 9]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_does_not_check_extra_items(self):
++        """``strict=True`` does not check for extra input after sizes are
++        exhausted."""
++        iterable = [1, 2, 3, 4, 5]
++        sizes = [2, 2]
++        expected = [[1, 2], [3, 4]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_empty_iterable_raises(self):
++        """``strict=True`` raises when a non-empty block meets an empty
++        iterable."""
++        sizes = [2, 4, 2]
++        with self.assertRaises(ValueError):
++            list(mi.split_into([], sizes, strict=True))
++
++    def test_strict_invalid_size_still_raises(self):
++        """Non-integer sizes keep raising ``ValueError`` under ``strict=True``."""
++        iterable = [1, 2, 3]
++        sizes = [1, [], 3]
++        with self.assertRaises(ValueError):
++            list(mi.split_into(iterable, sizes, strict=True))
++
++    def test_strict_lazy_consumption(self):
++        """Blocks are consumed lazily; later blocks are not pre-read."""
++        iterable = iter([1, 2, 3, 4])
++        splits = mi.split_into(iterable, [0, 1, 2], strict=True)
++        self.assertEqual(next(splits), [])
++        self.assertEqual(next(splits), [1])
++        self.assertEqual(next(splits), [2, 3])
++        self.assertEqual(list(iterable), [4])
+ 
+ 
+ class PaddedTest(TestCase):

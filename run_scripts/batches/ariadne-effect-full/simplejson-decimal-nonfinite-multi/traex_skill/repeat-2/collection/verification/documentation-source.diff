@@ -1,0 +1,363 @@
+--- baseline/CHANGES.txt
++++ documentation/CHANGES.txt
+@@ -1,3 +1,24 @@
++Version 4.1.2 (unreleased)
++
++* ``dump`` / ``dumps`` / ``JSONEncoder`` now apply the ``allow_nan`` and
++  ``ignore_nan`` policy to non-finite ``decimal.Decimal`` values in both
++  the pure-Python and C-accelerated encoders. Finite ``Decimal``
++  serialization is unchanged: values are still emitted via ``str()``, so
++  full precision and existing trailing zeros are preserved
++  (``Decimal('10.00')`` serializes to ``10.00``, not ``10`` or ``10.0``).
++
++  Non-finite ``Decimal`` values (``NaN``, ``sNaN``, ``Infinity``,
++  ``-Infinity``) now match the existing ``float`` behavior:
++
++  * ``allow_nan=True`` emits the canonical tokens ``NaN``, ``Infinity``
++    and ``-Infinity``; ``sNaN`` is normalized to ``NaN``. For example,
++    ``dumps(Decimal('sNaN'), allow_nan=True)`` returns ``'NaN'`` and
++    ``dumps(Decimal('-Infinity'), allow_nan=True)`` returns
++    ``'-Infinity'``.
++  * ``ignore_nan=True`` emits ``null`` and overrides ``allow_nan``; e.g.
++    ``dumps(Decimal('NaN'), ignore_nan=True)`` returns ``'null'``.
++  * The default (``allow_nan=False``) raises ``ValueError``.
++
+ Version 4.1.1 released 2026-04-24
+ 
+ * The ``build_wheels_py27`` CI job now also builds Python 2.7 wheels
+--- baseline/simplejson/_speedups.c
++++ documentation/simplejson/_speedups.c
+@@ -429,6 +429,8 @@
+ encoder_long_to_str(PyObject *obj);
+ static PyObject *
+ encoder_encode_float(PyEncoderObject *s, PyObject *obj);
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj);
+ static int
+ encoder_accumulate_newline_indent(PyEncoderObject *s, _speedups_state *state,
+                                   JSON_Accu *rval, Py_ssize_t indent_level);
+@@ -1062,7 +1064,7 @@
+         return encoder_long_to_str(key);
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(key, (PyTypeObject *)s->Decimal)) {
+-        return PyObject_Str(key);
++        return encoder_encode_decimal(s, key);
+     }
+     if (s->skipkeys) {
+         Py_INCREF(Py_None);
+@@ -2830,6 +2832,60 @@
+     }
+ }
+ 
++static int
++decimal_method_truth(PyObject *obj, const char *name)
++{
++    /* Call a zero-argument predicate method on a Decimal and return its
++     * truth value, or -1 with the exception set. */
++    PyObject *res = PyObject_CallMethod(obj, name, NULL);
++    int truth;
++    if (res == NULL)
++        return -1;
++    truth = PyObject_IsTrue(res);
++    Py_DECREF(res);
++    return truth;
++}
++
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj)
++{
++    /* Return the JSON representation of a Decimal. Finite values keep
++     * their full precision via str(). Non-finite values (NaN, sNaN,
++     * +/-Infinity) follow the same allow_nan / ignore_nan policy as
++     * floats. */
++    _speedups_state *state = get_speedups_state(s->module_ref);
++    int truth = decimal_method_truth(obj, "is_finite");
++    PyObject *text;
++
++    if (truth < 0)
++        return NULL;
++    if (truth)
++        return PyObject_Str(obj);
++
++    truth = decimal_method_truth(obj, "is_nan");
++    if (truth < 0)
++        return NULL;
++    if (truth) {
++        text = state->JSON_NaN;
++    } else {
++        int is_signed = decimal_method_truth(obj, "is_signed");
++        if (is_signed < 0)
++            return NULL;
++        text = is_signed ? state->JSON_NegInfinity : state->JSON_Infinity;
++    }
++
++    if (s->allow_or_ignore_nan & JSON_IGNORE_NAN) {
++        return _encoded_const(state, Py_None);
++    }
++    if (!(s->allow_or_ignore_nan & JSON_ALLOW_NAN)) {
++        PyErr_SetString(PyExc_ValueError,
++                        "Out of range float values are not JSON compliant");
++        return NULL;
++    }
++    Py_INCREF(text);
++    return text;
++}
++
+ static PyObject *
+ encoder_encode_string(PyEncoderObject *s, PyObject *obj)
+ {
+@@ -3090,7 +3146,7 @@
+         Py_LeaveRecursiveCall();
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(obj, (PyTypeObject *)s->Decimal)) {
+-        PyObject *encoded = PyObject_Str(obj);
++        PyObject *encoded = encoder_encode_decimal(s, obj);
+         if (encoded != NULL)
+             rv = _steal_accumulate(state, rval, encoded);
+     }
+--- baseline/simplejson/encoder.py
++++ documentation/simplejson/encoder.py
+@@ -180,7 +180,8 @@
+         values (nan, inf, -inf) will be serialized to
+         their JavaScript equivalents (NaN, Infinity, -Infinity)
+         instead of raising a ValueError. See
+-        ignore_nan for ECMA-262 compliant behavior.
++        ignore_nan for ECMA-262 compliant behavior. Non-finite Decimal
++        values follow the same policy when use_decimal is enabled.
+ 
+         If sort_keys is true, then the output of dictionaries will be
+         sorted by key; this is useful for regression tests to ensure
+@@ -210,6 +211,16 @@
+         be supported directly by the encoder. For the inverse, decode JSON
+         with ``parse_float=decimal.Decimal``.
+ 
++        Finite ``Decimal`` values are serialized via ``str()``, preserving
++        full precision and any trailing zeros (``Decimal('10.00')`` becomes
++        ``10.00``). Non-finite ``Decimal`` values (``NaN``, ``sNaN``,
++        ``Infinity``, ``-Infinity``) follow the same ``allow_nan`` /
++        ``ignore_nan`` policy as ``float`` values: ``allow_nan=True`` emits
++        the canonical tokens ``NaN``, ``Infinity`` and ``-Infinity``
++        (``sNaN`` is normalized to ``NaN``), ``ignore_nan=True`` emits
++        ``null``, and the default (``allow_nan=False``) raises
++        ``ValueError``.
++
+         If namedtuple_as_object is true (the default), objects with
+         ``_asdict()`` methods will be encoded as JSON objects.
+ 
+@@ -239,7 +250,8 @@
+         If *ignore_nan* is true (default: ``False``), then out of range
+         :class:`float` values (``nan``, ``inf``, ``-inf``) will be serialized
+         as ``null`` in compliance with the ECMA-262 specification. If true,
+-        this will override *allow_nan*.
++        this will override *allow_nan*. Non-finite Decimal values follow
++        the same policy when use_decimal is enabled.
+ 
+         """
+ 
+@@ -369,6 +381,26 @@
+ 
+             return text
+ 
++        def decimalstr(o, allow_nan=self.allow_nan,
++                ignore_nan=self.ignore_nan):
++            # Non-finite Decimal values (NaN, sNaN, Infinity, -Infinity)
++            # follow the same allow_nan / ignore_nan policy as floats.
++            if o.is_finite():
++                return str(o)
++            if o.is_nan():
++                text = 'NaN'
++            elif o.is_signed():
++                text = '-Infinity'
++            else:
++                text = 'Infinity'
++            if ignore_nan:
++                text = 'null'
++            elif not allow_nan:
++                raise ValueError(
++                    "Out of range float values are not JSON compliant: " +
++                    repr(o))
++            return text
++
+         key_memo = {}
+         int_as_string_bitcount = (
+             53 if self.bigint_as_string else self.int_as_string_bitcount)
+@@ -384,6 +416,7 @@
+         else:
+             _iterencode = _make_iterencode(
+                 markers, self.default, _encoder, self.indent, floatstr,
++                decimalstr,
+                 self.key_separator, self.item_separator, self.sort_keys,
+                 self.skipkeys, self.use_decimal,
+                 self.namedtuple_as_object, self.tuple_as_array,
+@@ -434,6 +467,7 @@
+ 
+ 
+ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
++        _decimalstr,
+         _key_separator, _item_separator, _sort_keys, _skipkeys,
+         _use_decimal, _namedtuple_as_object, _tuple_as_array,
+         _int_as_string_bitcount, _item_sort_key,
+@@ -536,7 +570,7 @@
+                 elif isinstance(value, float):
+                     yield buf + _floatstr(value)
+                 elif _use_decimal and isinstance(value, Decimal):
+-                    yield buf + str(value)
++                    yield buf + _decimalstr(value)
+                 else:
+                     yield buf
+                     for_json = _for_json and call_method(value, 'for_json')
+@@ -596,7 +630,7 @@
+                 key = int(key)
+             key = str(key)
+         elif _use_decimal and isinstance(key, Decimal):
+-            key = str(key)
++            key = _decimalstr(key)
+         elif _skipkeys:
+             key = None
+         else:
+@@ -668,7 +702,7 @@
+                 elif isinstance(value, float):
+                     yield _floatstr(value)
+                 elif _use_decimal and isinstance(value, Decimal):
+-                    yield str(value)
++                    yield _decimalstr(value)
+                 else:
+                     for_json = _for_json and call_method(value, 'for_json')
+                     if for_json:
+@@ -744,7 +778,7 @@
+                     for chunk in _iterencode_dict(o, _current_indent_level):
+                         yield chunk
+                 elif _use_decimal and isinstance(o, Decimal):
+-                    yield str(o)
++                    yield _decimalstr(o)
+                 else:
+                     while _iterable_as_array:
+                         # Markers are not checked here because it is valid for
+--- baseline/simplejson/tests/test_decimal.py
++++ documentation/simplejson/tests/test_decimal.py
+@@ -69,3 +69,125 @@
+         import simplejson.encoder
+         simplejson.encoder.Decimal = Decimal
+         self.test_decimal_roundtrip()
++
++
++class _BothEncodersMixin(object):
++    """Run each test under both the C speedup encoder and the pure-Python
++    encoder, restoring the previously active speedups state afterwards."""
++
++    def setUp(self):
++        self._had_speedups = json.encoder.c_make_encoder is not None
++
++    def tearDown(self):
++        json._toggle_speedups(self._had_speedups)
++
++    def _for_each_encoder(self, check):
++        for enabled in (True, False):
++            json._toggle_speedups(enabled)
++            check()
++
++
++class TestDecimalNonFinite(_BothEncodersMixin, TestCase):
++    """Non-finite Decimal values follow the allow_nan / ignore_nan policy in
++    both the C and pure-Python encoders."""
++
++    NON_FINITE = (
++        Decimal('NaN'), Decimal('sNaN'),
++        Decimal('Infinity'), Decimal('-Infinity'),
++    )
++
++    def test_deny_by_default(self):
++        def check():
++            for d in self.NON_FINITE:
++                self.assertRaises(ValueError, json.dumps, d, use_decimal=True)
++        self._for_each_encoder(check)
++
++    def test_allow_nan_canonical_tokens(self):
++        expected = (
++            (Decimal('NaN'), 'NaN'),
++            (Decimal('sNaN'), 'NaN'),
++            (Decimal('Infinity'), 'Infinity'),
++            (Decimal('-Infinity'), '-Infinity'),
++        )
++        def check():
++            for d, token in expected:
++                self.assertEqual(
++                    json.dumps(d, use_decimal=True, allow_nan=True), token)
++        self._for_each_encoder(check)
++
++    def test_ignore_nan_emits_null(self):
++        def check():
++            for d in self.NON_FINITE:
++                self.assertEqual(
++                    json.dumps(d, use_decimal=True, ignore_nan=True), 'null')
++                # ignore_nan overrides allow_nan
++                self.assertEqual(
++                    json.dumps(d, use_decimal=True, allow_nan=True,
++                               ignore_nan=True), 'null')
++        self._for_each_encoder(check)
++
++    def test_nested_containers(self):
++        def check():
++            self.assertEqual(
++                json.dumps([Decimal('NaN'), Decimal('Infinity')],
++                           use_decimal=True, allow_nan=True),
++                '[NaN, Infinity]')
++            self.assertEqual(
++                json.dumps({'a': Decimal('-Infinity')},
++                           use_decimal=True, allow_nan=True),
++                '{"a": -Infinity}')
++            self.assertEqual(
++                json.dumps([Decimal('sNaN')], use_decimal=True,
++                           ignore_nan=True),
++                '[null]')
++        self._for_each_encoder(check)
++
++    def test_decimal_keys_follow_policy(self):
++        def check():
++            self.assertRaises(
++                ValueError, json.dumps, {Decimal('NaN'): 1}, use_decimal=True)
++            self.assertEqual(
++                json.dumps({Decimal('NaN'): 1}, use_decimal=True,
++                           allow_nan=True),
++                '{"NaN": 1}')
++            self.assertEqual(
++                json.dumps({Decimal('Infinity'): 1}, use_decimal=True,
++                           ignore_nan=True),
++                '{"null": 1}')
++        self._for_each_encoder(check)
++
++
++class TestDecimalFinitePrecision(_BothEncodersMixin, TestCase):
++    """Finite Decimal keeps full precision and its existing trailing-zero
++    format, and ordinary float behavior is unchanged, across both the C and
++    pure-Python encoders."""
++
++    FINITE = (
++        (Decimal('1.0'), '1.0'),
++        (Decimal('10.00'), '10.00'),
++        (Decimal('0.000'), '0.000'),
++        (Decimal('1234567890.1234567890'), '1234567890.1234567890'),
++        (Decimal('500'), '500'),
++    )
++
++    def test_finite_decimal_precision(self):
++        def check():
++            for d, expected in self.FINITE:
++                self.assertEqual(json.dumps(d, use_decimal=True), expected)
++                self.assertEqual(
++                    json.dumps([d, {'k': d}], use_decimal=True),
++                    '[%s, {"k": %s}]' % (expected, expected))
++        self._for_each_encoder(check)
++
++    def test_float_behavior_unchanged(self):
++        def check():
++            self.assertEqual(json.dumps(3.5), '3.5')
++            self.assertEqual(json.dumps(float('inf'), allow_nan=True),
++                             'Infinity')
++            self.assertEqual(json.dumps(float('-inf'), allow_nan=True),
++                             '-Infinity')
++            self.assertEqual(json.dumps(float('nan'), allow_nan=True), 'NaN')
++            self.assertEqual(json.dumps(float('inf'), ignore_nan=True),
++                             'null')
++            self.assertRaises(ValueError, json.dumps, float('inf'))
++        self._for_each_encoder(check)

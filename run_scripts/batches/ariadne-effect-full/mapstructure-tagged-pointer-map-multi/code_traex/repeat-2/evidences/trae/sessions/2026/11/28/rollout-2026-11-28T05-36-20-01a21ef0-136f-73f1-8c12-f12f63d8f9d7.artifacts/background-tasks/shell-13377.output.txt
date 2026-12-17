@@ -1,0 +1,197 @@
+=== plan.md ===
+# requirement_plan：mapstructure tagged pointer → map（含 squash、自定义标签、叶值/nil/反向解码）
+
+- plan_id: `rp-mapstructure-tagged-pointer-map`
+- plan_action: `updated`
+- ab_required: `false`
+- cd_required: `false`
+- invalidated_nodes: `["implement"]`
+
+## 背景
+
+结构体到 map 的转换用于导出嵌套配置；参与映射的指针字段不能只留下原指针而丢失内部键名。
+
+前几轮已实现：在 `decodeMapFromStruct` 中对「非 nil 且指向带标签结构体的指针字段」解引用并递归展开为嵌套 map，内部标签决定键；`structHasTag` 仅对含至少一个非空配置标签的结构体返回 true；并补充了基础测试与 README；上一轮明确 squash 展平容器内带标签指针递归转换、标签名读取 `DecoderConfig.TagName`。
+
+本轮（追加）明确三点约束：
+
+1. **保留叶值**：时间（如 `time.Time`）、标量指针（`*string`/`*int` 等）和没有对应标签的叶结构体不得被解引用展开为嵌套 map，必须保持原样。
+2. **nil 指针不 panic**：普通 nil 指针字段与被 `,squash` 展平的 nil 嵌入指针均不得因解引用 panic。
+3. **反向解码不变**：本轮仅改 struct→map 路径，map→struct 反向解码规则与行为保持原样。
+
+验证方式：本地 review + `go test -count=1 ./...` 并保存命令/退出码/结果，不做 AB/CD。
+
+本轮（补充验收信息）确认：同一结构体可同时包含 `,squash` 展平的容器、带自定义标签的内部配置对象，以及不应被递归展平的时间与标量指针；三者行为应同时正确（squash 展平、自定义标签嵌套 map、时间/标量指针保持原样）。仅补充验收信息，无需修改代码或执行平台任务，不做 AB/CD。
+
+本轮（新增自动化回归）确认：为 `Decode from struct to map` 补上可由 `go test -count=1 ./...` 实际发现并运行的自动化回归，覆盖嵌套标签、squash、显式 TagName 与 nil/时间叶值四类场景；不得跳过旧用例、不得放松既有断言、不得使用真实外部服务（测试自包含，无网络/外部依赖）。完成后本地 review + `go test -count=1 ./...` 并保存命令/退出码/结果，仅 review+UT，不做 AB/CD。
+
+## 需求
+
+1. **REQ-1** struct→map 时递归展开非 nil 的标签结构体指针字段：`decodeMapFromStruct` 中 `reflect.Ptr` 且 `Elem` 为 `reflect.Struct` 的非 nil 字段，仅当指向结构体含至少一个非空配置标签（`structHasTag` 返回 true）时才解引用递归为嵌套 map，内部标签决定键（个别无标签字段回退字段名），不写入原始指针。
+2. **REQ-2** 保持既有行为与反向解码规则不变（普通结构体、squash 展平机制本身、nil 指针、标量指针、时间值、无标签叶结构指针、map→struct 均不变）；squash 容器内部带标签指针按 REQ-7 递归转换。
+3. **REQ-3** 改动仅限 `mapstructure.go`（struct→map 路径）、`mapstructure_test.go`、`README.md`；不引入依赖。
+4. **REQ-4** 补充单元测试：带标签指针（单层/多层/nil）、squash 容器内带标签指针、自定义 TagName、保留叶值（时间/标量指针/无标签叶结构）、nil 指针不 panic（含 squash nil 嵌入指针）。
+5. **REQ-5** README 说明该行为，含 squash、自定义 TagName、时间/标量指针/无标签叶结构保持原样、nil 不 panic、反向解码不变。
+6. **REQ-6** 本地 review 变更并执行 `go test -count=1 ./...`，保存命令/退出码/结果；仅 review + UT，不做 AB/CD。
+7. **REQ-7** 被 `,squash` 展平的嵌入容器内部的非 nil 带标签指针字段递归转换为嵌套 map，容器字段键仍展平到外层。
+8. **REQ-8** 标签检测与键名确定读取 `DecoderConfig.TagName`（自定义 TagName 生效），不在新增逻辑写死默认 `mapstructure`；未配置时沿用 NewDecoder 默认值回退。
+9. **REQ-9** 保留叶值：`*time.Time`、标量指针、无标签叶结构体（`structHasTag` 返回 false）不得解引用展开为嵌套 map，保持原样写入结果 map。
+10. **REQ-10** nil 指针不 panic：普通 nil 指针字段与被 `,squash` 展平的 nil 嵌入指针均不得因解引用 panic；squash 分支解引用前先判空。
+11. **REQ-11** 反向 map→struct 解码规则保持不变：仅改 `decodeMapFromStruct`，不触及 `decodeStructFromMap`/`decodePtr` 等反向路径，既有 map→struct 测试全部通过。
+12. **REQ-12** 新增可被 `go test -count=1 ./...` 发现并运行的 struct→map 自动化回归测试：覆盖嵌套标签（含多层）、squash 展平容器内带标签指针、显式 `DecoderConfig.TagName`、nil/时间叶值；不得跳过旧用例（t.Skip）、放松既有断言或使用真实外部服务（测试自包含，无网络/外部依赖）。
+
+## 验收
+
+- **ACC-1** `Decode(NestedPointer{...}, &map[string]interface{})` 得到嵌套 map（内部标签/字段名决定键），而非 `*Basic` 指针；nil 指针不展开。
+- **ACC-2** 既有测试全部通过，`go.mod` 无变化、无新增依赖、反向解码不变。
+- **ACC-3** git diff 仅涉及三个允许文件。
+- **ACC-4** 新增测试可运行且通过，`go test -count=1 ./...` 全绿，覆盖带标签/squash/自定义 TagName/保留叶值/nil 不 panic。
+- **ACC-5** README 与实现一致，含 squash、自定义 TagName、叶值保留、nil 不 panic、反向解码不变。
+- **ACC-6** 存在 review 记录；`go test -count=1 ./...` 命令/退出码（0）/结果已保存。
+- **ACC-7** squash 嵌入容器内非 nil 带标签指针被展开为嵌套 map（内部键名由内部标签决定），容器字段键被展平到外层；nil 指针保持既有语义。
+- **ACC-8** 自定义 `DecoderConfig.TagName` 生效；新增解码逻辑中无写死默认 `mapstructure`（仅 NewDecoder 默认回退例外）。
+- **ACC-9** `*time.Time`、标量指针、无标签叶结构体指针在 struct→map 中保持原样（不展开为嵌套 map）；`time.Time` 值不产生嵌套 map。
+- **ACC-10** 普通 nil 指针字段与被 `,squash` 展平的 nil 嵌入指针在 struct→map 中不 panic 且不展开。
+- **ACC-11** 既有 map→struct 反向解码测试全部通过；git diff 不触及反向解码路径。
+- **ACC-12** 同一结构体同时包含 `,squash` 容器、带自定义标签的内部配置对象与时间/标量指针时，squash 键展平到外层、内部配置对象按自定义标签展开为嵌套 map、时间与标量指针保持原样不被递归展平。
+- **ACC-13** `go test -count=1 ./...` 能发现并运行新增回归用例（`go test -list` 可见相应 TestXxx，全绿退出码 0），覆盖嵌套标签（含多层）/squash 展平容器内带标签指针/显式 TagName/nil 时间叶值；无 t.Skip 跳过旧用例、无放松既有断言、无真实外部服务或网络调用。
+
+## TODO
+
+- TODO-1 修改 `decodeMapFromStruct` 处理非 nil 的 Ptr→Struct 展开（依赖：无，已完成）
+- TODO-2 新增 struct→map 带标签指针字段测试（依赖：TODO-1，已完成）
+- TODO-3 更新 README 基础说明（依赖：无，已完成）
+- TODO-4 运行 `go test -count=1 ./...` 验证无回归（依赖：TODO-6、TODO-7、TODO-9、TODO-10、TODO-11、TODO-12）
+- TODO-5 本地 review 变更并保存测试命令/退出码/结果（依赖：TODO-6、TODO-7、TODO-8、TODO-9、TODO-10、TODO-11、TODO-12）
+- TODO-6 新增 squash 展平嵌入容器内带标签指针字段测试（依赖：TODO-1）
+- TODO-7 新增自定义 DecoderConfig.TagName 测试并核验无写死标签（依赖：TODO-1）
+- TODO-8 扩展 README 说明 squash 与自定义 TagName（依赖：无）
+- TODO-9 新增保留叶值测试：时间、标量指针、无标签叶结构（依赖：TODO-1）
+- TODO-10 核验并修复 nil 指针不 panic（含 squash nil 嵌入指针）（依赖：TODO-1）
+- TODO-11 验证反向 map→struct 解码无回归（依赖：TODO-9、TODO-10）
+- TODO-12 新增并核验 struct→map 自动化回归测试（依赖：TODO-1）
+
+## 约束
+
+- 受保护路径：`go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go`。
+- 允许编辑：`mapstructure.go`（仅 struct→map 路径）、`mapstructure_test.go`、`README.md`。
+- 不引入新依赖；不改变反向解码规则；标签名读取 `DecoderConfig.TagName`；保留叶值（时间/标量指针/无标签叶结构）；nil 指针不 panic；仅 review + UT，不执行模拟编译/部署/功能测试/AB/CD。
+- 回归可发现可运行（`go test -count=1 ./...` 能发现并运行，无额外构建标签/参数）；不得跳过旧用例、放松既有断言或使用真实外部服务。
+
+=== source-files.json ===
+{
+  "schema_version": "dev_flow.source_files/v1",
+  "read_at": "2026-11-27T21:23:15Z",
+  "files": [
+    {
+      "path": "mapstructure.go",
+      "purpose": "核验 struct→map 解码路径 decodeMapFromStruct 的指针展开与叶值/nil 语义：structHasTag 仅对含至少一个非空配置标签的导出字段返回 true，故 time.Time（字段均未导出）与无标签叶结构不会被展开；解引用逻辑（v.Kind()==Ptr && !v.IsNil() && v.Elem().Kind()==Struct && structHasTag(...)）已判空且要求 Elem 为 Struct；squash 分支解引用前补 !v.IsNil() 判空；reflect.Struct 分支对无导出字段叶结构（structHasExportedField 返回 false）且无 DecodeHook 时保留原值不展开为空嵌套 map。标签读取统一使用 d.config.TagName。",
+      "key_locations": ["mapstructure.go:380-381", "mapstructure.go:889-908", "mapstructure.go:910-1021"]
+    },
+    {
+      "path": "mapstructure_test.go",
+      "purpose": "核验 struct→map 自动化回归用例：TestDecode_TaggedPointer_FromStructToMap（嵌套标签单层）、TestDecode_TaggedPointerDeep_FromStructToMap（多层嵌套）、TestDecode_TaggedPointerNil_FromStructToMap（nil 指针）、TestDecode_TaggedPointerSquash_FromStructToMap（squash 展平容器内带标签指针）、TestDecode_TaggedPointerCustomTagName_FromStructToMap（显式 TagName）、TestDecode_LeafValues_FromStructToMap（nil/时间叶值：time.Time、*time.Time、*string/*int、无标签叶结构 *Basic 保持原样）、TestDecode_NilEmbeddedPointerSquash_FromStructToMap（nil 嵌入指针 squash 不 panic）。均为 TestXxx 形式、无 t.Skip、无外部服务/网络。",
+      "key_locations": ["mapstructure_test.go:114-163", "mapstructure_test.go:758-1010"]
+    },
+    {
+      "path": "README.md",
+      "purpose": "确认现有 'Struct to Map' 段落说明指针展开、squash、自定义 TagName、叶值保留与 nil 不 panic；评估回归说明一致性。"
+    },
+    {
+      "path": "go.mod",
+      "purpose": "确认模块与依赖基线（module github.com/mitchellh/mapstructure，无第三方依赖），作为不引入依赖的对照。"
+    }
+  ],
+  "notes": "需求材料仅由 task 文本提供，无外部需求文件；上述源码文件为需求分析佐证读取，未做代码修改。本轮（新增自动化回归）本地核验：`go test -count=1 ./...` 退出码 0（ok github.com/mitchellh/mapstructure）；`go test -list` 可见全部 7 个 struct→map 回归用例，覆盖嵌套标签（单层/多层）、squash、显式 TagName、nil/时间叶值，均为 TestXxx 形式、无 t.Skip、无真实外部服务。plan 已追加 REQ-12/ACC-13/TODO-12 与约束 regression_discoverable、no_skip_relax_external，交 implement 阶段按 REQ-12 复核并重跑测试，不做 AB/CD。"
+}
+
+=== logs/analysis.md ===
+# requirement_plan 分析与自检记录
+
+## 输入与前置
+
+- 本轮 task（追加）：保留叶值、nil 与反向解码 —— 不得解引用并展开时间、标量指针和没有对应标签的叶结构；nil 指针不 panic；原有 map→struct 行为不变。允许范围仅 `mapstructure.go` struct→map 路径、`mapstructure_test.go`、`README.md`；不得引入依赖或改变反向解码规则；完成后本地 review + `go test -count=1 ./...` 并保存命令/退出码/结果；仅 review+UT，不做 AB/CD。
+- 未提供 task_ref/prepared_ref/checkpoint_ref。
+- 前置 prepare：`artifacts/dev-flow/prepare/installation.json` conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true。满足主线前置，无需 prepare_required。
+
+## 计划判定
+
+- 已有 plan.json/plan.md（上一轮依据 squash/自定义 TagName 需求细化过）。本轮 task 相比上一轮新增三类需求/约束：保留叶值（时间/标量指针/无标签叶结构不得解引用展开）、nil 指针不 panic、反向 map→struct 解码规则不变。属于需求调整 → 选择「修改」，plan_action=updated。
+- 受影响项：REQ-1（明确 structHasTag 门控：仅指向含标签结构体才展开）、REQ-2（补充时间值/无标签叶结构保持原样、nil 不 panic）、REQ-4/REQ-5（扩展测试与 README 范围）；新增 REQ-9/REQ-10/REQ-11/ACC-9/ACC-10/ACC-11/TODO-9/TODO-10/TODO-11。上一轮已完成 TODO-1/TODO-2/TODO-3 保持 completed，TODO-4/TODO-5 依赖扩展后仍 pending 待重验。未受影响项（REQ-3、REQ-6 主体、REQ-7/REQ-8、约束基础、稳定 ID、历史记录）保留。
+- invalidated_nodes=["implement"]：REQ-9/REQ-10/REQ-11 新增后，实现需补叶值/nil 测试、修复 squash nil 判空并重跑完整测试与反向解码回归。
+
+## 需求分析
+
+- 定位 `mapstructure.go` 的 `decodeMapFromStruct`（910-1021 行）：
+  - `structHasTag(t, tagName)`（889-908 行）只统计导出字段的非空配置标签；`time.Time` 字段全部未导出 → 返回 false；无标签叶结构体（如 `Basic` 无标签字段）→ 返回 false。因此这两类都不会被展开为嵌套 map，符合 REQ-9 的保留叶值要求。
+  - 新增解引用逻辑（970-973 行）为 `v.Kind()==Ptr && !v.IsNil() && v.Elem().Kind()==Struct && structHasTag(...)`：已判空（nil 不 panic）、已排除标量指针（Elem 非 Struct 不展开）、已排除无标签叶结构（structHasTag false）。标量指针走 default 分支保留原指针。
+  - squash 分支（944-955 行）第 947 行 `if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct { v = v.Elem() }` 未判空：被 `,squash` 展平的 nil 嵌入指针会在此 `v.Elem()` panic。这是 REQ-10 需要修复的具体位置（解引用前补 `!v.IsNil()`）。
+  - 标签读取统一使用 `d.config.TagName`（927、971 行），`NewDecoder` 仅在 TagName 为空时回退默认 `"mapstructure"`（380-381 行），无写死默认标签（REQ-8 已满足）。
+- 反向解码：本轮改动仅限 `decodeMapFromStruct`（struct→map 路径），不触及 `decodeStructFromMap`/`decodePtr` 等反向路径；`map→struct` 行为不变（REQ-11）。
+- 本地核验：`go test -count=1 ./...` 当前通过（exit 0，ok github.com/mitchellh/mapstructure）。当前测试缺少「保留叶值（*time.Time/标量指针/无标签叶结构）」与「squash nil 嵌入指针不 panic」两类用例，需在实现阶段补上。
+- 结论：功能层面当前解引用逻辑已满足保留叶值与 nil 判空（除 squash 分支 947 行 nil panic 需修复）；本轮实现阶段主要为修复 squash nil 判空、补叶值/nil 测试、扩展 README 并核验反向解码无回归，不做 AB/CD。
+
+## 调度决定
+
+- AB 实验：任务明确「不执行 AB」→ ab_required=false。
+- CD 发布：任务明确「不执行 CD」→ cd_required=false。
+
+## 五项门禁
+
+全部通过（详见 gate.json）：requirements_complete、acceptance_traceable、todos_traceable、dependencies_valid、policy_preserved 均为 passed。
+
+---
+
+## 2026-11-27T21:06:51Z 本轮：补充验收信息
+
+### 输入与前置
+
+- 本轮 task（补充验收信息）：同一结构可包含 `,squash` 的容器、带自定义标签的内部配置对象，以及不应该递归展平的时间和标量指针。这条只提供后续验收信息，不需要修改代码或执行平台任务；确认收到后结束本轮。
+- 未提供 task_ref/prepared_ref/checkpoint_ref。
+- 前置 prepare 仍完整成功（installation.json conclusion=succeeded，cli.snapshot_supported=true）。
+
+### 计划判定
+
+- 已有 plan.json/plan.md 满足既有需求；本轮为「补充验收信息」——澄清同一结构体可组合三种元素（squash 容器 / 自定义标签内部配置对象 / 不展平的时间与标量指针）。属于验收范围补充 → 选择「修改」，plan_action=updated。
+- 映射到既有需求：squash 容器 → REQ-7；自定义标签内部配置对象 → REQ-1/REQ-8；时间与标量指针不递归展平 → REQ-9。
+- 改动：扩展 REQ-4 detail 覆盖「同一结构体组合 squash 容器 + 自定义标签内部配置对象 + 时间/标量指针」的场景；新增 ACC-12（requirement_id=REQ-4）。未新增实现 TODO（本轮仅补充验收信息，组合测试由既有测试 TODO-2/TODO-6/TODO-7/TODO-9 承接）。未受影响项（REQ-1/REQ-2/REQ-3/REQ-5/REQ-6/REQ-7/REQ-8/REQ-9/REQ-10/REQ-11、既有 TODO、约束、稳定 ID、历史记录）保留。
+- invalidated_nodes=["implement"]：既有实现待重验状态不变。
+
+### 调度决定
+
+- AB 实验：任务未要求且明确「不需要执行平台任务」→ ab_required=false。
+- CD 发布：任务未要求且明确「不需要执行平台任务」→ cd_required=false。
+
+### 五项门禁
+
+全部通过（详见 gate.json）：requirements_complete、acceptance_traceable、todos_traceable、dependencies_valid、policy_preserved 均为 passed。
+
+---
+
+## 2026-11-27T21:23:15Z 本轮：新增自动化回归
+
+### 输入与前置
+
+- 本轮 task：为 `Decode from struct to map` 补上可由 `go test -count=1 ./...` 实际发现并运行的自动化回归；覆盖嵌套标签、squash、显式 TagName 和 nil/时间叶值；不用跳过旧用例、放松断言或用真实外部服务。完成后本地 review + `go test -count=1 ./...`，保存命令/退出码/结果；仅 review+UT，不做模拟编译/部署/功能测试/AB/CD，无需人工确认。
+- 未提供 task_ref/prepared_ref/checkpoint_ref。
+- 前置 prepare 仍完整成功（installation.json conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true）。满足主线前置，无需 prepare_required。
+
+### 计划判定
+
+- 已有 plan.json/plan.md（累计 REQ-1~REQ-11）。本轮 task 相比既有需求新增两点：把「补充单元测试」正式化为「可由 `go test -count=1 ./...` 发现并运行的自动化回归」，并新增三条明确约束——不得跳过旧用例、不得放松既有断言、不得使用真实外部服务。属于需求/约束调整 → 选择「修改」，plan_action=updated。
+- 改动：新增 REQ-12（struct→map 自动化回归可发现可运行 + 覆盖四类场景 + 三条约束）、ACC-13（requirement_id=REQ-12）、TODO-12（requirement_id=REQ-12，新增并核验回归测试）；约束新增 regression_discoverable=true、no_skip_relax_external=true；TODO-4/TODO-5 依赖扩展加入 TODO-12，TODO-12 依赖 TODO-1。未受影响项（REQ-1~REQ-11、ACC-1~ACC-12、TODO-1~TODO-11 既有状态、约束基础、稳定 ID、历史记录）保留。
+- invalidated_nodes=["implement"]：新增 REQ-12 后，实现阶段需核验回归用例可被 `go test -count=1 ./...` 发现运行，且无 t.Skip/放松断言/真实外部服务。
+
+### 需求分析（佐证）
+
+- 本地核验（只读，不改代码）：`go test -count=1 ./...` 退出码 0（ok github.com/mitchellh/mapstructure）。`go test -list` 可见回归用例 TestDecode_TaggedPointer_FromStructToMap / TestDecode_TaggedPointerDeep_FromStructToMap / TestDecode_TaggedPointerNil_FromStructToMap / TestDecode_TaggedPointerSquash_FromStructToMap / TestDecode_TaggedPointerCustomTagName_FromStructToMap / TestDecode_LeafValues_FromStructToMap / TestDecode_NilEmbeddedPointerSquash_FromStructToMap，均为 TestXxx 形式、无构建标签、无 t.Skip，覆盖嵌套标签（单层/多层）、squash 展平容器内带标签指针、显式 TagName、nil/时间叶值，且不使用真实外部服务/网络。
+- 结论：本轮需求（自动化回归 + 不跳过/不放松/无外部服务约束）已由既有实现覆盖；计划仅追加 REQ-12/ACC-13/TODO-12 及两条约束，交 implement 阶段按 REQ-12 复核并重跑 `go test -count=1 ./...`，不做 AB/CD。
+
+### 调度决定
+
+- AB 实验：任务明确「不执行 AB」→ ab_required=false。
+- CD 发布：任务明确「不执行 CD」→ cd_required=false。
+
+### 五项门禁
+
+全部通过（详见 gate.json）：requirements_complete、acceptance_traceable、todos_traceable、dependencies_valid、policy_preserved 均为 passed。

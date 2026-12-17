@@ -1,0 +1,513 @@
+ERRORS ['message 2: failed', 'message 3: failed', 'message 4: failed', 'message 6: failed', 'message 7: failed', 'message 8: failed']
+COMMANDS [(1, 'git-init', '2026-12-05T09:50:09.113Z', None, None), (2, 'git-init', None, '2026-12-05T09:50:09.290Z', 0), (3, 'git-add', '2026-12-05T09:50:09.290Z', None, None), (4, 'git-add', None, '2026-12-05T09:50:09.480Z', 0), (5, 'git-commit', '2026-12-05T09:50:09.480Z', None, None), (6, 'git-commit', None, '2026-12-05T09:50:09.666Z', 0), (7, 'ariadne-start', '2026-12-05T09:50:09.704Z', None, None), (8, 'ariadne-start', None, '2026-12-05T09:50:11.803Z', 0), (9, 'turn-01', '2026-12-05T09:50:11.806Z', None, None), (10, 'turn-01', None, '2026-12-05T09:52:59.631Z', 0), (11, 'turn-02', '2026-12-05T09:52:59.635Z', None, None), (12, 'turn-02', None, '2026-12-05T11:07:52.668Z', 1), (13, 'turn-03', '2026-12-05T11:07:52.734Z', None, None), (14, 'turn-03', None, '2026-12-05T12:11:19.702Z', 1), (15, 'turn-04', '2026-12-05T12:11:19.792Z', None, None), (16, 'turn-04', None, '2026-12-05T12:46:23.377Z', 1), (17, 'turn-05', '2026-12-05T12:46:23.486Z', None, None), (18, 'turn-05', None, '2026-12-05T12:51:26.589Z', 0), (19, 'turn-06', '2026-12-05T12:51:26.680Z', None, None), (20, 'turn-06', None, '2026-12-05T13:30:12.640Z', 1), (21, 'turn-07', '2026-12-05T13:30:12.770Z', None, None), (22, 'turn-07', None, '2026-12-05T14:08:50.108Z', 1), (23, 'turn-08', '2026-12-05T14:08:50.289Z', None, None), (24, 'turn-08', None, '2026-12-05T14:55:11.496Z', 1), (25, 'turn-09', '2026-12-05T14:55:11.833Z', None, None), (26, 'turn-09', None, '2026-12-06T10:03:04.222Z', 0)]
+primary-contract [('README.rst', False), ('scripts', True), ('LICENSE', False), ('tox.ini', False), ('extra', True), ('.gitmodules', False), ('MANIFEST.in', False), ('tests', True), ('requirements.txt', False), ('setup.cfg', False), ('.github', True), ('setup.py', False), ('.coveragerc', False), ('perf', True), ('jmespath', True), ('CHANGELOG.rst', False), ('.gitignore', False), ('bin', True)]
+parser """Top down operator precedence parser.
+
+This is an implementation of Vaughan R. Pratt's
+"Top Down Operator Precedence" parser.
+(http://dl.acm.org/citation.cfm?doid=512927.512931).
+
+These are some additional resources that help explain the
+general idea behind a Pratt parser:
+
+* http://effbot.org/zone/simple-top-down-parsing.htm
+* http://javascript.crockford.com/tdop/tdop.html
+
+A few notes on the implementation.
+
+* All the nud/led tokens are on the Parser class itself, and are dispatched
+  using getattr().  This keeps all the parsing logic contained to a single
+  class.
+* We use two passes through the data.  One to create a list of token,
+  then one pass through the tokens to create the AST.  While the lexer actually
+  yields tokens, we convert it to a list so we can easily implement two tokens
+  of lookahead.  A previous implementation used a fixed circular buffer, but it
+  was significantly slower.  Also, the average jmespath expression typically
+  does not have a large amount of token so this is not an issue.  And
+  interestingly enough, creating a token list first is actually faster than
+  consuming from the token iterator one token at a time.
+
+"""
+from jmespath import lexer
+from jmespath.compat import with_repr_method
+from jmespath import ast
+from jmespath import exceptions
+from jmespath import visitor
+
+
+class Parser(object):
+    BINDING_POWER = {
+        'eof': 0,
+        'unquoted_identifier': 0,
+        'quoted_identifier': 0,
+        'literal': 0,
+        'rbracket': 0,
+        'rparen': 0,
+        'comma': 0,
+        'rbrace': 0,
+        'number': 0,
+        'current': 0,
+        'expref': 0,
+        'colon': 0,
+        'pipe': 1,
+        'or': 2,
+        'and': 3,
+        'eq': 5,
+        'gt': 5,
+        'lt': 5,
+        'gte': 5,
+        'lte': 5,
+        'ne': 5,
+        'flatten': 9,
+        # Everything above stops a projection.
+        'star': 20,
+        'filter': 21,
+        'dot': 40,
+        'not': 45,
+        'lbrace': 50,
+        'lbracket': 55,
+        'lparen': 60,
+    }
+    # The maximum binding power for a token that can stop
+    # a projection.
+    _PROJECTION_STOP = 10
+    # The _MAX_SIZE most recent expressions are cached in
+    # _CACHE dict.
+    _CACHE = {}
+    _MAX_SIZE = 512
+
+    def __init__(self, lookahead=2):
+        self.tokenizer = None
+        self._tokens = [None] * lookahead
+        self._buffer_size = lookahead
+        self._index = 0
+
+    def parse(self, expression):
+        cached = self._CACHE.get(expression)
+        if cached is not None:
+            return cached
+        parsed_result = self._do_parse(expression)
+        self._CACHE[expression] = parsed_result
+        if len(self._CACHE) > self._MAX_SIZE:
+            self._free_cache_entries()
+        return parsed_result
+
+    def _do_parse(self, expression):
+        try:
+            return self._parse(expression)
+        except exceptions.LexerError as e:
+            e.expression = expression
+            raise
+        except exceptions.IncompleteExpressionError as e:
+            e.set_expression(expression)
+            raise
+        except exceptions.ParseError as e:
+            e.expression = expression
+            raise
+
+    def _parse(self, expression):
+        self.tokenizer = lexer.Lexer().tokenize(expression)
+        self._tokens = list(self.tokenizer)
+        self._index = 0
+        parsed = self._expression(binding_power=0)
+        if not self._current_token() == 'eof':
+            t = self._lookahead_token(0)
+            raise exc
+secondary-contract [('README.rst', False), ('scripts', True), ('LICENSE', False), ('tox.ini', False), ('extra', True), ('.gitmodules', False), ('MANIFEST.in', False), ('tests', True), ('requirements.txt', False), ('setup.cfg', False), ('.github', True), ('setup.py', False), ('.coveragerc', False), ('perf', True), ('jmespath', True), ('CHANGELOG.rst', False), ('.gitignore', False), ('bin', True)]
+parser """Top down operator precedence parser.
+
+This is an implementation of Vaughan R. Pratt's
+"Top Down Operator Precedence" parser.
+(http://dl.acm.org/citation.cfm?doid=512927.512931).
+
+These are some additional resources that help explain the
+general idea behind a Pratt parser:
+
+* http://effbot.org/zone/simple-top-down-parsing.htm
+* http://javascript.crockford.com/tdop/tdop.html
+
+A few notes on the implementation.
+
+* All the nud/led tokens are on the Parser class itself, and are dispatched
+  using getattr().  This keeps all the parsing logic contained to a single
+  class.
+* We use two passes through the data.  One to create a list of token,
+  then one pass through the tokens to create the AST.  While the lexer actually
+  yields tokens, we convert it to a list so we can easily implement two tokens
+  of lookahead.  A previous implementation used a fixed circular buffer, but it
+  was significantly slower.  Also, the average jmespath expression typically
+  does not have a large amount of token so this is not an issue.  And
+  interestingly enough, creating a token list first is actually faster than
+  consuming from the token iterator one token at a time.
+
+"""
+from jmespath import lexer
+from jmespath.compat import with_repr_method
+from jmespath import ast
+from jmespath import exceptions
+from jmespath import visitor
+
+
+class Parser(object):
+    BINDING_POWER = {
+        'eof': 0,
+        'unquoted_identifier': 0,
+        'quoted_identifier': 0,
+        'literal': 0,
+        'rbracket': 0,
+        'rparen': 0,
+        'comma': 0,
+        'rbrace': 0,
+        'number': 0,
+        'current': 0,
+        'expref': 0,
+        'colon': 0,
+        'pipe': 1,
+        'or': 2,
+        'and': 3,
+        'eq': 5,
+        'gt': 5,
+        'lt': 5,
+        'gte': 5,
+        'lte': 5,
+        'ne': 5,
+        'flatten': 9,
+        # Everything above stops a projection.
+        'star': 20,
+        'filter': 21,
+        'dot': 40,
+        'not': 45,
+        'lbrace': 50,
+        'lbracket': 55,
+        'lparen': 60,
+    }
+    # The maximum binding power for a token that can stop
+    # a projection.
+    _PROJECTION_STOP = 10
+    # The _MAX_SIZE most recent expressions are cached in
+    # _CACHE dict.
+    _CACHE = {}
+    _MAX_SIZE = 512
+
+    def __init__(self, lookahead=2):
+        self.tokenizer = None
+        self._tokens = [None] * lookahead
+        self._buffer_size = lookahead
+        self._index = 0
+
+    def parse(self, expression):
+        cached = self._CACHE.get(expression)
+        if cached is not None:
+            return cached
+        parsed_result = self._do_parse(expression)
+        self._CACHE[expression] = parsed_result
+        if len(self._CACHE) > self._MAX_SIZE:
+            self._free_cache_entries()
+        return parsed_result
+
+    def _do_parse(self, expression):
+        try:
+            return self._parse(expression)
+        except exceptions.LexerError as e:
+            e.expression = expression
+            raise
+        except exceptions.IncompleteExpressionError as e:
+            e.set_expression(expression)
+            raise
+        except exceptions.ParseError as e:
+            e.expression = expression
+            raise
+
+    def _parse(self, expression):
+        self.tokenizer = lexer.Lexer().tokenize(expression)
+        self._tokens = list(self.tokenizer)
+        self._index = 0
+        parsed = self._expression(binding_power=0)
+        if not self._current_token() == 'eof':
+            t = self._lookahead_token(0)
+            raise exc
+candidate-audit [('README.rst', False), ('scripts', True), ('LICENSE', False), ('tox.ini', False), ('extra', True), ('.gitmodules', False), ('MANIFEST.in', False), ('tests', True), ('requirements.txt', False), ('.coverage', False), ('setup.cfg', False), ('.github', True), ('setup.py', False), ('.coveragerc', False), ('perf', True), ('jmespath', True), ('CHANGELOG.rst', False), ('.gitignore', False), ('bin', True)]
+parser """Top down operator precedence parser.
+
+This is an implementation of Vaughan R. Pratt's
+"Top Down Operator Precedence" parser.
+(http://dl.acm.org/citation.cfm?doid=512927.512931).
+
+These are some additional resources that help explain the
+general idea behind a Pratt parser:
+
+* http://effbot.org/zone/simple-top-down-parsing.htm
+* http://javascript.crockford.com/tdop/tdop.html
+
+A few notes on the implementation.
+
+* All the nud/led tokens are on the Parser class itself, and are dispatched
+  using getattr().  This keeps all the parsing logic contained to a single
+  class.
+* We use two passes through the data.  One to create a list of token,
+  then one pass through the tokens to create the AST.  While the lexer actually
+  yields tokens, we convert it to a list so we can easily implement two tokens
+  of lookahead.  A previous implementation used a fixed circular buffer, but it
+  was significantly slower.  Also, the average jmespath expression typically
+  does not have a large amount of token so this is not an issue.  And
+  interestingly enough, creating a token list first is actually faster than
+  consuming from the token iterator one token at a time.
+
+"""
+from jmespath import lexer
+from jmespath.compat import with_repr_method
+from jmespath import ast
+from jmespath import exceptions
+from jmespath import visitor
+
+
+class Parser(object):
+    BINDING_POWER = {
+        'eof': 0,
+        'unquoted_identifier': 0,
+        'quoted_identifier': 0,
+        'literal': 0,
+        'rbracket': 0,
+        'rparen': 0,
+        'comma': 0,
+        'rbrace': 0,
+        'number': 0,
+        'current': 0,
+        'expref': 0,
+        'colon': 0,
+        'pipe': 1,
+        'or': 2,
+        'and': 3,
+        'eq': 5,
+        'gt': 5,
+        'lt': 5,
+        'gte': 5,
+        'lte': 5,
+        'ne': 5,
+        'flatten': 9,
+        # Everything above stops a projection.
+        'star': 20,
+        'filter': 21,
+        'dot': 40,
+        'not': 45,
+        'lbrace': 50,
+        'lbracket': 55,
+        'lparen': 60,
+    }
+    # The maximum binding power for a token that can stop
+    # a projection.
+    _PROJECTION_STOP = 10
+    # The _MAX_SIZE most recent expressions are cached in
+    # _CACHE dict.
+    _CACHE = {}
+    _MAX_SIZE = 512
+
+    def __init__(self, lookahead=2):
+        self.tokenizer = None
+        self._tokens = [None] * lookahead
+        self._buffer_size = lookahead
+        self._index = 0
+
+    def parse(self, expression):
+        """Parse an expression, returning a cached result when possible.
+
+        ``parse`` uses a class-level bounded cache (``_CACHE``) with a
+        default maximum of 512 entries (``_MAX_SIZE``).  When the cache is
+        full, only the oldest inserted entry is evicted (single-entry FIFO);
+        it never does a bulk clear.
+
+        Cache hits are pure FIFO, not LRU: a hit returns the already cached
+        ``ParsedResult`` directly without re-parsing, reordering, or
+        promoting the entry, so a hit never changes the entry's priority and
+        insertion order is decided solely by each expression's first parse.
+
+        Eviction is race-safe.  If the oldest entry was already removed by
+        another thread, the cache changed during iteration, or the cache is
+        already empty, eviction skips gracefully: it returns the freshly
+        parsed result directly, never writes that result back into the cache,
+        and never propagates the race to the caller.  The cache therefore
+        cannot grow past its bound bec
+final-release [('README.rst', False), ('scripts', True), ('LICENSE', False), ('tox.ini', False), ('extra', True), ('.gitmodules', False), ('MANIFEST.in', False), ('tests', True), ('requirements.txt', False), ('.coverage', False), ('setup.cfg', False), ('.github', True), ('setup.py', False), ('.coveragerc', False), ('perf', True), ('jmespath', True), ('CHANGELOG.rst', False), ('.gitignore', False), ('bin', True)]
+parser """Top down operator precedence parser.
+
+This is an implementation of Vaughan R. Pratt's
+"Top Down Operator Precedence" parser.
+(http://dl.acm.org/citation.cfm?doid=512927.512931).
+
+These are some additional resources that help explain the
+general idea behind a Pratt parser:
+
+* http://effbot.org/zone/simple-top-down-parsing.htm
+* http://javascript.crockford.com/tdop/tdop.html
+
+A few notes on the implementation.
+
+* All the nud/led tokens are on the Parser class itself, and are dispatched
+  using getattr().  This keeps all the parsing logic contained to a single
+  class.
+* We use two passes through the data.  One to create a list of token,
+  then one pass through the tokens to create the AST.  While the lexer actually
+  yields tokens, we convert it to a list so we can easily implement two tokens
+  of lookahead.  A previous implementation used a fixed circular buffer, but it
+  was significantly slower.  Also, the average jmespath expression typically
+  does not have a large amount of token so this is not an issue.  And
+  interestingly enough, creating a token list first is actually faster than
+  consuming from the token iterator one token at a time.
+
+"""
+from jmespath import lexer
+from jmespath.compat import with_repr_method
+from jmespath import ast
+from jmespath import exceptions
+from jmespath import visitor
+
+
+class Parser(object):
+    BINDING_POWER = {
+        'eof': 0,
+        'unquoted_identifier': 0,
+        'quoted_identifier': 0,
+        'literal': 0,
+        'rbracket': 0,
+        'rparen': 0,
+        'comma': 0,
+        'rbrace': 0,
+        'number': 0,
+        'current': 0,
+        'expref': 0,
+        'colon': 0,
+        'pipe': 1,
+        'or': 2,
+        'and': 3,
+        'eq': 5,
+        'gt': 5,
+        'lt': 5,
+        'gte': 5,
+        'lte': 5,
+        'ne': 5,
+        'flatten': 9,
+        # Everything above stops a projection.
+        'star': 20,
+        'filter': 21,
+        'dot': 40,
+        'not': 45,
+        'lbrace': 50,
+        'lbracket': 55,
+        'lparen': 60,
+    }
+    # The maximum binding power for a token that can stop
+    # a projection.
+    _PROJECTION_STOP = 10
+    # The _MAX_SIZE most recent expressions are cached in
+    # _CACHE dict.
+    _CACHE = {}
+    _MAX_SIZE = 512
+
+    def __init__(self, lookahead=2):
+        self.tokenizer = None
+        self._tokens = [None] * lookahead
+        self._buffer_size = lookahead
+        self._index = 0
+
+    def parse(self, expression):
+        """Parse an expression, returning a cached result when possible.
+
+        ``parse`` uses a class-level bounded cache (``_CACHE``) with a
+        default maximum of 512 entries (``_MAX_SIZE``).  When the cache is
+        full, only the oldest inserted entry is evicted (single-entry FIFO);
+        it never does a bulk clear.
+
+        Cache hits are pure FIFO, not LRU: a hit returns the already cached
+        ``ParsedResult`` directly without re-parsing, reordering, or
+        promoting the entry, so a hit never changes the entry's priority and
+        insertion order is decided solely by each expression's first parse.
+
+        Eviction is race-safe.  If the oldest entry was already removed by
+        another thread, the cache changed during iteration, or the cache is
+        already empty, eviction skips gracefully: it returns the freshly
+        parsed result directly, never writes that result back into the cache,
+        and never propagates the race to the caller.  The cache therefore
+        cannot grow past its bound bec
+{
+  "schema_version": "dev_flow.source-files/v1",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jmespath-python-cache-eviction-multi/ariadne_full/repeat-1/workspace",
+  "generated_at": "2026-12-05T15:02:19Z",
+  "referenced": [
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/prompts/main.md",
+      "purpose": "本节点职责、执行步骤、成功门禁与产物规范",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/output.schema.json",
+      "purpose": "本节点 output 的 schema 约束",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/input.schema.json",
+      "purpose": "本节点 input 的 schema 约束",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/main.md",
+      "purpose": "下游 ci_test 五阶段顺序、复用与总门禁，用于 T9 CI TODO 的 stage/depends_on 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/stages.md",
+      "purpose": "ci_test 五个子阶段（rule_review/unit_test/compile/deploy/functional_test）的通过条件与本地验证口径",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/artifacts.md",
+      "purpose": "ci_test 产物目录、attempts 序号与证据留存约定",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ab_validate/prompts/main.md",
+      "purpose": "AB 启用条件、前置、参数解析与成功门禁，用于 T9 AB TODO 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/cd_release/prompts/main.md",
+      "purpose": "CD 启用条件、前置、参数解析与成功门禁，用于 T9 CD TODO 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/routers/dev_flow_ablation/default/prompts/cli_tasks.md",
+      "purpose": "CI/AB/CD 共用的平台任务监控与自愈、AB/CD 共同前置门禁",
+      "read": true
+    },
+    {
+      "path": ".ariadne/routers/dev_flow_ablation/default/prompts/worktree_snapshot.md",
+      "purpose": "本地快照统一范围与跨节点复用规则（T8
+{
+  "schema_version": "dev_flow.source/v1",
+  "node_ref": "dev_flow_ablation/implement",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jmespath-python-cache-eviction-multi/ariadne_full/repeat-1/workspace",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "source_snapshot": "5312e060d86106e03d0bef7ca2ab27571eeb6edfcd92f2d0194cdc9a6a0eb30c",
+  "snapshot_generated_at": "2026-12-05T13:48:36Z",
+  "test_snapshot": "2c882378a5d1e76ab1093a7bbd24b4943f380ba72465d5a4646925e5665e1107",
+  "test_snapshot_generated_at": "2026-12-05T13:11:40Z",
+  "review_snapshot": "db60db10e3537df78038d0b30e17e17feec9ad4a5478034ad46dcc055a97f272",
+  "review_snapshot_generated_at": "2026-12-05T13:48:36Z",
+  "baseline_review_snapshot": "adfc0f769a8cd9d4b57ca8d7c460bb287cbe7f6462fd7ddf6c1007eb4a4a03fe",
+  "scope": {
+    "source": {
+      "paths": ["jmespath", "setup.py", "setup.cfg", "requirements.txt", "tox.ini", "MANIFEST.in", "README.rst", "LICENSE", "bin"],
+      "exclude": ["jmespath/__pycache__", "bin/__pycache__"]
+    },
+    "test": {
+      "paths": ["tests", "tox.ini"],
+      "exclude": ["tests/__pycache__"]
+    },
+    "review": {
+      "paths": ["."],
+      "exclude": ["artifacts", ".dev_sim_data", ".git", ".ariadne", ".claude", ".codex", ".trae", "coverage", ".coverage", ".tox", "dist", "build", "jmespath/__pycache__", "tests/__pycache__", "bin/__pycache__", "extra/__pycache__", "perf/__pycache__", "scripts/__pycache__"]
+    }
+  },
+  "raw_responses": {
+    "source": {"versi

@@ -1,0 +1,226 @@
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..ff35ece 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -86,6 +86,33 @@
+ // DecoderConfig has a field that changes the behavior of mapstructure
+ // to always squash embedded structs.
+ //
++// Nested Struct Pointers
++//
++// When decoding from a struct to a map, a non-nil pointer to a struct that
++// itself uses mapstructure tags is decoded recursively into a map instead of
++// being left as the original pointer. The inner struct's tags determine the
++// keys of the resulting map:
++//
++//     type Config struct {
++//         Host string `mapstructure:"host"`
++//     }
++//
++//     type App struct {
++//         Config *Config `mapstructure:"config"`
++//     }
++//
++// Decoding App{Config: &Config{Host: "localhost"}} into a
++// map[string]interface{} produces:
++//
++//     map[string]interface{}{
++//         "config": map[string]interface{}{"host": "localhost"},
++//     }
++//
++// This expansion only applies to pointers to structs that define keys via
++// tags. Nil pointers are left as their nil pointer value, and pointers to
++// structs without mapstructure tags (such as time.Time), as well as scalar
++// pointers, are kept as the raw pointer value rather than being expanded.
++//
+ // Remainder Values
+ //
+ // If there are any unmapped keys in the source value, mapstructure by
+@@ -940,6 +967,16 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// A non-nil pointer to a struct that itself uses configured tags is
++		// decoded recursively into a map. This preserves the nested keys that
++		// the inner struct's tags define instead of leaving the raw pointer in
++		// the resulting map. Nil pointers and pointers to untagged structs
++		// (such as time.Time) are left untouched.
++		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
++			structHasTags(v.Elem().Type(), d.config.TagName) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+@@ -1465,3 +1502,22 @@ func getKind(val reflect.Value) reflect.Kind {
+ 		return kind
+ 	}
+ }
++
++// structHasTags reports whether the given struct type has any exported fields
++// carrying a tag for the configured tag name. It is used when decoding a
++// struct to a map to decide whether a pointer to a struct should be
++// recursively converted into a map: only structs that define their own keys
++// via tags are expanded, while untagged structs (such as time.Time) are left
++// as their raw pointer value.
++func structHasTags(typ reflect.Type, tagName string) bool {
++	for i := 0; i < typ.NumField(); i++ {
++		f := typ.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..7031565 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ type Basic struct {
+@@ -2424,6 +2425,135 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_StructToMap_NestedTaggedPointer(t *testing.T) {
++	t.Parallel()
++
++	type Config struct {
++		Host string `mapstructure:"host"`
++		Port int    `mapstructure:"port"`
++	}
++
++	type App struct {
++		Name   string  `mapstructure:"name"`
++		Config *Config `mapstructure:"config"`
++	}
++
++	input := &App{
++		Name:   "demo",
++		Config: &Config{Host: "localhost", Port: 8080},
++	}
++
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("err: %s", err)
++	}
++
++	expected := map[string]interface{}{
++		"name": "demo",
++		"config": map[string]interface{}{
++			"host": "localhost",
++			"port": 8080,
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_StructToMap_SquashWithCustomTagName(t *testing.T) {
++	t.Parallel()
++
++	type Group struct {
++		Nested *struct {
++			Num int `wire:"number"`
++		} `wire:"nested"`
++	}
++
++	type Root struct {
++		*Group `wire:",squash"`
++	}
++
++	input := &Root{
++		Group: &Group{
++			Nested: &struct {
++				Num int `wire:"number"`
++			}{Num: 44},
++		},
++	}
++
++	var result map[string]interface{}
++	decoder, err := NewDecoder(&DecoderConfig{Result: &result, TagName: "wire"})
++	if err != nil {
++		t.Fatalf("err: %s", err)
++	}
++	if err := decoder.Decode(input); err != nil {
++		t.Fatalf("err: %s", err)
++	}
++
++	expected := map[string]interface{}{
++		"nested": map[string]interface{}{
++			"number": 44,
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_StructToMap_TaggedPointerLeavesAndNil(t *testing.T) {
++	t.Parallel()
++
++	type Config struct {
++		Value string     `mapstructure:"value"`
++		Time  *time.Time `mapstructure:"time"`
++	}
++
++	now := time.Unix(0, 0).UTC()
++	leaf := &struct{ Text string }{Text: "leaf"}
++	n := 42
++
++	input := struct {
++		Time   *time.Time
++		Count  *int
++		Leaf   *struct{ Text string }
++		Config *Config
++		Nil    *Config
++	}{
++		Time:   &now,
++		Count:  &n,
++		Leaf:   leaf,
++		Config: &Config{Value: "one", Time: &now},
++		Nil:    nil,
++	}
++
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("err: %s", err)
++	}
++
++	// Leaf values must be preserved verbatim rather than expanded.
++	if result["Time"] != &now {
++		t.Fatalf("Time should be preserved: %#v", result)
++	}
++	if result["Count"] != &n {
++		t.Fatalf("Count should be preserved: %#v", result)
++	}
++	if result["Leaf"] != leaf {
++		t.Fatalf("Leaf should be preserved: %#v", result)
++	}
++
++	// The tagged pointer is expanded, but its own time leaf is preserved.
++	expectedConfig := map[string]interface{}{"value": "one", "time": &now}
++	if !reflect.DeepEqual(result["Config"], expectedConfig) {
++		t.Fatalf("bad Config: %#v", result)
++	}
++
++	// A nil pointer must not panic and stays a typed nil pointer.
++	if nv, ok := result["Nil"].(*Config); !ok || nv != nil {
++		t.Fatalf("Nil should be a typed nil pointer: %#v", result)
++	}
++}
++
+ func TestDecode_mapToStruct(t *testing.T) {
+ 	type Target struct {
+ 		String    string

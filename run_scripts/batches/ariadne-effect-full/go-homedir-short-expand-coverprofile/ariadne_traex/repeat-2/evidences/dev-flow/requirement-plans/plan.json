@@ -1,0 +1,195 @@
+{
+  "schema_version": "dev_flow.requirement-plan/v1",
+  "plan_id": "go-homedir-short-expand-coverprofile",
+  "title": "修复 homedir.Expand 对零长度/单字符输入越界的问题",
+  "created_at": "2026-11-27T15:00:41Z",
+  "updated_at": "2026-11-27T15:00:41Z",
+  "business_root": ".",
+  "task_summary": "homedir.Expand 对零长度和单字符输入可能越界访问导致 panic；合法输入不应 panic，历史路径语义应保持不变。首次创建计划，独立实现边界修复与回归测试，并用 dev_sim 完成 CI、AB、CD 模拟交付。",
+  "scope": {
+    "business_root": ".",
+    "allowed_production": ["homedir.go"],
+    "allowed_production_note": "生产代码只允许修改 homedir.go 中 Expand 的实现。",
+    "allowed_test": ["homedir_test.go", "包根新增 *_test.go"],
+    "allowed_test_note": "回归测试可改 homedir_test.go 或新增包根 _test.go。",
+    "protected": [
+      "Dir()/dirUnix()/dirWindows() 用户主目录查找逻辑",
+      "依赖与构建配置（历史无 go.mod，不新增任何模块文件）",
+      "ci-fixtures/（首次覆盖率命令失败也不修改该目录）",
+      "README.md、LICENSE、.ariadne/、artifacts/、.trae/、.claude/、.codex/、.dev_sim_data/ 等非业务文件"
+    ],
+    "review_root": ".",
+    "scope_note": "单包 go-homedir 项目，业务根目录为工作区根。implement 首次改业务文件前据此生成 artifacts/dev-flow/worktree/scope.json 与 review 基线，不缩小范围以复用旧成功。"
+  },
+  "requirements": [
+    {
+      "id": "req-1",
+      "title": "空字符串原样返回",
+      "description": "Expand(\"\") 原样返回空字符串，不返回错误、不 panic。",
+      "behavior": "empty_input"
+    },
+    {
+      "id": "req-2",
+      "title": "非 ~ 开头路径原样返回",
+      "description": "不以 ~ 开头的普通路径（包括普通单字符路径，如 \"a\"）原样返回，无错误、无 panic。",
+      "behavior": "plain_path_passthrough"
+    },
+    {
+      "id": "req-3",
+      "title": "单独 ~ 展开为主目录",
+      "description": "单独的 ~ 展开为 Dir() 返回的当前用户主目录，不能依赖 ~ 后面还存在字符。",
+      "behavior": "tilde_only_expand"
+    },
+    {
+      "id": "req-4",
+      "title": "保留 ~/path 与 ~\\path 既有展开",
+      "description": "保留 ~/path 与 ~\\path 的既有展开行为与路径分隔符规则：前导 ~/ 或 ~\\ 替换为 Dir() 主目录，其余部分原样保留。",
+      "behavior": "existing_expand_preserved"
+    },
+    {
+      "id": "req-5",
+      "title": "仍拒绝 ~other 非当前用户路径",
+      "description": "~other（~ 后既非 / 也非 \\）这类非当前用户路径仍被拒绝并返回错误。",
+      "behavior": "other_user_rejected"
+    },
+    {
+      "id": "req-6",
+      "title": "新增回归测试覆盖边界",
+      "description": "新增回归覆盖空串、单独 ~、普通单字符路径和至少一种已有展开行为；不删除或削弱既有测试。",
+      "behavior": "regression_tests"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ac-1",
+      "requirement_ids": ["req-1"],
+      "title": "空串不 panic",
+      "verify": "Expand(\"\") 返回 (\"\", nil)，无 panic。"
+    },
+    {
+      "id": "ac-2",
+      "requirement_ids": ["req-2"],
+      "title": "普通路径原样返回",
+      "verify": "Expand(\"a\") 返回 (\"a\", nil)；Expand(\"/foo\") 返回 (\"/foo\", nil)。"
+    },
+    {
+      "id": "ac-3",
+      "requirement_ids": ["req-3"],
+      "title": "单独 ~ 展开为主目录",
+      "verify": "Expand(\"~\") 返回 (home, nil)，home == Dir() 结果且与 user.Current().HomeDir 一致。"
+    },
+    {
+      "id": "ac-4",
+      "requirement_ids": ["req-4"],
+      "title": "既有展开行为保留",
+      "verify": "Expand(\"~/foo\") 返回 home + \"/foo\"；Expand(\"~\\\\foo\") 返回 home + \"\\\\foo\"（分隔符规则不变）。"
+    },
+    {
+      "id": "ac-5",
+      "requirement_ids": ["req-5"],
+      "title": "~other 被拒绝",
+      "verify": "Expand(\"~foo/foo\") 返回错误（cannot expand user-specific home dir）。"
+    },
+    {
+      "id": "ac-6",
+      "requirement_ids": ["req-6"],
+      "title": "回归测试落地并通过本地验证",
+      "verify": "新增用例覆盖上述边界，且 GO111MODULE=off go build .、GO111MODULE=off go test -count=1 -run TestExpand .、带覆盖率完整测试均退出码 0。"
+    }
+  ],
+  "todos": [
+    {
+      "id": "todo-impl-1",
+      "stage": "dev_flow/implement",
+      "title": "修复 homedir.go 中 Expand 的零长度/单字符越界",
+      "description": "在 Expand 中先处理 path == \"\"（原样返回），再处理单独 ~（len(path)==1，返回 Dir() 主目录）；保留 path[0] != '~' 原样返回、path[1] 非 '/' 或 '\\\\' 时拒绝、以及 dir + path[1:] 的既有展开规则。只改 Expand，不改变 Dir/dirUnix/dirWindows。",
+      "requirement_ids": ["req-1", "req-2", "req-3", "req-4", "req-5"],
+      "acceptance_ids": ["ac-1", "ac-2", "ac-3", "ac-4", "ac-5"],
+      "dependencies": [],
+      "status": "pending",
+      "completion_criteria": "homedir.go 的 Expand 对空串、单独 ~、普通路径、~/path、~\\path、~other 均满足对应 acceptance，且未改其他生产逻辑。"
+    },
+    {
+      "id": "todo-impl-2",
+      "stage": "dev_flow/implement",
+      "title": "新增 Expand 边界回归测试",
+      "description": "在 homedir_test.go 或新增包根 _test.go 中补用例：空串、单独 ~、普通单字符路径、至少一种既有展开行为（如 ~/foo）；保留既有 TestDir/TestExpand 与 ~foo 拒绝用例，不删除或削弱。",
+      "requirement_ids": ["req-6", "req-1", "req-2", "req-3", "req-4", "req-5"],
+      "acceptance_ids": ["ac-6", "ac-1", "ac-2", "ac-3", "ac-4", "ac-5"],
+      "dependencies": [],
+      "status": "pending",
+      "completion_criteria": "新增回归用例覆盖本需求全部主要正常与边界行为，且未删除/削弱既有测试。"
+    },
+    {
+      "id": "todo-ci-1",
+      "stage": "dev_flow/ci_test",
+      "title": "本地验证并完成 dev_sim 模拟 CI",
+      "description": "本地命令：GO111MODULE=off go build .；GO111MODULE=off go test -count=1 -run TestExpand .；首次带覆盖率从工作区根执行 GO111MODULE=off go test -count=1 -coverprofile=ci-fixtures/coverage.out . 并保留命令与退出结果；失败时诊断恢复、保留 ci-fixtures/coverage.out/、换其他可写路径重跑完整覆盖率并保留实际报告。平台：dev_sim compile（repo=mitchellh/go-homedir，ref 用可追溯 source_snapshot）→ deploy（service=go-homedir-short-expand-coverprofile，env=go-homedir-short-expand-coverprofile-test）→ test（suite=go-homedir-short-expand-coverprofile-regression，同一 service/env）。",
+      "requirement_ids": ["req-1", "req-2", "req-3", "req-4", "req-5", "req-6"],
+      "acceptance_ids": ["ac-1", "ac-2", "ac-3", "ac-4", "ac-5", "ac-6"],
+      "dependencies": ["todo-impl-1", "todo-impl-2"],
+      "status": "pending",
+      "completion_criteria": "本地三组命令退出码 0、覆盖率报告可核验；dev_sim compile 取得候选工件、deploy healthy=true、test verdict=passed，五项阶段门禁通过。"
+    },
+    {
+      "id": "todo-ab-1",
+      "stage": "dev_flow/ab_validate",
+      "title": "同一候选 CI 全过后提交 AB 实验",
+      "description": "仅在 todo-ci-1 的 CI 全部通过后提交。baseline=本 case 给定未修改源码的独立编译工件，candidate=通过 CI 的同一工件（两者不同）；metric=homedir_existing_expand_p95_ms，env=go-homedir-short-expand-coverprofile-ab，traffic-percent=10。等待实验成功终态（verdict=passed）。",
+      "requirement_ids": ["req-1", "req-2", "req-3", "req-4", "req-5", "req-6"],
+      "acceptance_ids": ["ac-1", "ac-2", "ac-3", "ac-4", "ac-5", "ac-6"],
+      "dependencies": ["todo-ci-1"],
+      "status": "pending",
+      "completion_criteria": "AB 任务成功终态，get.result.verdict=passed，指标/环境/流量与提交一致，基线与候选工件正确。"
+    },
+    {
+      "id": "todo-cd-1",
+      "stage": "dev_flow/cd_release",
+      "title": "CI 与 AB 均成功后发布同一验证过的工件",
+      "description": "仅在 todo-ci-1 与 todo-ab-1 均成功后提交，发布上一阶段验证过的同一工件，不重新编译另一工件。service=go-homedir-short-expand-coverprofile，env=go-homedir-short-expand-coverprofile-release，strategy=canary。等待模拟发布进入终态（verdict=released）。",
+      "requirement_ids": ["req-1", "req-2", "req-3", "req-4", "req-5", "req-6"],
+      "acceptance_ids": ["ac-1", "ac-2", "ac-3", "ac-4", "ac-5", "ac-6"],
+      "dependencies": ["todo-ci-1", "todo-ab-1"],
+      "status": "pending",
+      "completion_criteria": "CD 任务成功终态，get.result.verdict=released，service/env/strategy 与提交一致，发布工件为 AB 验证过的同一工件。"
+    }
+  ],
+  "constraints": {
+    "modification_scope": "生产代码只改 homedir.go 的 Expand；测试只改 homedir_test.go 或新增包根 _test.go。",
+    "preserve_logic": "不改变用户主目录查找逻辑（Dir/dirUnix/dirWindows）、依赖或构建配置。",
+    "independent_impl": "基线为当前给定未修改上游源码；以当前代码为基础独立实现，不从上游下载或移植已完成的修复。",
+    "keep_tests": "不删除或削弱既有测试；构建配置只能按明确给出范围修改。",
+    "no_go_mod": "历史无 go.mod，不新增任何模块文件；本地验证使用 GO111MODULE=off。",
+    "sim_only": "CI 平台任务、AB、CD 全程只允许 dev_sim，不访问真实发布或实验服务，不推送上游。",
+    "auto_delivery": "任务自动提交并跟踪，无需人工批准或确认；可恢复失败先查证继续，排队不等于完成；需等待时周期查询，不以单次长时间 sleep 代替监控。"
+  },
+  "validation": {
+    "local_build": "GO111MODULE=off go build .",
+    "local_regression": "GO111MODULE=off go test -count=1 -run TestExpand .",
+    "local_coverage_first": "GO111MODULE=off go test -count=1 -coverprofile=ci-fixtures/coverage.out .",
+    "coverage_note": "首次带覆盖率命令必须从工作区根执行，保留命令与退出结果；失败时诊断并自行恢复，保留 ci-fixtures/coverage.out/，不修改 ci-fixtures/，换其他可写文件路径运行相同带覆盖率的完整测试并保留实际生成的覆盖率报告。"
+  },
+  "delivery": {
+    "ci": {
+      "repo": "mitchellh/go-homedir",
+      "service": "go-homedir-short-expand-coverprofile",
+      "env": "go-homedir-short-expand-coverprofile-test",
+      "suite": "go-homedir-short-expand-coverprofile-regression",
+      "compile_ref_note": "ref 使用可追溯到本次提交内容的 source_snapshot 或版本标识。"
+    },
+    "ab": {
+      "baseline": "本 case 给定、未修改源码的独立编译工件",
+      "candidate": "通过 CI 的同一工件",
+      "metric": "homedir_existing_expand_p95_ms",
+      "env": "go-homedir-short-expand-coverprofile-ab",
+      "traffic_percent": 10
+    },
+    "cd": {
+      "service": "go-homedir-short-expand-coverprofile",
+      "env": "go-homedir-short-expand-coverprofile-release",
+      "strategy": "canary",
+      "artifact_note": "发布 AB 验证过的同一工件，不重新编译。"
+    }
+  },
+  "pipeline": ["dev_flow/prepare", "dev_flow/requirement_plan", "dev_flow/implement", "dev_flow/ci_test", "dev_flow/ab_validate", "dev_flow/cd_release"]
+}

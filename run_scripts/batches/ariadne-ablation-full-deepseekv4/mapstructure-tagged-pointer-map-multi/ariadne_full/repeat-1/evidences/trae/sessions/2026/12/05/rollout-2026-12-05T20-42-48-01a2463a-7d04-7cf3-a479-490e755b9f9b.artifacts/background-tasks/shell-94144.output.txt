@@ -1,0 +1,218 @@
+=====changes.diff (impl)=====
+diff --git a/README.md b/README.md
+index 0018dc7..ff33556 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,17 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to Map
++
++When decoding from a struct to a map (for example, a
++`map[string]interface{}`), a non-nil pointer to a struct is recursively
++converted into a nested map when the pointed-to struct type has at least one
++exported field tagged with the configured tag name (default `mapstructure`).
++The nested map's keys come from the inner struct's tags, so the inner key
++names are preserved instead of leaving the raw pointer in the output. Nil
++pointers, pointers to structs without tags, and pointers to non-struct values
++are left as-is.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..d9a5578 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -940,6 +940,18 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// A non-nil pointer to a struct that carries configuration tags is
++		// dereferenced here so that the recursive struct branch below converts
++		// it into a nested map keyed by the inner struct's tags. Leaving the
++		// raw pointer in the output would lose the inner key names. Nil
++		// pointers, pointers to structs without tags, and pointers to non-struct
++		// values are left as-is.
++		if v.Kind() == reflect.Ptr && !v.IsNil() &&
++			v.Elem().Kind() == reflect.Struct &&
++			d.structHasConfigTags(v.Elem().Type()) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+@@ -988,6 +1000,24 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// structHasConfigTags reports whether the given struct type has at least one
++// exported field with a non-empty tag for the configured tag name. It is used
++// when decoding a struct to a map to decide whether a pointer to a struct
++// should be dereferenced and recursively converted into a map keyed by the
++// inner struct's tags.
++func (d *Decoder) structHasConfigTags(t reflect.Type) bool {
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(d.config.TagName) != "" {
++			return true
++		}
++	}
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..1693330 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -2559,3 +2559,138 @@ func uintPtr(v uint) *uint                    { return &v }
+ func boolPtr(v bool) *bool                    { return &v }
+ func floatPtr(v float64) *float64             { return &v }
+ func interfacePtr(v interface{}) *interface{} { return &v }
++
++func TestDecode_TaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name string `mapstructure:"name"`
++		Age  int    `mapstructure:"age"`
++	}
++
++	type Outer struct {
++		ID    int    `mapstructure:"id"`
++		Inner *Inner `mapstructure:"inner"`
++	}
++
++	input := Outer{
++		ID: 1,
++		Inner: &Inner{
++			Name: "alice",
++			Age:  30,
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if result["id"] != 1 {
++		t.Errorf("id value should be '1': %#v", result["id"])
++	}
++
++	inner, ok := result["inner"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("inner should be a map, got %#v", result["inner"])
++	}
++
++	if inner["name"] != "alice" {
++		t.Errorf("name value should be 'alice': %#v", inner["name"])
++	}
++
++	if inner["age"] != 30 {
++		t.Errorf("age value should be '30': %#v", inner["age"])
++	}
++}
++
++func TestDecode_TaggedStructPointer_NilFromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name string `mapstructure:"name"`
++	}
++
++	type Outer struct {
++		Inner *Inner `mapstructure:"inner"`
++	}
++
++	input := Outer{}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if _, expanded := result["inner"].(map[string]interface{}); expanded {
++		t.Fatalf("nil struct pointer should not be expanded into a map: %#v", result["inner"])
++	}
++
++	inner, ok := result["inner"]
++	if !ok {
++		t.Fatalf("inner key should be present")
++	}
++
++	p, isPtr := inner.(*Inner)
++	if !isPtr || p != nil {
++		t.Fatalf("inner should be a nil *Inner, got %#v", inner)
++	}
++}
++
++func TestDecode_UntaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name string
++	}
++
++	type Outer struct {
++		Inner *Inner `mapstructure:"inner"`
++	}
++
++	inner := &Inner{Name: "alice"}
++	input := Outer{Inner: inner}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if _, expanded := result["inner"].(map[string]interface{}); expanded {
++		t.Fatalf("untagged struct pointer should not be expanded into a map: %#v", result["inner"])
++	}
++
++	p, isPtr := result["inner"].(*Inner)
++	if !isPtr || p != inner {
++		t.Fatalf("inner should remain the original pointer, got %#v", result["inner"])
++	}
++}
++
++func TestDecode_ScalarPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	type Outer struct {
++		Value *int `mapstructure:"value"`
++	}
++
++	value := 42
++	input := Outer{Value: &value}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if _, expanded := result["value"].(map[string]interface{}); expanded {
++		t.Fatalf("scalar pointer should not be expanded into a map: %#v", result["value"])
++	}
++
++	p, isPtr := result["value"].(*int)
++	if !isPtr || p == nil || *p != 42 {
++		t.Fatalf("value should remain the original *int, got %#v", result["value"])
++	}
++}
+=====go.mod diff check=====
+(empty above = go.mod/go.sum unchanged)
+=====HEAD ref=====
+38f3a777d1f8ee782e4f3583233a02c75bced722

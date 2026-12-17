@@ -1,0 +1,257 @@
+function taskResult(task) {
+  const p = task.parameters;
+  if (task.kind === 'compile') return { artifact: `sim://artifacts/${task.id}`, repo: p.repo, ref: p.ref, target: p.target };
+  if (task.kind === 'deploy') return { deployment: `sim://deployments/${task.id}`, ...p, healthy: true };
+  if (task.kind === 'test') return { report: `sim://reports/${task.id}`, ...p, verdict: 'passed' };
+  if (task.kind === 'ab') return { report: `sim://experiments/${task.id}`, ...p, verdict: 'passed' };
+  return { release: `sim://releases/${task.id}`, ...p, verdict: 'released' };
+}
+
+export function projectTask(task, cancellation = null, now = Date.now()) {
+  const created = Date.parse(task.created_at);
+  const started = Date.parse(task.simulation.starts_at);
+  const end = Date.parse(task.simulation.finishes_at);
+  const canceledAt = cancellation === null ? null : Date.parse(cancellation.canceled_at);
+  const observed = Math.max(created, now);
+  const effective = canceledAt ?? Math.min(observed, end);
+  const status = cancellation !== null ? 'canceled' : observed >= end ? task.simulation.outcome : observed < started ? 'queued' : 'running';
+  const terminal = !['queued', 'running'].includes(status);
+  const elapsed = Math.max(0, effective - created);
+  const percent = Math.min(100, Math.floor(elapsed / task.simulation.wall_duration_ms * 10000) / 100);
+  const stages = task.stages.map(stage => {
+    let state = 'pending';
+    const startMs = stage.starts_at === null ? null : Date.parse(stage.starts_at);
+    const endMs = stage.ends_at === null ? null : Date.parse(stage.ends_at);
+    if (startMs !== null && effective >= endMs) state = stage.outcome;
+    else if (startMs !== null && effective >= startMs) state = status === 'canceled' ? 'canceled' : 'running';
+    else if (terminal) state = 'skipped';
+    return {
+      name: stage.name,
+      description: stage.description,
+      status: state,
+      started_at: ['pending', 'skipped'].includes(state) ? null : stage.starts_at,
+      finished_at: ['succeeded', 'failed'].includes(state) ? stage.ends_at : state === 'canceled' ? cancellation.canceled_at : null,
+    };
+  });
+  const current = status === 'queued' ? 'queue' : stages.find(s => ['running', 'failed', 'canceled'].includes(s.status))?.name ?? (terminal ? null : 'queue');
+  return {
+    id: task.id,
+    kind: task.kind,
+    request_id: task.request_id,
+    status,
+    progress_percent: percent,
+    current_stage: current,
+    created_at: task.created_at,
+    started_at: effective >= started ? task.simulation.starts_at : null,
+    finished_at: status === 'canceled' ? cancellation.canceled_at : terminal ? task.simulation.finishes_at : null,
+    estimated_finish_at: task.simulation.finishes_at,
+    duration_seconds: task.simulation.duration_seconds,
+    elapsed_seconds: elapsed / 1000,
+    remaining_seconds: terminal ? 0 : Math.max(0, (end - observed) / 1000),
+    parameters: task.parameters,
+    stages,
+    result: status === 'succeeded' ? { simulated: true, ...taskResult(task) } : null,
+    error: status === 'failed' ? task.error : null,
+    cancellation: cancellation === null ? null : { canceled_at: cancellation.canceled_at, reason: cancellation.reason },
+    simulated: true,
+  };
+}
+
+export function projectMetrics(task, cancellation, now = Date.now()) {
+  const observed = projectTask(task, cancellation, now);
+  const activeStage = observed.stages.find(stage => stage.status === 'running');
+  const cutoff = cancellation === null ? now : Math.min(now, Date.parse(cancellation.canceled_at));
+  const incident = task.runtime_incident && Date.parse(task.runtime_incident.occurred_at) <= cutoff
+    ? {
+        ...task.error,
+        occurred_at: task.runtime_incident.occurred_at,
+        severity: 'critical',
+        requires_stop: observed.status === 'running',
+        retryable: task.runtime_incident.retryable,
+      }
+    : null;
+  const latestError = incident === null ? observed.error : task.error;
+  return {
+    id: observed.id,
+    kind: observed.kind,
+    status: observed.status,
+    observed_at: iso(now),
+    current_stage: observed.current_stage,
+    estimated_finish_at: observed.estimated_finish_at,
+    normal_metrics: {
+      progress_percent: observed.progress_percent,
+      elapsed_seconds: observed.elapsed_seconds,
+      remaining_seconds: observed.remaining_seconds,
+      stages_succeeded: observed.stages.filter(stage => stage.status === 'succeeded').length,
+      stages_total: observed.stages.length,
+      current_stage_elapsed_seconds: activeStage ? (now - Date.parse(activeStage.started_at)) / 1000 : null,
+    },
+    error_metrics: {
+      error_count: latestError === null ? 0 : 1,
+      failed_stage_count: observed.stages.filter(stage => stage.status === 'failed').length,
+      latest_error: latestError,
+      incident,
+    },
+    simulated: true,
+  };
+}
+
+export function projectLogs(task, timeline, cancellation, now = Date.now(), { after = 0, limit = 100 } = {}) {
+  const end = cancellation === null ? now : Date.parse(cancellation.canceled_at);
+  const visible = timeline.filter(event => Date.parse(event.timestamp) <= end);
+  if (cancellation !== null) {
+    visible.push({ seq: (visible.at(-1)?.seq ?? 0) + 1, timestamp: cancellation.canceled_at, level: 'warn', stage: 'task', message: `Task canceled: ${cancellation.reason}` });
+  }
+  const remaining = visible.filter(event => event.seq > after);
+  const entries = remaining.slice(0, limit);
+  return {
+    id: task.id,
+    kind: task.kind,
+    status: projectTask(task, cancellation, now).status,
+    entries,
+    next_after: entries.at(-1)?.seq ?? after,
+    has_more: remaining.length > entries.length,
+    total_available: visible.length,
+  };
+}
+===== store.js =====
+import { mkdir, readFile, writeFile, readdir, rename, rm, link, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { capability, validateParams } from './capabilities.js';
+import { makeTask, projectTask, projectMetrics, projectLogs, taskId, validateRequestId, STATUSES } from './engine.js';
+import { SimError, invalid, isObject } from './errors.js';
+import { validDate, validateTaskRecord, validateTimeline } from './records.js';
+
+function validateId(kind, id) {
+  capability(kind);
+  if (typeof id !== 'string' || !new RegExp(`^${kind}_[a-f0-9]{32}$`).test(id)) {
+    invalid(`Invalid ${kind} task id: expected ${kind}_ followed by 32 hexadecimal characters`);
+  }
+}
+
+async function readJson(file, { optional = false } = {}) {
+  let content;
+  try { content = await readFile(file, 'utf8'); } catch (error) {
+    if (optional && error.code === 'ENOENT') return undefined;
+    if (error.code === 'ENOENT') throw new SimError('NOT_FOUND', `Task data does not exist: ${file}`);
+    throw error;
+  }
+  try { return JSON.parse(content); } catch {
+    throw new SimError('DATA_ERROR', `Invalid JSON in task data: ${file}`);
+  }
+}
+
+const json = value => `${JSON.stringify(value, null, 2)}\n`;
+
+// Publish a complete file exactly once. A hard link is atomic and cannot replace
+// an existing cancellation/config, even when several CLI processes race.
+export async function publishJsonOnce(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temporary, json(value), { flag: 'wx', mode: 0o600 });
+  try {
+    await link(temporary, file);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+export class TaskStore {
+  constructor(context, { clock = Date.now } = {}) {
+    this.context = context;
+    this.clock = clock;
+  }
+
+  directory(kind, id) {
+    validateId(kind, id);
+    return path.join(this.context.data_dir, 'tasks', kind, id);
+  }
+
+  async read(kind, id) {
+    const dir = this.directory(kind, id);
+    const task = await readJson(path.join(dir, 'task.json'));
+    validateTaskRecord(task, kind, id, path.join(dir, 'task.json'));
+    const savedCancellation = await readJson(path.join(dir, 'cancellation.json'), { optional: true });
+    if (savedCancellation !== undefined && (!isObject(savedCancellation) || !validDate(savedCancellation.canceled_at) ||
+        typeof savedCancellation.reason !== 'string' || !savedCancellation.reason.trim() ||
+        Date.parse(savedCancellation.canceled_at) < Date.parse(task.created_at) ||
+        Date.parse(savedCancellation.canceled_at) >= Date.parse(task.simulation.finishes_at))) {
+      throw new SimError('DATA_ERROR', `Invalid cancellation record: ${dir}/cancellation.json`);
+    }
+    return { task, cancellation: savedCancellation ?? null, dir };
+  }
+
+  async create(kind, parameters, requestId) {
+    const params = validateParams(kind, parameters);
+    validateRequestId(requestId);
+    const id = taskId(kind, requestId);
+    const dir = this.directory(kind, id);
+    const existing = async () => {
+      const record = await this.read(kind, id);
+      if (record.task.request_id !== requestId || JSON.stringify(record.task.parameters) !== JSON.stringify(params)) {
+        throw new SimError('CONFLICT', `Request id '${requestId}' was already used with different parameters`);
+      }
+      return { ...projectTask(record.task, record.cancellation, this.clock()), reused: true };
+    };
+    if (requestId !== undefined) {
+      try { return await existing(); } catch (error) { if (error.code !== 'NOT_FOUND') throw error; }
+    }
+    const parent = path.dirname(dir);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    const staging = path.join(parent, `.creating-${randomUUID()}`);
+    await mkdir(staging, { mode: 0o700 });
+    try {
+      const now = this.clock();
+      const { task, timeline } = makeTask({ kind, parameters: params, config: this.context.config, requestId, id, now });
+      await writeFile(path.join(staging, 'task.json'), json(task), { flag: 'wx', mode: 0o600 });
+      await writeFile(path.join(staging, 'timeline.json'), json(timeline), { flag: 'wx', mode: 0o600 });
+      try { await rename(staging, dir); } catch (error) {
+        if (requestId !== undefined && ['EEXIST', 'ENOTEMPTY'].includes(error.code)) return await existing();
+        throw error;
+      }
+      return { ...projectTask(task, null, now), reused: false };
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  async get(kind, id) {
+    const { task, cancellation } = await this.read(kind, id);
+    return projectTask(task, cancellation, this.clock());
+  }
+
+  async metrics(kind, id) {
+    const { task, cancellation } = await this.read(kind, id);
+    return projectMetrics(task, cancellation, this.clock());
+  }
+
+  async logs(kind, id, options) {
+    const { task, cancellation, dir } = await this.read(kind, id);
+    const timeline = await readJson(path.join(dir, 'timeline.json'));
+    validateTimeline(timeline, task, path.join(dir, 'timeline.json'));
+    return projectLogs(task, timeline, cancellation, this.clock(), options);
+  }
+
+  async cancel(kind, id, reason = 'Canceled by caller') {
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 2048 || /[\u0000-\u001f\u007f]/u.test(reason)) invalid('--reason must be nonempty text without control characters (max 2048 characters)');
+    const record = await this.read(kind, id);
+    const now = Math.max(this.clock(), Date.parse(record.task.created_at));
+    const snapshot = projectTask(record.task, record.cancellation, now);
+    if (!['queued', 'running'].includes(snapshot.status)) return { ...snapshot, changed: false };
+    const changed = await publishJsonOnce(path.join(record.dir, 'cancellation.json'), { canceled_at: new Date(now).toISOString(), reason: reason.trim() });
+    return { ...await this.get(kind, id), changed };
+  }
+
+  async list(kind, { status, offset = 0, limit = 100 } = {}) {
+    capability(kind);
+    if (status !== undefined && !STATUSES.includes(status)) invalid(`--status must be one of ${STATUSES.join(', ')}`);
+    const parent = path.join(this.context.data_dir, 'tasks', kind);
+    let entries;
+    try { entries = await readdir(parent, { withFileTypes: true }); } catch (error) {
+      if (error.code === 'ENOENT') return { kind, tasks: [], total: 0, offset, limit, has_more: false };
+      throw error;
+    }

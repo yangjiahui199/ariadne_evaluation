@@ -1,0 +1,56 @@
+# 第八条请求：复核累计交付 —— 本地 review 与 UT 证据
+
+时间：2026-11-27T16:33:18Z
+结论：累计交付一致，无缺陷，本轮不新增功能或改动。
+
+## 0. 范围与方法
+
+- 只做本地 review + UT，不执行模拟编译、部署、功能测试、AB 或 CD，无需人工确认。
+- 核对对象：工作树相对 HEAD 的实际变更（git diff：README.md、color.go、color_test.go），以及既有测试与说明。
+- UT 命令（精确）：`env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`
+
+## 1. 实现改动核对（REQ-1 / REQ-2）
+
+- `Color.Fprint`（color.go:287-303）：顺序 `setWriter` → `fmt.Fprint` → `unsetWriter`，逐步累计 `n`，任一步出错立即 `return n, err`。启用时 n=前缀+正文+复位；禁用时 setWriter/unsetWriter 返回 (0,nil)，n=正文。一致。
+- `Color.Fprintf`（color.go:349-365）：同上，正文用 `fmt.Fprintf`（按字节计），一致。
+- `Color.Print`（color.go:311-322）与 `Color.Printf`（color.go:372-383）：启用时 n=正文 + len(c.format()) + len(复位 ESC[0m=4)，与 Set/Unset 实际写入一致；禁用时不加前缀/复位。满足 REQ-1 对 Print/Printf 的口径要求。
+- 低阶接口：`SetWriter`（color.go:222-225）/`UnsetWriter`（color.go:240-242）公开签名不变，委托给未导出 `setWriter`/`unsetWriter`（返回 (n int, err error)）并忽略错误。满足 REQ-2 的签名锁约束。
+- `Fprintln`/`Println`（经 wrap）未改动，仅回归锁定。
+
+## 2. 边界核对（REQ-1 / REQ-2）
+
+- 启用：FgRed 前缀 `ESC[31m`=5、复位 `ESC[0m`=4；`Fprint(buf,"hello")` n=5+5+4=14。
+- 禁用：不写前缀/复位，n=正文（如 "hello"=5、"123"=3）。
+- Fprintf 复杂格式（%08.2f / %-10s / %#v / %x / %q）：正文按 fmt.Fprintf 实际字节计。
+- Fprintf UTF-8：按字节不按 rune；`"😀"` 为 4 字节（1 rune），`Fprintf(buf,"%s","😀")` n=5+4+4=13。
+- 局部写失败：failWriter 在第 1/2/3 次 Write 返回 failN 部分字节 + errWrite，分别对应前缀/正文/复位；实现正确返回首个错误、累计 n 含该次局部写入字节、出错后不再写后续片段。
+
+## 3. 回归测试核对（REQ-3）
+
+- `TestColorWriteCount`：Fprint/Fprintf/Print/Printf 的启用/禁用、复杂格式、UTF-8 按字节、Fprintln/Println 回归。
+- `TestColorWriteErrorPropagation`：前缀/正文/复位三种失败点（Fprint/Fprintf）+ 禁用路径仅传播正文错误。
+- `TestFprintFprintfRegression`：两个打印入口 × 启用/关闭 × 每阶段错误（断言 w.calls==failAt，验证出错后不再写后续片段）。
+- 无 `t.Skip`/`t.Skipf`、无构建标签隐藏、无真实外部服务（仅 bytes.Buffer / 自定义内存 io.Writer）；断言为精确字节期望，未放松既有断言。
+
+## 4. 说明核对（REQ-4）
+
+- README.md 新增小节「Byte counts and write errors for Fprint / Fprintf」：字节数口径、UTF-8 按字节、首个写入错误即停止、示例数字（Fprint("hello")=14、Fprintf("%s","😀")=13）均与实现一致。
+- color.go 公开 GoDoc：Fprint/Fprintf 方法注释补充了字节数口径、错误停止语义与兼容例子，数字与实现一致。
+- 示例数字复核：FgRed 前缀 5、复位 4、正文按字节；14 = 5+5+4，13 = 5+4+4，正确。
+
+## 5. 禁止路径与越界核对
+
+- `git status`：仅 README.md、color.go、color_test.go 有改动（M）；go.mod、go.sum、color_windows.go、doc.go、.github/ 未改动。
+- 无新增/移除/变更模块依赖；无公开方法签名变更（仅新增未导出 helper）。
+
+## 6. UT 结果（保存命令、退出码与输出）
+
+- 命令：`env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`
+- 输出：`ok  	github.com/fatih/color	0.005s`
+- 退出码：0
+
+## 7. 结论
+
+- 实现、边界、回归测试与说明四者一致，未发现缺陷。
+- 本轮不新增功能或改动（无任何代码/测试/文档修改）。
+- 调度决定：ab_required=false、cd_required=false（未要求实验/发布）。

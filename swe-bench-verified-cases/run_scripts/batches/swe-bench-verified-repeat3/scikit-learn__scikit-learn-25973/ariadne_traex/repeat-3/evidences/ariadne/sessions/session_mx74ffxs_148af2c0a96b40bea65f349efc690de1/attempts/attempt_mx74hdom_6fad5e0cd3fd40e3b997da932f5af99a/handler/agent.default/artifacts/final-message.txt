@@ -1,0 +1,28 @@
+The fix is complete and verified.
+
+## Root cause
+
+`SequentialFeatureSelector.fit` calls `cross_val_score` once per candidate feature (and per selection step). Each call runs `check_cv`, which wraps a bare iterable/generator of splits in `_CVIterableWrapper` — whose constructor does `list(cv)`. The first call therefore exhausts the generator; every later call sees zero splits, and `_aggregate_score_dicts([])` then evaluates `scores[0]`, raising `IndexError: list index out of range`.
+
+## Fix (`sklearn/feature_selection/_sequential.py` only)
+
+Resolve `cv` **once** at the start of `fit` and reuse it for every internal `cross_val_score` call:
+
+```python
+# `cv` can be an iterable of splits, e.g. a generator. Resolve it once
+# so that it can be reused by all the `cross_val_score` calls below;
+# otherwise it would be exhausted after the first call.
+cv = check_cv(self.cv, y, classifier=is_classifier(cloned_estimator))
+```
+
+`check_cv` materializes iterables into a repeatable `_CVIterableWrapper`, while integers (`KFold`/`StratifiedKFold` selection, using the same `classifier` flag `cross_val_score` uses) and existing CV splitter objects keep their exact prior semantics. The resolved `cv` is passed into `_get_best_new_feature_score` (new parameter) instead of `self.cv`.
+
+## Verification
+
+- **Exact issue reproduction** (`LeaveOneGroupOut().split(...)` generator): `seq.fit(X, y)` completes without error.
+- Generator, materialized list, and generator with `n_jobs=-1` all yield identical `support_`.
+- `cv=5`, `np.int64(5)`, explicit `StratifiedKFold`/`KFold`, and unsupervised `y=None` (KMeans) usages still work; `cv=5` matches explicit `StratifiedKFold(5)` as before.
+- `.swe-bench/run-tests` (SequentialFeatureSelector module): **72 passed**.
+- Full `sklearn/feature_selection/tests/` package: **236 passed, 7 skipped**.
+
+No test files were modified; the working-tree change is limited to `sklearn/feature_selection/_sequential.py` and is left uncommitted in the repository.

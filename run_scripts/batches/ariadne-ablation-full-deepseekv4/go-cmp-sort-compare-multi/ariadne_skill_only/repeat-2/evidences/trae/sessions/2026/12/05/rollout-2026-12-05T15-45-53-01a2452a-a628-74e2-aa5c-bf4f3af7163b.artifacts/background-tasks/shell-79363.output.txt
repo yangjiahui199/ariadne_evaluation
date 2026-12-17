@@ -1,0 +1,210 @@
+diff --git a/cmp/cmpopts/sort.go b/cmp/cmpopts/sort.go
+index c6d09da..8732fec 100644
+--- a/cmp/cmpopts/sort.go
++++ b/cmp/cmpopts/sort.go
+@@ -14,30 +14,53 @@ import (
+ )
+ 
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+-// The less function must be of the form "func(T, T) bool" which is used to
+-// sort any slice with element type V that is assignable to T.
++// The less function must be one of the following forms:
+ //
+-// The less function must be:
++//	func(T, T) bool
++//	func(T, T) int
++//
++// Both are used to sort any slice with element type V that is assignable to T.
++//
++// A "func(T, T) bool" less function must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+ //   - Irreflexive: !less(x, x)
+ //   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
+ //
+-// The less function does not have to be "total". That is, if !less(x, y) and
+-// !less(y, x) for two elements x and y, their relative order is maintained.
++// The bool less function does not have to be "total". That is, if !less(x, y)
++// and !less(y, x) for two elements x and y, their relative order is maintained.
++//
++// A "func(T, T) int" function is interpreted as a three-way comparison:
++//   - a negative return value means x < y (any negative value is accepted, not
++//     just -1)
++//   - zero means x == y, in which case the relative order of equal elements is
++//     preserved (stable sorting)
++//   - a positive return value means x > y
++//
++// The input slice is never modified; sorting is performed on a copy.
+ //
+ // SortSlices can be used in conjunction with [EquateEmpty].
++//
++// For example, either of the following comparison functions sorts a []int:
++//
++//	// Boolean less.
++//	SortSlices(func(x, y int) bool { return x < y })
++//
++//	// Three-way comparison.
++//	SortSlices(func(x, y int) int { return x - y })
+ func SortSlices(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	isCompare := function.IsType(vf.Type(), function.Compare)
++	if !(function.IsType(vf.Type(), function.Less) || isCompare) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ss := sliceSorter{vf.Type().In(0), vf}
++	ss := sliceSorter{vf.Type().In(0), vf, isCompare}
+ 	return cmp.FilterValues(ss.filter, cmp.Transformer("cmpopts.SortSlices", ss.sort))
+ }
+ 
+ type sliceSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in      reflect.Type  // T
++	fnc     reflect.Value // func(T, T) bool or func(T, T) int
++	compare bool          // whether fnc is a three-way comparison func(T, T) int
+ }
+ 
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+@@ -64,6 +87,9 @@ func (ss sliceSorter) sort(x interface{}) interface{} {
+ 	return dst.Interface()
+ }
+ func (ss sliceSorter) checkSort(v reflect.Value) {
++	if ss.compare {
++		return
++	}
+ 	start := -1 // Start of a sequence of equal elements.
+ 	for i := 1; i < v.Len(); i++ {
+ 		if ss.less(v, i-1, i) {
+@@ -79,36 +105,63 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ }
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i), v.Index(j)
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ss.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ss.compare {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }
+ 
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+-// sorted []struct{K, V}. The less function must be of the form
+-// "func(T, T) bool" which is used to sort any map with key K that is
+-// assignable to T.
++// sorted []struct{K, V}. The less function must be one of the following forms:
++//
++//	func(T, T) bool
++//	func(T, T) int
++//
++// Both are used to sort any map with key K that is assignable to T.
+ //
+ // Flattening the map into a slice has the property that [cmp.Equal] is able to
+ // use [cmp.Comparer] options on K or the K.Equal method if it exists.
+ //
+-// The less function must be:
++// A "func(T, T) bool" less function must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+ //   - Irreflexive: !less(x, x)
+ //   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
+ //   - Total: if x != y, then either less(x, y) or less(y, x)
+ //
++// A "func(T, T) int" function is interpreted as a three-way comparison:
++//   - a negative return value means x < y (any negative value is accepted, not
++//     just -1)
++//   - zero means x == y
++//   - a positive return value means x > y
++//
++// In either form, the map keys must form a total order: for any two distinct
++// keys x and y, the comparison must determine that one is less than the other.
++//
+ // SortMaps can be used in conjunction with [EquateEmpty].
++//
++// For example, either of the following comparison functions sorts a map by its
++// int key:
++//
++//	// Boolean less.
++//	SortMaps(func(x, y int) bool { return x < y })
++//
++//	// Three-way comparison.
++//	SortMaps(func(x, y int) int { return x - y })
+ func SortMaps(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	isCompare := function.IsType(vf.Type(), function.Compare)
++	if !(function.IsType(vf.Type(), function.Less) || isCompare) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ms := mapSorter{vf.Type().In(0), vf}
++	ms := mapSorter{vf.Type().In(0), vf, isCompare}
+ 	return cmp.FilterValues(ms.filter, cmp.Transformer("cmpopts.SortMaps", ms.sort))
+ }
+ 
+ type mapSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in      reflect.Type  // T
++	fnc     reflect.Value // func(T, T) bool or func(T, T) int
++	compare bool          // whether fnc is a three-way comparison func(T, T) int
+ }
+ 
+ func (ms mapSorter) filter(x, y interface{}) bool {
+@@ -135,6 +188,9 @@ func (ms mapSorter) sort(x interface{}) interface{} {
+ 	return dst.Interface()
+ }
+ func (ms mapSorter) checkSort(v reflect.Value) {
++	if ms.compare {
++		return
++	}
+ 	for i := 1; i < v.Len(); i++ {
+ 		if !ms.less(v, i-1, i) {
+ 			panic(fmt.Sprintf("partial order detected: want %v < %v", v.Index(i-1), v.Index(i)))
+@@ -143,5 +199,9 @@ func (ms mapSorter) checkSort(v reflect.Value) {
+ }
+ func (ms mapSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i).Field(0), v.Index(j).Field(0)
+-	return ms.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ms.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ms.compare {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }
+diff --git a/cmp/internal/function/func.go b/cmp/internal/function/func.go
+index d127d43..7064ebb 100644
+--- a/cmp/internal/function/func.go
++++ b/cmp/internal/function/func.go
+@@ -22,17 +22,22 @@ const (
+ 	trbFunc // func(T, R) bool
+ 	tibFunc // func(T, I) bool
+ 	trFunc  // func(T) R
++	ttiFunc // func(T, T) int
+ 
+ 	Equal             = ttbFunc // func(T, T) bool
+ 	EqualAssignable   = tibFunc // func(T, I) bool; encapsulates func(T, T) bool
+ 	Transformer       = trFunc  // func(T) R
+ 	ValueFilter       = ttbFunc // func(T, T) bool
+ 	Less              = ttbFunc // func(T, T) bool
++	Compare           = ttiFunc // func(T, T) int
+ 	ValuePredicate    = tbFunc  // func(T) bool
+ 	KeyValuePredicate = trbFunc // func(T, R) bool
+ )
+ 
+-var boolType = reflect.TypeOf(true)
++var (
++	boolType = reflect.TypeOf(true)
++	intType  = reflect.TypeOf(int(0))
++)
+ 
+ // IsType reports whether the reflect.Type is of the specified function type.
+ func IsType(t reflect.Type, ft funcType) bool {
+@@ -57,6 +62,10 @@ func IsType(t reflect.Type, ft funcType) bool {
+ 		if ni == 2 && no == 1 && t.In(0).AssignableTo(t.In(1)) && t.Out(0) == boolType {
+ 			return true
+ 		}
++	case ttiFunc: // func(T, T) int
++		if ni == 2 && no == 1 && t.In(0) == t.In(1) && t.Out(0) == intType {
++			return true
++		}
+ 	case trFunc: // func(T) R
+ 		if ni == 1 && no == 1 {
+ 			return true

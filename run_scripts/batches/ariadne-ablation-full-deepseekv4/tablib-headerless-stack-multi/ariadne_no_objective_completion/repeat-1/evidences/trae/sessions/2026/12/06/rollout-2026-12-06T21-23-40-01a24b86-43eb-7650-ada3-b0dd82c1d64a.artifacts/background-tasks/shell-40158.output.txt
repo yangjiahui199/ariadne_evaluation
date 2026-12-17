@@ -1,0 +1,115 @@
+total 96
+drwxr-xr-x 2 root root  4096 Nov 24 03:28 .
+drwxr-xr-x 5 root root  4096 Nov 24 03:28 ..
+-rw-r--r-- 1 root root  4585 Nov 24 03:28 capabilities.js
+-rw-r--r-- 1 root root 11366 Nov 24 03:28 cli.js
+-rw-r--r-- 1 root root  4260 Nov 24 03:28 config.js
+-rw-r--r-- 1 root root  3738 Nov 24 03:28 doctor.js
+-rw-r--r-- 1 root root 11563 Nov 24 03:28 engine.js
+-rw-r--r-- 1 root root   642 Nov 24 03:28 errors.js
+-rw-r--r-- 1 root root  4806 Nov 24 03:28 records.js
+-rw-r--r-- 1 root root  9210 Nov 24 03:28 skills.js
+-rw-r--r-- 1 root root  4757 Nov 24 03:28 snapshot.js
+-rw-r--r-- 1 root root  7183 Nov 24 03:28 store.js
+-rw-r--r-- 1 root root   128 Nov 24 03:28 version.js
+---
+import { CAPABILITIES, KINDS, capability } from './capabilities.js';
+import { resolveContext } from './config.js';
+import { TaskStore } from './store.js';
+import { SimError, invalid } from './errors.js';
+import { VERSION } from './version.js';
+import { installSkill, skillCatalog, skillStatus } from './skills.js';
+import { auditProject } from './doctor.js';
+import { createSnapshot } from './snapshot.js';
+
+const GLOBAL = ['json', 'project-root', 'help', 'version'];
+const BOOLEAN = new Set(['json', 'help', 'version', 'force', 'manifest']);
+const SNAPSHOT_USAGE = 'dev_sim snapshot <path>... [--project-root <dir>] [--exclude <path>]... [--manifest] [--json]';
+const ACTIONS = ['create', 'status', 'progress', 'metrics', 'get', 'details', 'logs', 'list', 'cancel'];
+
+function parse(args) {
+  const positionals = [];
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    let token = args[i];
+    if (token === '-h') token = '--help';
+    if (token === '-v') token = '--version';
+    if (!token.startsWith('-')) { positionals.push(token); continue; }
+    if (!token.startsWith('--') || token === '--') invalid(`Unexpected option '${token}'`);
+    const equal = token.indexOf('=');
+    const name = token.slice(2, equal === -1 ? undefined : equal);
+    if (!/^[a-z][a-z-]*$/.test(name)) invalid(`Invalid option '${token}'`);
+    if (name !== 'exclude' && Object.hasOwn(options, name)) invalid(`Duplicate option --${name}`);
+    if (BOOLEAN.has(name)) {
+      if (equal !== -1) invalid(`--${name} does not take a value`);
+      options[name] = true;
+      continue;
+    }
+    const value = equal === -1 ? args[++i] : token.slice(equal + 1);
+    if (value === undefined || value.startsWith('--') || !value.trim()) invalid(`--${name} requires a value`);
+    if (name === 'exclude') (options.exclude ??= []).push(value);
+    else options[name] = value;
+  }
+  return { positionals, options };
+}
+
+function allowed(options, local = []) {
+  for (const key of Object.keys(options)) {
+    if (![...GLOBAL, ...local].includes(key)) invalid(`Unknown or inapplicable option --${key}`);
+  }
+}
+
+function numeric(value, name, { fallback, integer = false, min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (value === undefined) return fallback;
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) invalid(`--${name} must be a number`);
+  const result = Number(value);
+  if (!Number.isFinite(result) || result < min || result > max || (integer && !Number.isSafeInteger(result))) {
+    invalid(`--${name} must be ${integer ? 'an integer' : 'a number'} between ${min} and ${max}`);
+  }
+  return result;
+}
+
+function taskIdentifier(positionals, options) {
+  if (positionals.length > 3 || (positionals[2] !== undefined && options.id !== undefined)) invalid('Provide one task ID, either as a positional argument or --id');
+  const id = positionals[2] ?? options.id;
+  if (!id) invalid('A task ID is required');
+  return id;
+}
+
+export function help(kind) {
+  if (kind === 'snapshot') return [
+    `Usage: ${SNAPSHOT_USAGE}`,
+    '',
+    'Hash explicit files and recursive directories. Paths are relative to the project root (default: current directory).',
+    'Repeat --exclude to omit root-relative paths or subtrees. Use --manifest to include per-path hashes.',
+    'No files or simulator state are written.',
+  ].join('\n');
+  const usage = KINDS.map(k => {
+    const spec = CAPABILITIES[k];
+    return `  dev_sim ${k} create ${spec.required.map(p => `--${p.replaceAll('_', '-')} <value>`).join(' ')}`;
+  });
+  const spec = kind === undefined ? null : capability(kind);
+  return [
+    `dev_sim - independent development platform task simulator (v${VERSION})`,
+    '',
+    'No code, tests, deployments, experiments, or releases are actually executed.',
+    'Tasks advance with elapsed wall time; no background worker is needed.',
+    '',
+    'Setup:',
+    '  dev_sim doctor                         Validate persisted task files',
+    '  dev_sim skill list',
+    '  dev_sim skill install --agent codex|claude-code|traex|all [--force]',
+    '  dev_sim skill status [--agent <name[,name...]>]',
+    '  Skill commands use project-local agent directories; --agent accepts comma-separated names.',
+    '',
+    'Read-only workspace snapshots:',
+    `  ${SNAPSHOT_USAGE}`,
+    '',
+    'Create:',
+    ...usage,
+    '  Optional: compile --target; test --service; ab --traffic-percent (default 10);',
+    '            cd --strategy canary|rolling|blue-green (default canary).',
+    '  Every create accepts --request-id <key> for safe retries.',
+    '',
+    'Queries and cancellation (kind = compile | deploy | test | ab | cd):',
+    '  dev_sim <kind> status <id>',

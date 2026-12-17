@@ -1,0 +1,233 @@
+diff --git a/README.md b/README.md
+index 0018dc7..a5d3765 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,31 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Decoding Structs to Maps
++
++When decoding a struct into a map, nested struct fields are converted to maps.
++A struct pointer field is normally left as the original pointer, but when it is
++non-nil and the pointed-to struct carries `mapstructure` tags, it is recursively
++converted to a map as well, with the map keys derived from the inner tags:
++
++```go
++type Inner struct {
++    Value string `mapstructure:"inner-value"`
++}
++
++type Outer struct {
++    Inner *Inner `mapstructure:"inner"`
++}
++
++var result map[string]interface{}
++mapstructure.Decode(&Outer{Inner: &Inner{Value: "foo"}}, &result)
++// result == map[string]interface{}{
++//     "inner": map[string]interface{}{"inner-value": "foo"},
++// }
++```
++
++This keeps the inner key names instead of losing them behind the pointer.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..e7d0a5e 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -943,37 +943,22 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+-			x := reflect.New(v.Type())
+-			x.Elem().Set(v)
+-
+-			vType := valMap.Type()
+-			vKeyType := vType.Key()
+-			vElemType := vType.Elem()
+-			mType := reflect.MapOf(vKeyType, vElemType)
+-			vMap := reflect.MakeMap(mType)
+-
+-			// Creating a pointer to a map so that other methods can completely
+-			// overwrite the map if need be (looking at you decodeMapFromMap). The
+-			// indirection allows the underlying map to be settable (CanSet() == true)
+-			// where as reflect.MakeMap returns an unsettable map.
+-			addrVal := reflect.New(vMap.Type())
+-			reflect.Indirect(addrVal).Set(vMap)
+-
+-			err := d.decode(keyName, x.Interface(), reflect.Indirect(addrVal))
+-			if err != nil {
++			if err := d.decodeStructToMap(keyName, v, valMap, squash); err != nil {
+ 				return err
+ 			}
+ 
+-			// the underlying map may have been completely overwritten so pull
+-			// it indirectly out of the enclosing value.
+-			vMap = reflect.Indirect(addrVal)
++		case reflect.Ptr:
++			// Struct pointers are normally kept as the original pointer. However,
++			// a non-nil pointer to a struct whose fields carry struct tags would
++			// lose the inner key names if left as a pointer, so it is recursively
++			// decoded into a map whose keys come from the inner tags.
++			if v.IsNil() || v.Elem().Kind() != reflect.Struct || !structHasTags(v.Elem().Type(), d.config.TagName) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
+ 
+-			if squash {
+-				for _, k := range vMap.MapKeys() {
+-					valMap.SetMapIndex(k, vMap.MapIndex(k))
+-				}
+-			} else {
+-				valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
++			if err := d.decodeStructToMap(keyName, v.Elem(), valMap, squash); err != nil {
++				return err
+ 			}
+ 
+ 		default:
+@@ -988,6 +973,64 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// decodeStructToMap decodes the given struct value into a map and stores it
++// into valMap under keyName. When squash is true, the struct fields are merged
++// directly into valMap instead.
++func (d *Decoder) decodeStructToMap(keyName string, v reflect.Value, valMap reflect.Value, squash bool) error {
++	x := reflect.New(v.Type())
++	x.Elem().Set(v)
++
++	vType := valMap.Type()
++	vKeyType := vType.Key()
++	vElemType := vType.Elem()
++	mType := reflect.MapOf(vKeyType, vElemType)
++	vMap := reflect.MakeMap(mType)
++
++	// Creating a pointer to a map so that other methods can completely
++	// overwrite the map if need be (looking at you decodeMapFromMap). The
++	// indirection allows the underlying map to be settable (CanSet() == true)
++	// where as reflect.MakeMap returns an unsettable map.
++	addrVal := reflect.New(vMap.Type())
++	reflect.Indirect(addrVal).Set(vMap)
++
++	err := d.decode(keyName, x.Interface(), reflect.Indirect(addrVal))
++	if err != nil {
++		return err
++	}
++
++	// the underlying map may have been completely overwritten so pull
++	// it indirectly out of the enclosing value.
++	vMap = reflect.Indirect(addrVal)
++
++	if squash {
++		for _, k := range vMap.MapKeys() {
++			valMap.SetMapIndex(k, vMap.MapIndex(k))
++		}
++	} else {
++		valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
++	}
++
++	return nil
++}
++
++// structHasTags reports whether the given struct type has any exported field
++// carrying a non-empty value for the provided tag name. It is used to decide
++// whether a struct pointer should be decoded into a map so that the inner tag
++// names are preserved as map keys.
++func structHasTags(t reflect.Type, tagName string) bool {
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..ddf180b 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -2424,6 +2424,73 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_StructToMap_TaggedStructPointer(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Value string `mapstructure:"inner-value"`
++	}
++
++	type Mid struct {
++		Inner *Inner `mapstructure:"inner"`
++	}
++
++	type Outer struct {
++		Mid *Mid `mapstructure:"mid"`
++	}
++
++	input := &Outer{
++		Mid: &Mid{
++			Inner: &Inner{Value: "value"},
++		},
++	}
++
++	expected := &map[string]interface{}{
++		"mid": map[string]interface{}{
++			"inner": map[string]interface{}{
++				"inner-value": "value",
++			},
++		},
++	}
++
++	actual := &map[string]interface{}{}
++	if err := Decode(input, actual); err != nil {
++		t.Fatalf("got error: %s", err)
++	}
++
++	if !reflect.DeepEqual(actual, expected) {
++		t.Fatalf("Decode() expected: %#v, got: %#v", expected, actual)
++	}
++}
++
++func TestDecode_StructToMap_UntaggedStructPointerKeptAsPointer(t *testing.T) {
++	t.Parallel()
++
++	type UntaggedNested struct {
++		Inner string
++	}
++
++	type Outer struct {
++		Nested *UntaggedNested `mapstructure:"nested"`
++	}
++
++	nested := &UntaggedNested{Inner: "value"}
++	input := &Outer{Nested: nested}
++
++	expected := &map[string]interface{}{
++		"nested": nested,
++	}
++
++	actual := &map[string]interface{}{}
++	if err := Decode(input, actual); err != nil {
++		t.Fatalf("got error: %s", err)
++	}
++
++	if !reflect.DeepEqual(actual, expected) {
++		t.Fatalf("Decode() expected: %#v, got: %#v", expected, actual)
++	}
++}
++
+ func TestDecode_mapToStruct(t *testing.T) {
+ 	type Target struct {
+ 		String    string

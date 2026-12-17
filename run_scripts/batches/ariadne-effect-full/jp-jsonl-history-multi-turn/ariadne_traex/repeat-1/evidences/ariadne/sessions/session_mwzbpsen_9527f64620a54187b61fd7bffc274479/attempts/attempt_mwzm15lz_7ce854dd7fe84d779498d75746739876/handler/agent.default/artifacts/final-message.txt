@@ -1,0 +1,59 @@
+已完成本轮「累计 JSONL 需求 vs 真实实现」本地一致性核验与测试。源码/测试本轮未做任何修改（仅核验与记录），结果如下。
+
+## 一、逐项一致性核对结论
+
+累计需求 req-001..req-035 与 `jp.go` 实现、`jp_test.go`/`test/cases/jsonl.bats` 测试、`README.md` 文档逐项一致，**未发现实现层回归**。完整逐项记录已落盘 `artifacts/dev-flow/ci-tests/unit-test/attempts/0006/consistency-report.md`，要点：
+
+| 范围 | 结论 | 关键实现位置 / 证据 |
+| --- | --- | --- |
+| `--jsonl` 基础（stdin/`-f`、紧凑含 null、空白行计行号、LF/CRLF/末行无换行、空输入退 0、编译一次、流式、旧模式不变） | 一致 | `jp.go:62-65,99,160-162,235-245,366-373`；`TestProcessJSONL*`、`TestEvaluateJSONL*` |
+| `--on-error=stop\|skip`（默认 stop、非法值退 1、四类记录错误报行号、stop 首错退 2、skip 继续终退 2、流错退 3） | 一致 | `jp.go:66-70,214-217,330-377`；`TestProcessJSONL*StopMode/SkipMode/ReadErrorExits3/WriteErrorExits3` |
+| `--max-record-bytes=N`（默认 1048576、1..67108864、非法退 1、原始字节不含行尾、N 允许/N+1 超长、空白行先查长、有界丢弃、旧模式显式传入退 1） | 一致 | `jp.go:71-75,218-221,401-464`；`TestValidMaxRecordBytes`、`TestProcessJSONLMaxRecordBytes*` |
+| 真实 JP 子进程回归（临时目录编译、生命周期/超时/清理、流式首条、skip 超长恢复） | 一致 | `jp_test.go:598-794`；`TestJPSubprocessStreamingFirstOutput`、`TestJPSubprocessSkipOversizedRecovers` 均 PASS |
+| 表达式入口（位置 / `-e`/`--expr-file` 各自可用、双入口退 1、语法错误退 1、`--ast`/实际开启 `--unquoted` 退 1、`--unquoted=false` 不触发、旧模式不变） | 一致 | `jp.go:106-131,225-233`；`TestJSONLExpressionEntry*`、`TestJSONLSyntaxError*`、`TestJSONLUnquoted*`、`TestOldMode*` |
+| 退出码 0/1/2/3 语义 | 一致 | `errMsg`→1（92-96）、`OnUsageError`→1（77-80）、记录错误→2、流/序列化→3 |
+
+本轮用真实二进制对退出码矩阵做了独立复验（全部符合）：
+
+```
+success=0  on-error=bogus=1  max-record-bytes=abc/0=1  --ast=1  --unquoted=1  --unquoted=false=0
+syntax error=1  record stop=2  record skip=2  oversized=2  write error(>/dev/full)=3  old-mode --on-error/--max-record-bytes=1  -e+positional=1
+```
+
+## 二、规则 review：通过
+
+- **改动范围**：完整业务改动仅限允许文件 — 修改 `jp.go`、`README.md`；新增 `jp_test.go`、`test/cases/jsonl.bats`（`git diff --name-only` 仅 `README.md`/`jp.go`；非框架 untracked 业务文件仅 `jp_test.go`、`test/cases/jsonl.bats`）。
+- **受保护路径未改**：`test/vendor`、`test/compliance`、`test/jp-compliance`、`scripts`、`go.mod`、`go.sum`、`test/cases/search.bats` 均未变动。
+- **未使用参考别名表**：`grep -rin alias` 在四文件中无命中。
+- **gofmt**：`gofmt -l jp.go jp_test.go` 无输出、退出 0。
+- **go vet**：`go vet ./...` 无输出、退出 0。
+
+## 三、本轮真实测试输出与退出码
+
+```
+$ go test ./...
+ok  	github.com/jmespath/jp	6.794s        → 退出码 0
+
+$ go test -coverprofile=coverage.out ./...
+ok  	github.com/jmespath/jp	6.751s	coverage: 43.7% of statements   → 退出码 0
+```
+
+- **实测语句覆盖率：43.7%**（`go tool cover -func=coverage.out`，total 43.7%），本轮不设额外阈值，如实报告。
+- 补充验证：`test/vendor/bats/libexec/bats test/cases` 整目录退出码 0（54 例，1 例为既有 skip）。
+
+## 四、发现的测试代码缺陷（本轮仅记录，未修改业务代码）
+
+**位置**：`test/cases/jsonl.bats`「jsonl streams first record before stdin closes」用例。
+
+**缺陷**：该用例用 `exec 3>"$fifo"` / `exec 3>&-`，覆盖并关闭了 bats 0.4.0 用于上报每例结果的 fd 3（`bats-exec-test` 第 332 行 `exec 3<&1`、第 262 行 `echo "ok …" >&3`）。
+
+**证据**：
+- 单独运行 `bats test/cases/jsonl.bats` 时该例的 `ok 13` 结果行丢失，代之以 `bats-exec-test: line 262: 3: Bad file descriptor`，且整文件退出码为 1（`set -e` 下 `>&3` 失败）。
+- 整目录运行 `bats test/cases` 时，`bats-exec-suite` 只对字面 `not ok` 行置 1，缺失的 `ok 13` 被静默容忍，目录级退出码仍为 0，从而掩盖该问题。
+
+**定性**：属测试 harness 层缺陷（非实现回归）。被测流式行为本身正确——由 Go 子进程测试 `TestJPSubprocessStreamingFirstOutput`、`TestProcessJSONLStreaming` 及本轮手工子进程验证一致确认，`go test ./...` 退出码 0。
+
+## 五、范围与约束
+
+- compile / deploy / functional_test 与 AB/CD：本轮不执行，**保持 not_run**（未提交任何平台任务）。
+- 本轮未修改任何业务实现或测试代码，仅产出核验记录、rule_review 与 unit_test 证据（`rule-review/attempts/0006`、`unit-test/attempts/0006`），并更新 `ci.json`/`gate.json`/`result.json`。

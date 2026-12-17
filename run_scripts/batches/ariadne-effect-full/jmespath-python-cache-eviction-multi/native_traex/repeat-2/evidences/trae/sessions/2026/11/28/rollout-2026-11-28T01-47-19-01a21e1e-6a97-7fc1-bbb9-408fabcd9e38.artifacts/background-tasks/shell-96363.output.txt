@@ -1,0 +1,99 @@
+ CHANGELOG.rst        | 12 ++++++++
+ jmespath/parser.py   | 26 +++++++++++-----
+ tests/test_parser.py | 83 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 113 insertions(+), 8 deletions(-)
+---- tests/test_parser.py (this round additions) ----
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..9d12ee9 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -324,6 +324,89 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_cache_hit_reuses_parsed_object(self):
++        # A cache hit must return the exact same ParsedResult object
++        # rather than re-parsing into a new one, and the parsed AST is
++        # the normal expected result.
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = p.parse('foo')
++        second = p.parse('foo')
++        self.assertEqual(first.parsed, ast.field('foo'))
++        self.assertIs(first, second)
++        parser.Parser.purge()
++
++    def test_purge_drops_cached_object(self):
++        # purge() clears the cache, so the next parse of the same
++        # expression returns a fresh (but equal) object.
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = p.parse('foo')
++        p.purge()
++        second = p.parse('foo')
++        self.assertIsNot(first, second)
++        self.assertEqual(first.parsed, second.parsed)
++        parser.Parser.purge()
++
++    def test_parse_error_is_not_cached(self):
++        # Syntax errors keep raising on every parse and are never cached
++        # or suppressed by the cache logic.
++        parser.Parser.purge()
++        p = parser.Parser()
++        with self.assertRaises(exceptions.ParseError):
++            p.parse('foo]baz')
++        with self.assertRaises(exceptions.ParseError):
++            p.parse('foo]baz')
++        parser.Parser.purge()
++
++    def test_cache_evicts_oldest_entry_first(self):
++        # The cache is a bounded FIFO: once it reaches _MAX_SIZE, the
++        # oldest inserted expression is evicted before the new result is
++        # added, and nothing beyond that single entry is removed.
++        parser.Parser.purge()
++        p = parser.Parser()
++        p.parse('oldest')
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('filler%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn('oldest', parser.Parser._CACHE)
++        parser.Parser.purge()
++
++    def test_cache_hit_does_not_change_eviction_order(self):
++        # A cache hit must not move an entry to the most-recent slot;
++        # eviction order stays first-in-first-out.
++        parser.Parser.purge()
++        p = parser.Parser()
++        p.parse('first')
++        p.parse('second')
++        p.parse('first')
++        self.assertEqual(next(iter(parser.Parser._CACHE)), 'first')
++        parser.Parser.purge()
++
++    def test_free_cache_entries_handles_empty_cache(self):
++        # If a concurrent parse or purge already emptied the cache, the
++        # eviction helper must report the race instead of raising.
++        parser.Parser.purge()
++        p = parser.Parser()
++        self.assertFalse(p._free_cache_entries())
++
++    def test_parse_skips_cache_write_when_eviction_races(self):
++        # When eviction races (reports failure), parse() must still return
++        # the correctly parsed result but must not write it into the cache.
++        parser.Parser.purge()
++        p = parser.Parser()
++        original_free = p._free_cache_entries
++        try:
++            p._free_cache_entries = lambda: False
++            for i in range(parser.Parser._MAX_SIZE):
++                p.parse('filler%s' % i)
++            result = p.parse('uncached')
++            self.assertEqual(result.parsed, ast.field('uncached'))
++            self.assertNotIn('uncached', parser.Parser._CACHE)
++        finally:
++            p._free_cache_entries = original_free
++            parser.Parser.purge()
++
+     def test_thread_safety_of_cache(self):
+         errors = []
+         expressions = [

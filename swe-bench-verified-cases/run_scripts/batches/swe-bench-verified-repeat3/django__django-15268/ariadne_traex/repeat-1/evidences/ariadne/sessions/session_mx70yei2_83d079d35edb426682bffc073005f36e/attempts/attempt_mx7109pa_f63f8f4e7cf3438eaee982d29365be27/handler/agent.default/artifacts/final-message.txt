@@ -1,0 +1,40 @@
+已完成 issue「Optimize multiple AlterFooTogether operations into one」的源码修复与本地验证，全部改动保留在工作区，未联网、未 push。
+
+## 修改要点（源码 diff 摘要）
+
+**`django/db/migrations/operations/models.py`（核心修复，+14 行）**
+
+在 `AlterTogetherOptionOperation`（`AlterUniqueTogether` / `AlterIndexTogether` 的公共基类）上新增 `reduce()`：
+
+- 同一模型 + 同一 option（`unique_together` / `index_together`）：返回 `[operation]`，即后者覆盖前者（保持原有 `ModelOptionOperation` 语义）；
+- 同一模型 + 不同 option：返回 `True`，表示两个 together 操作互不干扰、可相互"优化跨越"。这样优化器能把 `AlterUniqueTogether(set())` 之后的 `AlterIndexTogether(set())` 跨过，再与后续的 `AlterUniqueTogether({...})` 合并，从而消除多余的清空操作；
+- 其他情况（如 `DeleteModel`）交回 `super().reduce()`，不影响既有行为。
+
+迁移自动检测器（`_optimize_migrations`）会对生成的迁移操作运行 `MigrationOptimizer`，因此该修复同时作用于 `makemigrations` 生成的迁移与迁移压缩。
+
+**测试更新**
+- `tests/migrations/test_autodetector.py`：按新优化结果更新 3 个既有断言
+  - `test_foo_together_ordering`：4 条 → 2 条（仅最终设置操作）
+  - `test_remove_field_and_foo_together`：5 条 → 3 条（2 条设置 + `RemoveField`）
+  - `test_rename_field_and_foo_together`：5 条 → 3 条（`RenameField` + 2 条设置）
+- `tests/migrations/test_optimizer.py`：新增 2 个测试
+  - `test_alter_unique_alter_index_model`：issue 场景 4 → 2（`AlterUniqueTogether({("a","b")})`、`AlterIndexTogether({("a","b")})`）
+  - `test_alter_foo_together_alter_field`：清空与设置之间夹有字段变更时，清空操作必须保留（防止优化跨越 `AlterField` 的安全性边界）
+
+## issue 示例验证
+
+优化器对示例 4 条操作的输出（脚本实测）：
+```
+<AlterUniqueTogether  name='mymodel', unique_together={('col',)}>
+<AlterIndexTogether  name='mymodel', index_together={('col',)}>
+```
+
+## 实际测试命令与结果
+
+| 命令 | 结果 |
+|---|---|
+| `.swe-bench/run-tests`（`migrations.test_autodetector`） | Ran 140 tests — **OK** |
+| `.swe-bench/run-tests migrations.test_optimizer` | Ran 177 tests — **OK** |
+| `.swe-bench/run-tests migrations`（整个 migrations 测试包） | Ran 632 tests — **OK** (skipped=1) |
+
+`git diff --stat` 仅涉及 3 个任务相关文件：`models.py`（+14）、`test_autodetector.py`（+7/−31）、`test_optimizer.py`（+33），无其他行为改动。

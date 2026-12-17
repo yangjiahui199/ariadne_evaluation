@@ -1,0 +1,209 @@
+changes.diff
+changes.jsonl
+gate.json
+implementation.json
+input.json
+logs
+result.json
+source.json
+---DIFF---
+diff --git a/color.go b/color.go
+index b2795fe..3734163 100644
+--- a/color.go
++++ b/color.go
+@@ -245,16 +245,71 @@ func (c *Color) Add(value ...Attribute) *Color {
+ 	return c
+ }
+ 
++// countingWriter wraps an io.Writer and records the number of bytes actually
++// written to it. Fprint and Fprintf use it to report every byte delivered to
++// the underlying Writer, including the ANSI color and reset sequences.
++type countingWriter struct {
++	w io.Writer
++	n int
++}
++
++func (cw *countingWriter) Write(p []byte) (int, error) {
++	n, err := cw.w.Write(p)
++	cw.n += n
++	return n, err
++}
++
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned n counts every byte delivered to w. When colors are enabled, n
++// is the sum of the ANSI color prefix, the operands and the ANSI reset
++// sequence; when colors are disabled (NO_COLOR, global NoColor or
++// DisableColor), the prefix and reset are not written and n counts only the
++// operands.
++//
++// The color prefix, the operands and the reset sequence are written in that
++// order. The first write error among them is returned as-is, and n then counts
++// the bytes written up to and including that failing write. After the first
++// error no further pieces are written.
++//
++// For example:
++//
++//	var buf bytes.Buffer
++//	c := New(FgRed)
++//	n, _ := c.Fprint(&buf, "hi")     // colors enabled
++//	fmt.Println(n)                   // 11: prefix + "hi" + reset
++//	fmt.Printf("%q\n", buf.String()) // "\x1b[31mhi\x1b[0m"
++//
++//	buf.Reset()
++//	c.DisableColor()
++//	n, _ = c.Fprint(&buf, "hi")      // colors disabled
++//	fmt.Println(n)                   // 2: only "hi"
++//	fmt.Printf("%q\n", buf.String()) // "hi"
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{w: w}
++
++	if !c.isNoColorSet() {
++		if _, err = cw.Write([]byte(c.format())); err != nil {
++			return cw.n, err
++		}
++	}
++
++	if _, err = fmt.Fprint(cw, a...); err != nil {
++		return cw.n, err
++	}
++
++	if !c.isNoColorSet() {
++		if _, err = cw.Write([]byte(fmt.Sprintf("%s[%dm", escape, Reset))); err != nil {
++			return cw.n, err
++		}
++	}
+ 
+-	return fmt.Fprint(w, a...)
++	return cw.n, nil
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +326,54 @@ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned n counts every byte delivered to w. When colors are enabled, n
++// is the sum of the ANSI color prefix, the formatted output and the ANSI reset
++// sequence; when colors are disabled (NO_COLOR, global NoColor or
++// DisableColor), the prefix and reset are not written and n counts only the
++// formatted output.
++//
++// The color prefix, the formatted output and the reset sequence are written in
++// that order. The first write error among them is returned as-is, and n then
++// counts the bytes written up to and including that failing write. After the
++// first error no further pieces are written.
++//
++// For example:
++//
++//	var buf bytes.Buffer
++//	c := New(FgRed)
++//	n, _ := c.Fprintf(&buf, "%s", "hi") // colors enabled
++//	fmt.Println(n)                      // 11: prefix + "hi" + reset
++//	fmt.Printf("%q\n", buf.String())    // "\x1b[31mhi\x1b[0m"
++//
++//	buf.Reset()
++//	c.DisableColor()
++//	n, _ = c.Fprintf(&buf, "%s", "hi")  // colors disabled
++//	fmt.Println(n)                      // 2: only "hi"
++//	fmt.Printf("%q\n", buf.String())    // "hi"
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{w: w}
++
++	if !c.isNoColorSet() {
++		if _, err = cw.Write([]byte(c.format())); err != nil {
++			return cw.n, err
++		}
++	}
++
++	if _, err = fmt.Fprintf(cw, format, a...); err != nil {
++		return cw.n, err
++	}
++
++	if !c.isNoColorSet() {
++		if _, err = cw.Write([]byte(fmt.Sprintf("%s[%dm", escape, Reset))); err != nil {
++			return cw.n, err
++		}
++	}
+ 
+-	return fmt.Fprintf(w, format, a...)
++	return cw.n, nil
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+diff --git a/color_test.go b/color_test.go
+index 586039b..033f99e 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,6 +2,7 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -200,6 +201,405 @@ func TestNoColor_Env(t *testing.T) {
+ 	}
+ }
+ 
++func TestFprintByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		prepare func(t *testing.T) *Color
++		text    string
++		wantN   int
++		wantOut string
++	}{
++		{
++			name: "enabled single attribute counts prefix and reset",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed)
++			},
++			text:    "hi",
++			wantN:   11, // "\x1b[31m" (5) + "hi" (2) + "\x1b[0m" (4)
++			wantOut: "\x1b[31mhi\x1b[0m",
++		},
++		{
++			name: "enabled multiple attributes counts prefix and reset",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed, Bold)
++			},
++			text:    "hi",
++			wantN:   13, // "\x1b[31;1m" (7) + "hi" (2) + "\x1b[0m" (4)
++			wantOut: "\x1b[31;1mhi\x1b[0m",
++		},
++		{
++			name: "disabled global NoColor counts body only",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = true
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed)
++			},
++			text:    "hi",
++			wantN:   2,
++			wantOut: "hi",
++		},

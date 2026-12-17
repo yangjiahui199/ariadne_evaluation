@@ -1,0 +1,60 @@
+本地 review 与单元测试已完成。结论如下。
+
+## 结论：通过
+
+`go test ./...` 全部通过、覆盖率文件已生成并取得实测覆盖率、`diff_valid=passed` 且 `gate.passed=true` 均满足。过程中发现并修复了新增测试源码里的一处数据错误（详见下）。
+
+## 1. 本地代码 review
+
+**实现（jp.go）逻辑正确**，核验点全部满足：
+
+| 核验点 | 代码位置 | 结论 |
+|---|---|---|
+| 默认 1048576 | `jp.go:27` `defaultMaxRecordBytes=1048576`，`jp.go:71` 作为 flag 默认值 | ✅ |
+| 范围 1..67108864 | `jp.go:28` `maxRecordBytesLimit=67108864`，`jp.go:184` `<1 \|\| >limit` 校验 | ✅ |
+| 非法 N 用法错误退出 1 | `jp.go:183-186` 走 `errMsg`（返回 1） | ✅ |
+| 按原始字节计长、排除 LF/CRLF | `readRecord` `jp.go:310-362`（`\r` 用 `Peek` 判定 CRLF 不计入） | ✅ |
+| N 允许 / N+1 记录错误 | `jp.go:349` `len(buf) > maxBytes` 判断 | ✅ |
+| 空白行先查长度 | 超长判定先于 `TrimSpace` 空白跳过（`jp.go:242-259`） | ✅ |
+| stop 遇超长行退出 2 | `jp.go:245-247` | ✅ |
+| skip 有界丢弃后继续、最终退出 2 | `jp.go:242-259` + `discardToLineEnd` `jp.go:368-381` | ✅ |
+| 不整条累计超长记录 | 逐字节 `ReadByte` + `discardToLineEnd` 逐字节丢弃，内存与超长长度无关 | ✅ |
+| 旧模式显式传参退出 1 | `jp.go:106-108` `c.IsSet` 检测 | ✅ |
+
+## 2. 发现并修复的测试源码缺陷
+
+新增测试里的「超长行恢复」用例数据错误：`{"a":1}` / `{"a":3}` 各为 **7 字节**，却用了 `limit=5`，导致本应"短记录"的首行/尾行也被判为超长，`go test ./...` 原始结果为 2 个用例失败（`TestProcessJSONLMaxRecordBytesStop`、`TestProcessJSONLMaxRecordBytesSkip` 输出为空）。实现本身判定正确（7>5 应报超长），是测试数据自相矛盾。
+
+修复（仅测试源码，均在允许目录内）：
+- `jp_test.go:399`、`jp_test.go:414`：`const limit = 5` → `const limit = 8`（7 字节短记录放行、9 字节 `"toolong"` 仍超长）
+- `test/cases/jsonl.bats:209/216/224`：三个 overlong 用例 `--max-record-bytes=5` → `=8`（边界/CRLF 用例的 `=5` 保留不动，它们本身正确）
+
+## 3. 实测结果
+
+- `go test ./...` → 退出码 0，**29 个顶层用例 + 6 个子用例全部通过**（35 个断言单元）。
+- `go test -coverprofile=coverage.out ./...` → 退出码 0，`coverage.out` 已生成（5260 字节）。
+- **实测覆盖率：41.4% of statements**（`./...` 口径，无额外阈值）。
+- 四类边界测试全部通过：字节边界（N 允许/N+1 拒绝/多字节 UTF-8 按字节）、CRLF（长度不含 `\r\n`）、空白行（先查长度）、超长行恢复（stop 退出 2 / skip 丢弃后续读且最终退出 2）。
+- 补充 CLI 级核验（本地构建 `./jp` 后执行）：
+  - 默认值：无 flag 时 ≤1MiB 记录正常处理（exit 0）
+  - 范围边界：`--max-record-bytes=1`、`=67108864` 均接受（exit 0）
+  - 非法 N：`0/-1/67108865/abc` 均 exit 1
+  - `--on-error=bogus` exit 1
+  - 旧模式显式 `--on-error` / `--max-record-bytes` 均 exit 1；不传参时旧模式 exit 0
+  - overlong stop：stdout=`1`、exit 2、stderr 报 `line 2`；overlong skip：stdout=`1\n3`、exit 2、stderr 报 `line 2`
+- `test/vendor/bats/libexec/bats test/cases/jsonl.bats` → **30/30 ok**（作为 CLI 级补充验证，非 `go test` 范围）。
+
+## 4. 本节点本地验收
+
+| 验收项 | 结果 |
+|---|---|
+| `go test ./...` 全部通过 | ✅ exit 0 |
+| 覆盖率文件生成 + 实测数值 | ✅ `coverage.out`，41.4% statements |
+| `diff_valid=passed` | ✅ `artifacts/dev-flow/implementations/gate.json` `checks.diff_valid="passed"` |
+| `gate.passed=true` | ✅ 同文件 `passed=true`（四项实现门禁全部 passed） |
+
+## 范围说明
+
+按任务约束，仅执行了本地 review 与单元测试；未执行 CI 编译/部署/功能测试，也未执行 AB/CD。本次仅做了一处测试源码修正（`jp_test.go`、`test/cases/jsonl.bats`，均属允许目录，未触碰任何受保护文件），不改变实现逻辑，也不使既有实现门禁失效。
+
+**注意**：修复前 `go test ./...` 是失败的（2 个用例因测试数据 `limit=5` 与 7 字节短记录冲突而失败）；现已修复并通过。

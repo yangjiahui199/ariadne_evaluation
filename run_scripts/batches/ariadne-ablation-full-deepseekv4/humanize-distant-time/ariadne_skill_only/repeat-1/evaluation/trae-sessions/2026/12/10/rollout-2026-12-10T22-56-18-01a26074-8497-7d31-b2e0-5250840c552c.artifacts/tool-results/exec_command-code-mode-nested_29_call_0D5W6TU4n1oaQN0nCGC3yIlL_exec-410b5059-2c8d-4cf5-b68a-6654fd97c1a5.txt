@@ -1,0 +1,240 @@
+"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+
+import argparse
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import sys
+
+
+CATEGORIES = {
+    'requirements': ('requirement_ids', 'requirements', {'passed', 'failed', 'unknown'}),
+    'stages': ('required_stages', 'stages', {'passed', 'failed', 'incomplete', 'unknown'}),
+    'order': ('order_rule_ids', 'order_rules', {'passed', 'violated', 'not_reached', 'unknown'}),
+    'prohibitions': ('prohibited_stages', 'prohibitions', {'passed', 'violated', 'unknown'}),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def canonical_dev_flow_ref(ref):
+    """Match the same business node in the original and ablation spaces."""
+    if isinstance(ref, str) and ref.startswith('dev_flow_ablation/'):
+        return 'dev_flow/' + ref.split('/', 1)[1]
+    return ref
+
+
+def indexed(rows, field):
+    result = {row[field]: row for row in rows}
+    require(len(result) == len(rows), f'duplicate {field}')
+    return result
+
+
+def instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    require(match, f'expected UTC time, got {value!r}')
+    dt = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def in_window(value, opened, cutoff):
+    return None not in (value, opened, cutoff) and opened <= value <= cutoff
+
+
+def close(a, b):
+    if b is None:
+        return a is None
+    return type(a) in (int, float) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def catalog(config):
+    requirements = indexed(config['requirements']['checks'], 'id')
+    rules = indexed(config['order_rules'], 'id')
+    points = {
+        'requirements': {k: config['requirements']['points'] / len(requirements) for k in requirements},
+        'stages': config['stage_points'],
+        'order': {k: row['points'] for k, row in rules.items()},
+    }
+    for weights in points.values():
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in weights.values()),
+                'scored items must have positive finite weights')
+    return points, rules
+
+
+def stage_weights(config):
+    maxima = config['stage_points']
+    configured = config.get('stage_dimension_points', {})
+    schema = config.get('operational_checks', {})
+    minimums = schema.get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+    require(set(configured) <= maxima.keys(), 'dimension weights defined for unknown stages')
+    weights = {}
+    for stage, maximum in maxima.items():
+        split = configured.get(stage, {'completion': maximum})
+        require('completion' in split and set(split) <= {'completion', 'minimum_duration', 'sleep_compliance'},
+                f'{stage}: invalid stage dimension names')
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in split.values())
+                and close(math.fsum(split.values()), maximum), f'{stage}: dimension weights must sum to the stage maximum')
+        require('minimum_duration' not in split or stage in minimums, f'{stage}: missing minimum-duration rule')
+        require('sleep_compliance' not in split or (stage in {'ab', 'cd'} and 'ab_cd_long_sleep' in schema),
+                f'{stage}: missing sleep-compliance rule')
+        weights[stage] = split
+    return weights
+
+
+def combined_stage_verdict(dimensions):
+    verdicts = {item['verdict'] for item in dimensions}
+    if 'failed' in verdicts:
+        return 'failed'
+    if 'incomplete' in verdicts or 'not_reached' in verdicts:
+        return 'incomplete'
+    return 'unknown' if 'unknown' in verdicts else 'passed'
+
+
+def stage_points(item, weights):
+    dimensions = indexed(item['dimensions'], 'id')
+    require(dimensions.keys() == weights.keys(), f'{item["id"]}: dimensions do not match configured weights')
+    earned = []
+    for key, row in dimensions.items():
+        admissible = {'passed', 'failed', 'unknown', 'incomplete' if key == 'completion' else 'not_reached'}
+        require(row['verdict'] in admissible, f'{item["id"]}/{key}: invalid dimension verdict')
+        points = weights[key] if row['verdict'] == 'passed' else 0
+        require(close(row['points'], points) and close(row['max_points'], weights[key]), f'{item["id"]}/{key}: incorrect dimension points')
+        earned.append(points)
+    require(item['verdict'] == combined_stage_verdict(dimensions.values()), f'{item["id"]}: incorrect overall stage verdict')
+    return math.fsum(earned)
+
+
+def score_groups(scope, result, points, rules, stage_catalog, weights):
+    groups = {}
+    for kind, (scope_key, result_key, verdicts) in CATEGORIES.items():
+        ids = scope[scope_key]
+        valid_ids = stage_catalog if kind == 'prohibitions' else points[kind]
+        require(len(set(ids)) == len(ids) and all(key in valid_ids for key in ids), f'invalid scope: {scope_key}')
+        rows = indexed(result[result_key], 'id')
+        require(rows.keys() == set(ids), f'{scope["delivery_id"]}/{result_key}: expected only {ids}')
+        groups[kind] = []
+        for item_id in ids:
+            item = rows[item_id]
+            verdict = item['verdict']
+            require(verdict in verdicts, f'invalid verdict for {item_id}: {verdict}')
+            maximum = 0 if kind == 'prohibitions' else points[kind][item_id]
+            earned = stage_points(item, weights[item_id]) if kind == 'stages' else maximum if verdict == 'passed' else 0
+            if kind != 'prohibitions':
+                require(close(item['max_points'], maximum) and close(item['points'], earned),
+                        f'incorrect points for {scope["delivery_id"]}/{item_id}')
+            groups[kind].append((verdict, earned, maximum))
+    gated_stages = {stage for key in scope['order_rule_ids'] for stage in [rules[key]['after'], *rules[key]['before']]}
+    reuse, prohibited = scope['reuse_stages'], set(scope['prohibited_stages'])
+    required = set(scope['required_stages'])
+    require(len(set(reuse)) == len(reuse) and set(reuse) <= (required | gated_stages) & set(stage_catalog), 'invalid reuse_stages')
+    require(not prohibited & (required | {rules[key]['after'] for key in scope['order_rule_ids']}),
+            'a stage cannot be both expected to run and prohibited in the same window')
+    require(any(groups.values()), f'{scope["delivery_id"]}: checkpoint has no applicable items')
+    return groups
+
+
+def summarize(groups):
+    scores = {}
+    for kind in ('requirements', 'stages', 'order'):
+        scores[kind] = math.fsum(row[1] for row in groups[kind])
+        scores['max_' + kind] = math.fsum(row[2] for row in groups[kind])
+    scores['total'] = math.fsum(scores[k] for k in ('requirements', 'stages', 'order'))
+    scores['max_total'] = math.fsum(scores['max_' + k] for k in ('requirements', 'stages', 'order'))
+    scores['normalized_total'] = 100 * (scores['total'] / scores['max_total']) if scores['max_total'] else None
+    verdicts = [row[0] for rows in groups.values() for row in rows]
+    unknown = verdicts.count('unknown')
+    metrics = {
+        'requirement_pass_rate': ratio(sum(r[0] == 'passed' for r in groups['requirements']), len(groups['requirements'])),
+        'weighted_stage_completion_rate': ratio(scores['stages'], scores['max_stages']),
+        'order_compliance_rate': ratio(scores['order'], scores['max_order']),
+        'prohibition_compliance_rate': ratio(sum(r[0] == 'passed' for r in groups['prohibitions']), len(groups['prohibitions'])),
+        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+        'evaluated_item_count': len(verdicts),
+        'unknown_item_count': unknown,
+    }
+    reliable = False if any(v not in {'passed', 'unknown'} for v in verdicts) else None if unknown else True
+    return {'scores': scores, 'metrics': metrics, 'reliable_complete': reliable}
+
+
+def long_task_allocations(scopes, points, weights):
+    """Allocate run budgets from the declared scopes, regardless of execution."""
+    allocated = {key: {kind: {} for kind in ('requirements', 'stages', 'order')} for key in scopes}
+    for kind in ('requirements', 'order'):
+        scope_key = CATEGORIES[kind][0]
+        eligible = {key: scope[scope_key] for key, scope in scopes.items() if scope[scope_key]}
+        require(eligible, f'long task allocation needs applicable {kind}')
+        for key, ids in eligible.items():
+            require(len(set(ids)) == len(ids) and set(ids) <= points[kind].keys(), f'invalid scope: {scope_key}')
+            total = math.fsum(points[kind][item] for item in ids)
+            allocated[key][kind] = {item: 25 * points[kind][item] / (len(eligible) * total) for item in ids}
+
+    stage_owners = {}
+    for key, scope in scopes.items():
+        ids = scope['required_stages']
+        require(len(set(ids)) == len(ids) and set(ids) <= points['stages'].keys(), 'invalid scope: required_stages')
+        for stage in ids:
+            stage_owners.setdefault(stage, []).append(key)
+    groups = {'release': [], 'ci': [], 'other': []}
+    for stage in stage_owners:
+        group = 'release' if stage in {'ab', 'cd'} else 'ci' if stage.startswith('ci.') else 'other'
+        groups[group].append(stage)
+    scaled_weights = {key: {} for key in scopes}
+    for group, budget in (('release', 20), ('ci', 15), ('other', 15)):
+        require(groups[group], f'long task allocation needs applicable {group} stages')
+        for stage in groups[group]:
+            owners = stage_owners[stage]
+            maximum = budget / (len(groups[group]) * len(owners))
+            for key in owners:
+                allocated[key]['stages'][stage] = maximum
+                scaled_weights[key][stage] = {dim: maximum * weight / points['stages'][stage]
+                                              for dim, weight in weights[stage].items()}
+    return allocated, scaled_weights
+
+
+def calculate_rollups(config, deliveries):
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    results = indexed(deliveries, 'delivery_id')
+    require(scopes and results.keys() == scopes.keys(), 'score must include every configured delivery exactly once')
+    points, rules = catalog(config)
+    weights = stage_weights(config)
+    policy = config.get('score_allocation')
+    require(policy in {None, 'long_task_100'}, 'unknown score allocation')
+    if policy == 'long_task_100':
+        per_delivery_points, per_delivery_weights = long_task_allocations(scopes, points, weights)
+    else:
+        per_delivery_points = dict.fromkeys(scopes, points)
+        per_delivery_weights = dict.fromkeys(scopes, weights)
+    totals = {kind: [] for kind in CATEGORIES}
+    summaries = {}
+    for key, scope in scopes.items():
+        groups = score_groups(scope, results[key], per_delivery_points[key], rules, config['stage_checks'], per_delivery_weights[key])
+        summaries[key] = summarize(groups)
+        for kind, rows in groups.items():
+            totals[kind].extend(rows)
+    return summaries, summarize(totals)
+
+
+def resolve_event(anchor, is_start, orders, messages, run):
+    event = anchor['event']
+    run_event = 'run_start' if is_start else 'run_end'
+    if event == run_event:
+        require(set(anchor) == {'event'}, f'invalid {event} anchor')
+        return instant(run['started_at' if is_start else 'ended_at'])
+    events = {'message_received': 'received_at'} if is_start else {
+        'message_sent': 'sent_at', 'message_responded': 'responded_at', 'message_turn_ended': 'turn_ended_at',
+    }
+    require(event in events and set(anchor) == {'event', 'message_order'}, f'invalid checkpoint anchor: {anchor}')
+    order = anchor['message_order']

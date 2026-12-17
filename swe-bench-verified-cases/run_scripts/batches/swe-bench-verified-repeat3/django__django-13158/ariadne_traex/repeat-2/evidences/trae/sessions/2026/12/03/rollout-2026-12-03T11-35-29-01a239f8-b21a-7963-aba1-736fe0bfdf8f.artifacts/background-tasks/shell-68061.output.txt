@@ -1,0 +1,98 @@
+ M django/db/models/sql/query.py
+ M tests/many_to_many/tests.py
+ M tests/queries/test_qs_combinators.py
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index c913267..53a6a75 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -1777,6 +1777,12 @@ class Query(BaseExpression):
+ 
+     def set_empty(self):
+         self.where.add(NothingNode(), AND)
++        # Combined queries are executed on their own, so their emptiness must
++        # be set as well. Clone them first to avoid altering the queries used
++        # to build this one.
++        self.combined_queries = tuple(query.clone() for query in self.combined_queries)
++        for query in self.combined_queries:
++            query.set_empty()
+ 
+     def is_empty(self):
+         return any(isinstance(c, NothingNode) for c in self.where.children)
+diff --git a/tests/many_to_many/tests.py b/tests/many_to_many/tests.py
+index 1359cf0..6cc7103 100644
+--- a/tests/many_to_many/tests.py
++++ b/tests/many_to_many/tests.py
+@@ -1,5 +1,6 @@
+ from unittest import mock
+ 
++from django import forms
+ from django.db import transaction
+ from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
+ 
+@@ -642,3 +643,31 @@ class ManyToManyTests(TestCase):
+         a5.publications.add(self.p2)
+         self.assertEqual(self.p2.article_set.count(), self.p2.article_set.all().count())
+         self.assertEqual(self.p3.article_set.exists(), self.p3.article_set.all().exists())
++
++
++class ManyToManyFormTests(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        cls.publications = [
++            Publication.objects.create(title='Publication %d' % i)
++            for i in range(1, 7)
++        ]
++
++    def test_model_multiple_choice_field_with_union_queryset(self):
++        class ArticleForm(forms.ModelForm):
++            publications = forms.ModelMultipleChoiceField(
++                Publication.objects.filter(id__lt=2).union(
++                    Publication.objects.filter(id__gt=5),
++                ),
++                required=False,
++            )
++
++            class Meta:
++                model = Article
++                fields = ['headline', 'publications']
++
++        form = ArticleForm(data={'headline': 'New article'})
++        self.assertTrue(form.is_valid(), form.errors)
++        self.assertEqual(list(form.cleaned_data['publications']), [])
++        article = form.save()
++        self.assertQuerysetEqual(article.publications.all(), [])
+diff --git a/tests/queries/test_qs_combinators.py b/tests/queries/test_qs_combinators.py
+index 9c6fd47..1bb3734 100644
+--- a/tests/queries/test_qs_combinators.py
++++ b/tests/queries/test_qs_combinators.py
+@@ -99,6 +99,30 @@ class QuerySetSetOperationTests(TestCase):
+         self.assertEqual(len(qs2.union(qs2)), 0)
+         self.assertEqual(len(qs3.union(qs3)), 0)
+ 
++    def test_none_with_combined_queries(self):
++        qs1 = Number.objects.filter(num__lt=2)
++        qs2 = Number.objects.filter(num__gt=5)
++        combined_querysets = [('union', qs1.union(qs2))]
++        if connection.features.supports_select_intersection:
++            combined_querysets.append(('intersection', qs1.intersection(qs1)))
++        if connection.features.supports_select_difference:
++            combined_querysets.append(('difference', qs1.difference(qs2)))
++        for combinator, combined_qs in combined_querysets:
++            with self.subTest(combinator=combinator):
++                empty_qs = combined_qs.none()
++                self.assertEqual(list(empty_qs), [])
++                self.assertEqual(empty_qs.count(), 0)
++                self.assertFalse(empty_qs.exists())
++
++    def test_none_doesnt_modify_combined_querysets(self):
++        qs1 = Number.objects.filter(num__lt=2)
++        qs2 = Number.objects.filter(num__gt=5)
++        combined_qs = qs1.union(qs2)
++        combined_qs.none()
++        self.assertNumbersEqual(qs1, [0, 1], ordered=False)
++        self.assertNumbersEqual(qs2, [6, 7, 8, 9], ordered=False)
++        self.assertNumbersEqual(combined_qs, [0, 1, 6, 7, 8, 9], ordered=False)
++
+     def test_limits(self):
+         qs1 = Number.objects.all()
+         qs2 = Number.objects.all()

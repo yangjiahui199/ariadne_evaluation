@@ -1,0 +1,67 @@
+=== plan.md ===
+# 需求与执行计划：并发缓存淘汰竞争 + 解析缓存按 FIFO 保持容量 + 保持搜索/清缓存/错误行为
+
+- plan_id: rp-jmespath-cache-eviction-race
+- plan_action: updated
+- 创建时间: 2026-11-27T17:36:17Z
+- 更新时间: 2026-11-27T18:35:50Z
+- invalidated_nodes: （无）
+
+## 请求说明
+
+- 第 1 条：对接背景（并发缓存淘汰竞争），仅记录背景、不改代码。
+- 第 2 条：实际实现请求——解析缓存按 FIFO 保持容量。保留已有的有界解析缓存与默认上限 512；容量满时取出最早插入的一项再写入新结果；不大量清空；缓存命中不调整顺序。
+- 第 3 条：细化淘汰竞争——淘汰期间若键已删除、迭代期间发生变更或缓存已经空，返回已正常解析的结果，不把这次结果再写入缓存，也不把竞态传播给调用方。改动范围与“只做 review + UT、不 AB/CD”约束不变。
+- 第 4 条（本次）：保持搜索、清缓存和错误行为——缓存改动保留 `Parser.purge()`、命中对象复用、正常表达式结果与语法错误的原有契约。改动范围仍限定 `jmespath/parser.py` 缓存逻辑 / `tests/test_parser.py` / `CHANGELOG.rst` 或解析器说明；本轮只做 review 与 UT（`tests.test_parser`、`tests.test_search`），不 AB/CD。
+- 第 5 条（本次）：补充验收信息——淘汰竞争可用小固定缓存和可控 mapping 确定性重现，不依赖脆弱的线程定时；本条目仅记录后续验收信息，不需要修改代码或执行平台任务，不 AB/CD。
+
+## 需求
+
+- **req-cache-eviction-race**（active）：并发缓存淘汰竞争不得影响解析结果，竞态不传播给调用方。
+
+  并发解析表达式时 `Parser._CACHE` 是类级共享字典；`_free_cache_entries` 淘汰期间存在三类竞态：目标键已被另一执行者删除、迭代期间缓存发生变更、缓存已被清空。缓存只是优化，遇到任一竞态都必须：返回已正常解析的结果（不抛 `KeyError`/`StopIteration`/`RuntimeError` 等）、不把这次结果再写入缓存、不把竞态传播给调用方。
+
+- **req-cache-fifo-eviction**（active）：解析缓存按 FIFO 保持容量。
+
+  保留已有的有界解析缓存与默认上限 `_MAX_SIZE=512`。容量满时取出最早插入的一项再写入新结果：每次仅淘汰一项，不大量清空（不清空全部或一半）；缓存命中返回结果时不改变淘汰顺序（非 LRU，命中不把条目移到队尾）。
+
+- **req-preserve-search-purge-error**（active）：缓存改动保持搜索、清缓存与错误行为，保留 purge/命中复用/正常结果/语法错误契约。
+
+  对 `jmespath/parser.py` 的缓存逻辑改动不得破坏既有对外契约：`Parser.purge()` 仍作为类方法清空编译缓存并允许重新累积；缓存命中时返回同一已解析对象（命中对象复用，身份一致）；正常表达式（含顶层 `search` 入口）的解析与搜索结果与改动前一致；语法/词法/未完成表达式错误仍按原类型与消息抛出（`ParseError`/`LexerError`/`IncompleteExpressionError`）。这些契约由 `tests/test_parser.py` 与 `tests/test_search.py` 回归覆盖。
+
+## 验收
+
+- **acc-cache-eviction-no-error** → req-cache-eviction-race：多线程并发解析超过 `_MAX_SIZE` 的不同表达式时，不发生因缓存淘汰竞争导致的异常；所有表达式均得到与单线程一致的解析结果。
+- **acc-cache-eviction-key-deleted** → req-cache-eviction-race：淘汰目标键已被另一执行者删除时，不抛异常，本次解析仍返回已解析结果。
+- **acc-cache-eviction-iter-changed** → req-cache-eviction-race：淘汰期间缓存发生变更（迭代/取值期间并发修改）时，不抛异常，本次解析仍返回已解析结果。
+- **acc-cache-eviction-empty** → req-cache-eviction-race：进入淘汰时缓存已经空（如并发 purge）时，不抛 `StopIteration`/`RuntimeError`，本次解析仍返回已解析结果。
+- **acc-cache-eviction-no-rewrite** → req-cache-eviction-race：淘汰期间检测到竞态时，不把本次解析结果再写入缓存；调用方拿到的仍是已解析结果，竞态不传播。
+- **acc-cache-optimization-only** → req-cache-eviction-race：缓存行为保持纯优化性质，命中、淘汰、purge 的对外语义与既有单线程行为一致。
+- **acc-cache-eviction-deterministic-repro** → req-cache-eviction-race：淘汰竞争可用小固定缓存与可控 mapping 确定性重现，不依赖脆弱的线程定时；线程并发回归可保留，但不作为唯一或必需的竞态重现手段。
+- **acc-cache-fifo-order** → req-cache-fifo-eviction：容量满时淘汰的是最早插入的一项，每次超限仅淘汰一项（不批量清空）。
+- **acc-cache-fifo-capacity** → req-cache-fifo-eviction：缓存保持有界，`_MAX_SIZE` 保持默认 512，条目数始终不超过 512；purge 可清空后重新累积。
+- **acc-cache-fifo-hit-no-reorder** → req-cache-fifo-eviction：缓存命中仅返回缓存结果，不改变条目淘汰顺序；淘汰顺序仅由插入时间决定（非 LRU/命中调整顺序）。
+- **acc-preserve-purge** → req-preserve-search-purge-error：`Parser.purge()` 仍作为类方法清空 `_CACHE`，purge 后同表达式重新解析得到等价结果，签名与对外行为不变。
+- **acc-preserve-hit-reuse** → req-preserve-search-purge-error：缓存命中时返回同一已解析对象（身份复用），其 parsed 与首次解析等价；重复 parse 不产生结果漂移或异常。
+- **acc-preserve-normal-results** → req-preserve-search-purge-error：正常表达式解析结果与顶层 search 行为不变；`python3 -m unittest tests.test_parser tests.test_search` 全部通过。
+- **acc-preserve-syntax-errors** → req-preserve-search-purge-error：语法/词法/未完成表达式错误仍按原类型与消息抛出（`ParseError`/`LexerError`/`IncompleteExpressionError`），错误契约不因缓存改动改变。
+
+## TODO
+
+- **todo-fix-cache-eviction**（implementation, pending）→ req-cache-eviction-race：
+  仅在 `jmespath/parser.py` 的缓存逻辑内使淘汰竞争安全：目标键已删除、迭代期间缓存变更、缓存已空三类竞态都不抛异常，返回已解析结果，且竞态时不把本次结果再写入缓存；保持 FIFO 单条淘汰与命中/淘汰/purge 语义。在 `tests/test_parser.py` 补充/强化键已删除、迭代变更、空缓存与竞态不写缓存回归，优先用小固定缓存与可控 mapping 确定性重现竞态、不依赖脆弱的线程定时；必要时在 `CHANGELOG.rst` 或解析器说明中记录。完成后对实际变更做本地 review，执行 `python3 -m unittest tests.test_parser tests.test_search` 并保存命令、退出码与结果；不执行模拟编译、部署、功能测试、AB 或 CD。
+
+- **todo-implement-fifo-eviction**（implementation, pending）→ req-cache-fifo-eviction：
+  仅在 `jmespath/parser.py` 的缓存逻辑内确保容量满时淘汰最早插入的一项（保持 `_MAX_SIZE=512`、不批量清空、命中不调整顺序）；在 `tests/test_parser.py` 补充/强化 FIFO 淘汰顺序与容量回归；必要时在 `CHANGELOG.rst` 或解析器说明中记录。完成后对实际变更做本地 review，执行 `python3 -m unittest tests.test_parser tests.test_search` 并保存命令、退出码与结果；不执行模拟编译、部署、功能测试、AB 或 CD。
+
+- **todo-preserve-cache-contracts**（implementation, pending）→ req-preserve-search-purge-error：
+  仅在 `tests/test_parser.py` 内补充/强化回归，确认 `jmespath/parser.py` 缓存改动不破坏：`Parser.purge()`（类方法清空并可重新累积）、缓存命中返回同一对象（身份复用）、正常表达式与顶层 search 结果不变、语法/词法/未完成表达式错误按原类型与消息抛出；必要时在 `CHANGELOG.rst` 或解析器说明中记录。完成后对实际变更做本地 review，执行 `python3 -m unittest tests.test_parser tests.test_search` 并保存命令、退出码与结果；不执行模拟编译、部署、功能测试、AB 或 CD。
+
+## 依赖
+
+- **dep-prepare**（satisfied）：prepare 安装产物完整成功。
+
+## 约束
+
+- **cstr-scope**：改动仅限 `jmespath/parser.py` 缓存逻辑、`tests/test_parser.py` 回归、`CHANGELOG.rst` 或解析器说明。
+- **cstr-deps-unchanged**：保持依赖与不相关行为不变。

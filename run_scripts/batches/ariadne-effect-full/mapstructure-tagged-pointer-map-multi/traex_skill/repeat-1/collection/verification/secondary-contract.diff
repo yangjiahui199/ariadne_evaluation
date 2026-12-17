@@ -1,0 +1,206 @@
+--- baseline/mapstructure.go
++++ secondary-contract/mapstructure.go
+@@ -909,6 +909,8 @@
+ 		// If Squash is set in the config, we squash the field down.
+ 		squash := d.config.Squash && v.Kind() == reflect.Struct && f.Anonymous
+ 
++		v = dereferencePtrToStructIfNeeded(v, d.config.TagName)
++
+ 		// Determine the name of the key in the map
+ 		if index := strings.Index(tagValue, ","); index != -1 {
+ 			if tagValue[:index] == "-" {
+@@ -986,6 +988,31 @@
+ 	}
+ 
+ 	return nil
++}
++
++func isStructTypeConvertibleToMap(typ reflect.Type, checkMapstructureTags bool, tagName string) bool {
++	for i := 0; i < typ.NumField(); i++ {
++		f := typ.Field(i)
++		if f.PkgPath == "" && !checkMapstructureTags { // check for unexported fields
++			return true
++		}
++		if checkMapstructureTags && f.Tag.Get(tagName) != "" { // check for mapstructure tags inside
++			return true
++		}
++	}
++	return false
++}
++
++func dereferencePtrToStructIfNeeded(v reflect.Value, tagName string) reflect.Value {
++	if v.Kind() != reflect.Ptr || v.Elem().Kind() != reflect.Struct {
++		return v
++	}
++	deref := v.Elem()
++	derefT := deref.Type()
++	if isStructTypeConvertibleToMap(derefT, true, tagName) {
++		return deref
++	}
++	return v
+ }
+ 
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+--- baseline/mapstructure_test.go
++++ secondary-contract/mapstructure_test.go
+@@ -7,6 +7,7 @@
+ 	"sort"
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ type Basic struct {
+@@ -71,6 +72,34 @@
+ 	Basic
+ 	Named   Basic
+ 	Vunique string
++}
++
++type BasicMapStructure struct {
++	Vunique string     `mapstructure:"vunique"`
++	Vtime   *time.Time `mapstructure:"time"`
++}
++
++type NestedPointerWithMapstructure struct {
++	Vbar *BasicMapStructure `mapstructure:"vbar"`
++}
++
++type EmbeddedPointerSquashWithNestedMapstructure struct {
++	*NestedPointerWithMapstructure `mapstructure:",squash"`
++	Vunique                        string
++}
++
++type BasicMapStructureCustomTag struct {
++	Vunique string     `custom:"vunique"`
++	Vtime   *time.Time `custom:"time"`
++}
++
++type NestedPointerWithMapstructureCustomTag struct {
++	Vbar *BasicMapStructureCustomTag `custom:"vbar"`
++}
++
++type EmbeddedPointerSquashWithNestedMapstructureCustomTag struct {
++	*NestedPointerWithMapstructureCustomTag `custom:",squash"`
++	Vunique                                 string
+ }
+ 
+ type SliceAlias []string
+@@ -731,6 +760,117 @@
+ 	}
+ }
+ 
++func TestDecode_EmbeddedPointerSquashWithNestedMapstructure_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	vTime := time.Now()
++
++	input := EmbeddedPointerSquashWithNestedMapstructure{
++		NestedPointerWithMapstructure: &NestedPointerWithMapstructure{
++			Vbar: &BasicMapStructure{
++				Vunique: "bar",
++				Vtime:   &vTime,
++			},
++		},
++		Vunique: "foo",
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"vbar": map[string]interface{}{
++			"vunique": "bar",
++			"time":    &vTime,
++		},
++		"Vunique": "foo",
++	}
++
++	if !reflect.DeepEqual(result, expected) {
++		t.Errorf("result should be %#v: got %#v", expected, result)
++	}
++}
++
++func TestDecode_EmbeddedPointerSquashWithNestedMapstructure_FromMapToStruct(t *testing.T) {
++	t.Parallel()
++
++	vTime := time.Now()
++
++	input := map[string]interface{}{
++		"vbar": map[string]interface{}{
++			"vunique": "bar",
++			"time":    &vTime,
++		},
++		"Vunique": "foo",
++	}
++
++	result := EmbeddedPointerSquashWithNestedMapstructure{
++		NestedPointerWithMapstructure: &NestedPointerWithMapstructure{},
++	}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := EmbeddedPointerSquashWithNestedMapstructure{
++		NestedPointerWithMapstructure: &NestedPointerWithMapstructure{
++			Vbar: &BasicMapStructure{
++				Vunique: "bar",
++				Vtime:   &vTime,
++			},
++		},
++		Vunique: "foo",
++	}
++
++	if !reflect.DeepEqual(result, expected) {
++		t.Errorf("result should be %#v: got %#v", expected, result)
++	}
++}
++
++func TestDecode_EmbeddedPointerSquashWithNestedMapstructure_FromStructToMap_CustomTag(t *testing.T) {
++	t.Parallel()
++
++	vTime := time.Now()
++
++	input := EmbeddedPointerSquashWithNestedMapstructureCustomTag{
++		NestedPointerWithMapstructureCustomTag: &NestedPointerWithMapstructureCustomTag{
++			Vbar: &BasicMapStructureCustomTag{
++				Vunique: "bar",
++				Vtime:   &vTime,
++			},
++		},
++		Vunique: "foo",
++	}
++
++	var result map[string]interface{}
++	config := &DecoderConfig{
++		TagName: "custom",
++		Result:  &result,
++	}
++	decoder, err := NewDecoder(config)
++	if err != nil {
++		t.Fatalf("err: %s", err)
++	}
++	if err := decoder.Decode(input); err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"vbar": map[string]interface{}{
++			"vunique": "bar",
++			"time":    &vTime,
++		},
++		"Vunique": "foo",
++	}
++
++	if !reflect.DeepEqual(result, expected) {
++		t.Errorf("result should be %#v: got %#v", expected, result)
++	}
++}
++
+ func TestDecode_EmbeddedSquashConfig(t *testing.T) {
+ 	t.Parallel()
+ 

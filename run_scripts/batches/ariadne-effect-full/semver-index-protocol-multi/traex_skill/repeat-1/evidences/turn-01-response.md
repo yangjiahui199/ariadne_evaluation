@@ -1,0 +1,1 @@
+已收到。当前代码保持未修复的原版基线不变，暂不启动任何外部任务。后续如需动手，我会把改动限制在 `src/semver/version.py`、`tests/test_index.py` 及相关 changelog/索引文档范围内。

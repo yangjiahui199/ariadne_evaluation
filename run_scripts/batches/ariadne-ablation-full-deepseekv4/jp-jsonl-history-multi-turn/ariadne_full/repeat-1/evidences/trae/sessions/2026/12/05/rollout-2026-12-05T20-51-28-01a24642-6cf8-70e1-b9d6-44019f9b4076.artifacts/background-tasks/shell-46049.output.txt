@@ -1,0 +1,120 @@
+diff --git a/jp.go b/jp.go
+index c8e284b..8134488 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,18 +1,30 @@
+ package main
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
+ func main() {
++	app := newApp()
++	app.Action = runMainAndExit
++
++	app.Run(os.Args)
++}
++
++// newApp builds the CLI application with all flags. It is shared between main
++// and the tests so flag defaults (such as --on-error=stop) can be asserted.
++func newApp() *cli.App {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+ 	app.Version = version
+@@ -21,8 +33,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,10 +53,17 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records (one JSON document per line) and write one compact JSON result per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "How to handle record-level errors in JSONL mode: stop (default) or skip.",
++		},
+ 	}
+-	app.Action = runMainAndExit
+-
+-	app.Run(os.Args)
++	return app
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -57,7 +76,30 @@ func errMsg(msg string, a ...interface{}) int {
+ 	return 1
+ }
+ 
++// errOut mirrors errMsg but writes to an arbitrary writer so the JSONL and
++// legacy cores can be exercised with injected writers in tests.
++func errOut(w io.Writer, msg string, a ...interface{}) int {
++	fmt.Fprintf(w, msg, a...)
++	fmt.Fprintln(w)
++	return 1
++}
++
++// validateOnError checks the --on-error value and reports an error on errOutput
++// for an invalid value, returning 1 so callers exit without reading or writing
++// anything. Valid values (stop, skip) return 0.
++func validateOnError(onError string, errOutput io.Writer) int {
++	if onError != "stop" && onError != "skip" {
++		return errOut(errOutput, "Invalid --on-error value %q: expected \"stop\" or \"skip\"", onError)
++	}
++	return 0
++}
++
+ func runMain(c *cli.Context) int {
++	// Validate --on-error before reading or writing anything, in both JSONL and
++	// legacy mode. An invalid value must exit 1 without consuming input.
++	if code := validateOnError(c.String("on-error"), os.Stderr); code != 0 {
++		return code
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+@@ -86,47 +128,209 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
+-	var input interface{}
+-	var jsonParser *json.Decoder
++	var input io.Reader
+ 	if c.String("filename") != "" {
+ 		f, err := os.Open(c.String("filename"))
+ 		if err != nil {
+ 			return errMsg("Error opening input file: %s", err)
+ 		}
+-		jsonParser = json.NewDecoder(f)
+-
++		defer f.Close()
++		input = f
+ 	} else {
+-		jsonParser = json.NewDecoder(os.Stdin)
++		input = os.Stdin
+ 	}
+-	if err := jsonParser.Decode(&input); err != nil {

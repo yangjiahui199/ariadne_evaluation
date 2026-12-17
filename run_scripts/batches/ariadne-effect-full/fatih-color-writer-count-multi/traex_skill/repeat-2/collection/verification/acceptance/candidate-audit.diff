@@ -1,0 +1,232 @@
+--- baseline/color.go
++++ candidate-audit/color.go
+@@ -248,13 +248,40 @@
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned byte count matches what w actually received. When colors are
++// enabled it includes the ANSI prefix and reset sequence, for example
++// c.Fprint(w, "hi") with a red color reports the length of
++// "\x1b[31mhi\x1b[0m". When colors are disabled it counts only the formatted
++// operands, so the same call reports 2. If writing the prefix, the operands or
++// the reset sequence fails, the first error is returned together with the
++// bytes written up to and including that partial write, and no further
++// segments are written.
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprint(w, a...)
++	if c.isNoColorSet() {
++		return fmt.Fprint(w, a...)
++	}
++
++	// Write the ANSI prefix, the formatted operands and the reset sequence,
++	// accumulating the bytes that actually reach w so the returned count
++	// matches what the caller's Writer received.
++	n, err = fmt.Fprint(w, c.format())
++	if err != nil {
++		return n, err
++	}
++
++	body, err := fmt.Fprint(w, a...)
++	n += body
++	if err != nil {
++		return n, err
++	}
++
++	reset, err := fmt.Fprintf(w, "%s[%dm", escape, Reset)
++	n += reset
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +298,39 @@
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned byte count matches what w actually received. When colors are
++// enabled it includes the ANSI prefix and reset sequence around the formatted
++// output; when colors are disabled it counts only the formatted output. The
++// count is measured in bytes, not characters, so multi-byte UTF-8 content is
++// counted correctly. If writing the prefix, the formatted output or the reset
++// sequence fails, the first error is returned together with the bytes written
++// up to and including that partial write, and no further segments are written.
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprintf(w, format, a...)
++	if c.isNoColorSet() {
++		return fmt.Fprintf(w, format, a...)
++	}
++
++	// Write the ANSI prefix, the formatted operands and the reset sequence,
++	// accumulating the bytes that actually reach w so the returned count
++	// matches what the caller's Writer received.
++	n, err = fmt.Fprint(w, c.format())
++	if err != nil {
++		return n, err
++	}
++
++	body, err := fmt.Fprintf(w, format, a...)
++	n += body
++	if err != nil {
++		return n, err
++	}
++
++	reset, err := fmt.Fprintf(w, "%s[%dm", escape, Reset)
++	n += reset
++	return n, err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+--- baseline/color_test.go
++++ candidate-audit/color_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,130 @@
+ 	}
+ }
+ 
++// errWriter fails on its failOn-th Write call with the configured error,
++// reporting a partial write of one byte for the failing call.
++type errWriter struct {
++	calls   int
++	failOn  int
++	written int
++	err     error
++}
++
++func (w *errWriter) Write(p []byte) (int, error) {
++	w.calls++
++	if w.calls == w.failOn {
++		w.written++
++		return 1, w.err
++	}
++	w.written += len(p)
++	return len(p), nil
++}
++
++func TestColor_FprintFprintf_WriteError(t *testing.T) {
++	c := New(FgRed)
++	c.EnableColor()
++
++	sentinel := errors.New("writer stopped")
++
++	for _, tc := range []struct {
++		name string
++		call func(w io.Writer) (int, error)
++	}{
++		{"Fprint", func(w io.Writer) (int, error) { return c.Fprint(w, "data") }},
++		{"Fprintf", func(w io.Writer) (int, error) { return c.Fprintf(w, "%s", "data") }},
++	} {
++		for phase := 1; phase <= 3; phase++ {
++			w := &errWriter{failOn: phase, err: sentinel}
++			n, err := tc.call(w)
++
++			if err != sentinel {
++				t.Errorf("%s phase %d: err = %v, want %v", tc.name, phase, err, sentinel)
++			}
++			if n != w.written {
++				t.Errorf("%s phase %d: n = %d, want %d bytes actually written", tc.name, phase, n, w.written)
++			}
++			if w.calls != phase {
++				t.Errorf("%s phase %d: writes = %d, want %d (must stop on first error)", tc.name, phase, w.calls, phase)
++			}
++		}
++	}
++}
++
++func TestColor_FprintFprintf_Bytes(t *testing.T) {
++	// The reset sequence written after the body, matching UnsetWriter.
++	const reset = "\x1b[0m"
++
++	tests := []struct {
++		name    string
++		disable bool
++		body    string
++		call    func(w io.Writer, c *Color) (int, error)
++	}{
++		{
++			name: "Fprint color enabled",
++			body: "雪",
++			call: func(w io.Writer, c *Color) (int, error) {
++				return c.Fprint(w, "雪")
++			},
++		},
++		{
++			name: "Fprintf color enabled",
++			body: "水=03",
++			call: func(w io.Writer, c *Color) (int, error) {
++				return c.Fprintf(w, "%s=%02d", "水", 3)
++			},
++		},
++		{
++			name:    "Fprint color disabled",
++			disable: true,
++			body:    "雪",
++			call: func(w io.Writer, c *Color) (int, error) {
++				return c.Fprint(w, "雪")
++			},
++		},
++		{
++			name:    "Fprintf color disabled",
++			disable: true,
++			body:    "水=03",
++			call: func(w io.Writer, c *Color) (int, error) {
++				return c.Fprintf(w, "%s=%02d", "水", 3)
++			},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgCyan)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			want := tt.body
++			if !tt.disable {
++				want = c.format() + tt.body + reset
++			}
++
++			var b bytes.Buffer
++			n, err := tt.call(&b, c)
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if got := b.String(); got != want {
++				t.Errorf("output = %q, want %q", got, want)
++			}
++			if n != b.Len() {
++				t.Errorf("n = %d, want %d (bytes actually received by writer)", n, b.Len())
++			}
++			if n != len(want) {
++				t.Errorf("n = %d, want %d", n, len(want))
++			}
++		})
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

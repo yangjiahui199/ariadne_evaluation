@@ -1,0 +1,143 @@
+--- baseline/CHANGELOG.md
++++ delivery/CHANGELOG.md
+@@ -94,6 +94,7 @@
+ - Fixed [`fileutils.FilePerms`][fileutils.FilePerms] attribute assignment never clearing old bits, so revoking permissions left them set in the integer value ([#518](https://github.com/mahmoud/boltons/pull/518))
+ - Fixed [`fileutils.iter_find_files`][fileutils.iter_find_files] miscounting `max_depth` when *directory* has a trailing separator ([#485](https://github.com/mahmoud/boltons/pull/485))
+ - Fixed [`fileutils.AtomicSaver`][fileutils.AtomicSaver] leaving the part file open and on disk when flush, fsync, or close fails ([#539](https://github.com/mahmoud/boltons/pull/539))
++- Fixed [`fileutils.rotate_file`][fileutils.rotate_file] deleting the just-produced oldest generation on rotation, leaving only `keep - 1` backups (or none when `keep=1`); rotation now keeps the full `keep` generations by replacing the oldest retained backup and leaves files beyond `keep` untouched
+ - Fixed [`pathutils.shrinkuser`][pathutils.shrinkuser] not shrinking paths when the home directory is the filesystem root ([#504](https://github.com/mahmoud/boltons/pull/504))
+ - Fixed [`namedutils.namedtuple`][namedutils.namedtuple] and [`namedutils.namedlist`][namedutils.namedlist] accepting alphanumeric names that are not valid identifiers (e.g. `value²`), which raised `SyntaxError` instead of `ValueError` and defeated `rename=True` ([#573](https://github.com/mahmoud/boltons/pull/573))
+ - Fixed the sdist omitting the `docs/` directory ([#557](https://github.com/mahmoud/boltons/pull/557))
+--- baseline/boltons/fileutils.py
++++ delivery/boltons/fileutils.py
+@@ -696,8 +696,11 @@
+ 
+ def rotate_file(filename, *, keep: int = 5):
+     """
+-    If *filename.ext* exists, it will be moved to *filename.1.ext*, 
+-    with all conflicting filenames being moved up by one, dropping any files beyond *keep*.
++    If *filename.ext* exists, it will be moved to *filename.1.ext*,
++    with all existing generations being shifted up by one. The oldest
++    generation within the retention window is replaced by the newly
++    shifted-in backup rather than being deleted, and files beyond
++    *keep* are left untouched.
+ 
+     After rotation, *filename* will be available for creation as a new file.
+ 
+@@ -724,7 +727,4 @@
+             continue
+         os.rename(orig_name, kept_name)
+ 
+-    if os.path.exists(kept_names[-1]):
+-        os.remove(kept_names[-1])
+-
+     return
+--- baseline/tests/test_fileutils.py
++++ delivery/tests/test_fileutils.py
+@@ -1,6 +1,7 @@
+ import os.path
+ import pathlib
+ 
++import pytest
+ 
+ 
+ from boltons import fileutils
+@@ -149,11 +150,9 @@
+     fileutils.rotate_file(file_path, keep=5)
+     assert not file_path.exists()
+ 
+-    for i in range(1, 5):
++    for i in range(1, 6):
+         cur_path = tmp_path / f'test_file.{i}.txt'
+         assert cur_path.read_text() == f'test content {i-1}'
+-
+-    assert not (tmp_path / 'test_file.5.txt').exists()
+ 
+ def test_rotate_file_full_rotation_no_ext(tmp_path):
+     file_path = tmp_path / 'test_file'
+@@ -166,9 +165,82 @@
+     fileutils.rotate_file(file_path, keep=5)
+     assert not file_path.exists()
+ 
+-    for i in range(1, 5):
++    for i in range(1, 6):
+         cur_path = tmp_path / f'test_file.{i}'
+         assert cur_path.read_text() == f'test content {i-1}'
+ 
+-    assert not (tmp_path / 'test_file.5').exists()
+-
++def test_rotate_file_replaces_oldest_generation(tmp_path):
++    file_path = tmp_path / 'test_file.txt'
++    file_path.write_text('test content 0')
++    for i in range(1, 6):
++        cur_path = tmp_path / f'test_file.{i}.txt'
++        cur_path.write_text(f'test content {i}')
++        assert cur_path.exists()
++
++    fileutils.rotate_file(file_path, keep=5)
++    assert not file_path.exists()
++
++    for i in range(1, 6):
++        cur_path = tmp_path / f'test_file.{i}.txt'
++        assert cur_path.read_text() == f'test content {i-1}'
++
++def test_rotate_file_does_not_clean_beyond_keep(tmp_path):
++    file_path = tmp_path / 'test_file.txt'
++    file_path.write_text('test content 0')
++    for i in range(1, 4):
++        cur_path = tmp_path / f'test_file.{i}.txt'
++        cur_path.write_text(f'test content {i}')
++        assert cur_path.exists()
++
++    fileutils.rotate_file(file_path, keep=2)
++    assert not file_path.exists()
++    assert (tmp_path / 'test_file.1.txt').read_text() == 'test content 0'
++    assert (tmp_path / 'test_file.2.txt').read_text() == 'test content 1'
++    # Files beyond the retention window are left untouched.
++    assert (tmp_path / 'test_file.3.txt').read_text() == 'test content 3'
++
++def test_rotate_file_sparse_backups(tmp_path):
++    file_path = tmp_path / 'test_file.txt'
++    file_path.write_text('test content 0')
++    (tmp_path / 'test_file.1.txt').write_text('test content 1')
++    # .2 is intentionally absent
++    (tmp_path / 'test_file.3.txt').write_text('test content 3')
++
++    fileutils.rotate_file(file_path, keep=5)
++    assert not file_path.exists()
++    assert (tmp_path / 'test_file.1.txt').read_text() == 'test content 0'
++    assert (tmp_path / 'test_file.2.txt').read_text() == 'test content 1'
++    assert not (tmp_path / 'test_file.3.txt').exists()
++    assert (tmp_path / 'test_file.4.txt').read_text() == 'test content 3'
++
++def test_rotate_file_keep_one_repeated(tmp_path):
++    file_path = tmp_path / 'test_file.txt'
++    for i in range(3):
++        file_path.write_text(f'test content {i}')
++        fileutils.rotate_file(file_path, keep=1)
++        assert not file_path.exists()
++        assert (tmp_path / 'test_file.1.txt').read_text() == f'test content {i}'
++
++def test_rotate_file_keep_one_no_ext(tmp_path):
++    file_path = tmp_path / 'test_file'
++    file_path.write_text('test content 0')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'test_file.1').read_text() == 'test content 0'
++
++    file_path.write_text('test content 1')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'test_file.1').read_text() == 'test content 1'
++
++def test_rotate_file_keep_zero_raises_and_unchanged(tmp_path):
++    file_path = tmp_path / 'test_file.txt'
++    file_path.write_text('test content 0')
++    (tmp_path / 'test_file.1.txt').write_text('test content 1')
++
++    with pytest.raises(ValueError):
++        fileutils.rotate_file(file_path, keep=0)
++
++    assert file_path.read_text() == 'test content 0'
++    assert (tmp_path / 'test_file.1.txt').read_text() == 'test content 1'
++

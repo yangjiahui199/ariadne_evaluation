@@ -1,0 +1,269 @@
+--- baseline/color_test.go
++++ compatibility/color_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,258 @@
+ 	}
+ }
+ 
++func TestColor_Fprint_ByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		body    string
++		wantN   int
++		want    string
++	}{
++		{
++			name:  "counts prefix and reset when color is enabled",
++			body:  "foo",
++			wantN: len("\x1b[31mfoo\x1b[0m"),
++			want:  "\x1b[31mfoo\x1b[0m",
++		},
++		{
++			name:    "counts body only when color is disabled",
++			disable: true,
++			body:    "foo",
++			wantN:   len("foo"),
++			want:    "foo",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprint(&buf, tt.body)
++			if err != nil {
++				t.Fatalf("Fprint() error = %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.want {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_ByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		format  string
++		args    []interface{}
++	}{
++		{
++			name:   "counts prefix and reset when color is enabled",
++			format: "%s: %d / %.2f",
++			args:   []interface{}{"héllo", 42, 3.14159},
++		},
++		{
++			name:    "counts body only when color is disabled",
++			disable: true,
++			format:  "%s: %d / %.2f",
++			args:    []interface{}{"héllo", 42, 3.14159},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			body := fmt.Sprintf(tt.format, tt.args...)
++			want := body
++			if !tt.disable {
++				want = "\x1b[31m" + body + "\x1b[0m"
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprintf(&buf, tt.format, tt.args...)
++			if err != nil {
++				t.Fatalf("Fprintf() error = %v", err)
++			}
++			if n != len(want) {
++				t.Errorf("Fprintf() n = %d, want %d", n, len(want))
++			}
++			if got := buf.String(); got != want {
++				t.Errorf("Fprintf() wrote %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++// errorWriter writes full buffers until the configured failing call, on which
++// it accepts only a partial buffer before returning an error. It records the
++// number of Write calls and the bytes it accepted.
++type errorWriter struct {
++	failOn   int // 1-based Write call index that fails; 0 means never fail
++	partialN int // bytes accepted by the failing call
++	err      error
++
++	writes int
++	buf    bytes.Buffer
++}
++
++func (w *errorWriter) Write(p []byte) (int, error) {
++	w.writes++
++	if w.failOn == w.writes {
++		if w.partialN > len(p) {
++			w.partialN = len(p)
++		}
++		w.buf.Write(p[:w.partialN])
++		return w.partialN, w.err
++	}
++	w.buf.Write(p)
++	return len(p), nil
++}
++
++var errTestWrite = errors.New("test write error")
++
++func TestColor_Fprint_PropagatesFirstError(t *testing.T) {
++	const (
++		prefix = "\x1b[31m"
++		body   = "foo"
++		reset  = "\x1b[0m"
++	)
++
++	tests := []struct {
++		name       string
++		failOn     int
++		partialN   int
++		wantN      int
++		wantWrites int
++		wantOut    string
++	}{
++		{
++			name:       "prefix error stops before body and reset",
++			failOn:     1,
++			partialN:   2,
++			wantN:      2,
++			wantWrites: 1,
++			wantOut:    prefix[:2],
++		},
++		{
++			name:       "body error stops before reset",
++			failOn:     2,
++			partialN:   1,
++			wantN:      len(prefix) + 1,
++			wantWrites: 2,
++			wantOut:    prefix + body[:1],
++		},
++		{
++			name:       "reset error returns accumulated bytes",
++			failOn:     3,
++			partialN:   2,
++			wantN:      len(prefix) + len(body) + 2,
++			wantWrites: 3,
++			wantOut:    prefix + body + reset[:2],
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ew := &errorWriter{failOn: tt.failOn, partialN: tt.partialN, err: errTestWrite}
++			c := New(FgRed)
++			c.EnableColor()
++
++			n, err := c.Fprint(ew, body)
++			if !errors.Is(err, errTestWrite) {
++				t.Fatalf("Fprint() error = %v, want %v", err, errTestWrite)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if ew.writes != tt.wantWrites {
++				t.Errorf("Write calls = %d, want %d", ew.writes, tt.wantWrites)
++			}
++			if got := ew.buf.String(); got != tt.wantOut {
++				t.Errorf("wrote %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_PropagatesFirstError(t *testing.T) {
++	const (
++		prefix = "\x1b[31m"
++		reset  = "\x1b[0m"
++	)
++	body := fmt.Sprintf("%s %d", "héllo", 42)
++
++	tests := []struct {
++		name       string
++		failOn     int
++		partialN   int
++		wantN      int
++		wantWrites int
++		wantOut    string
++	}{
++		{
++			name:       "prefix error stops before body and reset",
++			failOn:     1,
++			partialN:   2,
++			wantN:      2,
++			wantWrites: 1,
++			wantOut:    prefix[:2],
++		},
++		{
++			name:       "body error stops before reset",
++			failOn:     2,
++			partialN:   2,
++			wantN:      len(prefix) + 2,
++			wantWrites: 2,
++			wantOut:    prefix + body[:2],
++		},
++		{
++			name:       "reset error returns accumulated bytes",
++			failOn:     3,
++			partialN:   2,
++			wantN:      len(prefix) + len(body) + 2,
++			wantWrites: 3,
++			wantOut:    prefix + body + reset[:2],
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ew := &errorWriter{failOn: tt.failOn, partialN: tt.partialN, err: errTestWrite}
++			c := New(FgRed)
++			c.EnableColor()
++
++			n, err := c.Fprintf(ew, "%s %d", "héllo", 42)
++			if !errors.Is(err, errTestWrite) {
++				t.Fatalf("Fprintf() error = %v, want %v", err, errTestWrite)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if ew.writes != tt.wantWrites {
++				t.Errorf("Write calls = %d, want %d", ew.writes, tt.wantWrites)
++			}
++			if got := ew.buf.String(); got != tt.wantOut {
++				t.Errorf("wrote %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

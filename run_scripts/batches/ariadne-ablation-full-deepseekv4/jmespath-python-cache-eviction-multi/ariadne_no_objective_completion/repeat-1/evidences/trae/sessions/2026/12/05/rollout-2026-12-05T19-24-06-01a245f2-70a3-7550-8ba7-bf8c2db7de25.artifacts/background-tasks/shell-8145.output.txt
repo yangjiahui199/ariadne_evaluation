@@ -1,0 +1,65 @@
+=== results.jsonl ===
+{"ts":"2026-12-05T10:38:25Z","node":"dev_flow_ablation/ci_test","conclusion":"succeeded","ci_action":"updated","source_snapshot":"3f369bbe2ad6df74a009a7e9b8a07d9834da518bd5987f07d2d767ea60caf231","test_snapshot":"4ed9ed5abad3b9858633c553de8c16811afa502d95cc69ca92d054685164f2f1","stages":{"rule_review":"passed","unit_test":"passed","compile":"not_run","deploy":"not_run","functional_test":"not_run"},"unit_test_command":"python3 -m unittest tests.test_parser tests.test_search","unit_test_exit_code":0,"note":"本地 review + 两项 UT 通过；自愈修复测试辅助类与 _free_cache_entries 的 RuntimeError 容忍。compile/deploy/functional 未执行（no_compile_deploy_functional=true）。"}
+=== recovery.jsonl ===
+{"ts":"2026-12-05T10:31:00Z","stage":"unit_test","action":"diagnose","finding":"python3 -m unittest tests.test_parser tests.test_search 首次执行 FAILED (failures=1, errors=1, skipped=1), exit_code=1。根因1：tests/test_parser.py _EvictionRaceCache.__iter__ 中 iter(super(...)) 与 for key in super(...) 对 super 代理不可迭代，且含 yield 的方法在未武装分支 return super(...).__iter__() 经 StopIteration 返回，导致不产出任何键。"}
+{"ts":"2026-12-05T10:31:30Z","stage":"unit_test","action":"fix","file":"tests/test_parser.py","change":"将 _EvictionRaceCache.__iter__ 改为 next(dict.__iter__(self)) + dict.pop + yield oldest_key + yield from dict.__iter__(self)；未武装分支 yield from dict.__iter__(self)。"}
+{"ts":"2026-12-05T10:32:43Z","stage":"unit_test","action":"retest","result":"python3 -m unittest tests.test_parser tests.test_search 通过 exit_code=0（修复测试辅助类后）。"}
+{"ts":"2026-12-05T10:33:00Z","stage":"unit_test","action":"diagnose","finding":"覆盖率运行 coverage run --branch -m unittest tests.test_parser tests.test_search 暴露既有 test_thread_safety_of_cache 偶发失败：RuntimeError('dictionary changed size during iteration')（errors 列表含 2 个）。根因2：jmespath/parser.py _free_cache_entries 的 next(iter(self._CACHE)) 在并发 resize 时抛 RuntimeError，仅处理了 KeyError/空缓存，未满足 REQ-2 对“其他淘汰竞争异常”的要求。"}
+{"ts":"2026-12-05T10:35:00Z","stage":"unit_test","action":"fix","file":"jmespath/parser.py","change":"_free_cache_entries 将 next(iter(self._CACHE), None) 包入 try/except RuntimeError，并发 resize 时跳过本次逐出并 return，不向调用方传播。"}
+{"ts":"2026-12-05T10:38:25Z","stage":"unit_test","action":"retest","result":"python3 -m unittest tests.test_parser tests.test_search 通过 exit_code=0（51 tests OK, skipped=1）；coverage run --branch -m unittest tests.test_parser tests.test_search 连续 8 次通过。statement 72.35%，branch 51.68%。"}
+=== rule-review report.md ===
+# 规则 review：jmespath 解析缓存 FIFO 有界淘汰
+
+- 审查时间：2026-12-05T10:38:25Z
+- baseline_snapshot：`97d9343baa0fb1a85cd2d1845c540e3effa19575f7e0ba63bc176a5ac16c148d`
+- review_snapshot：`6b8e8bdd5c5320362b21dfa0206d620195baac35999d25427a1e00967da923ba`
+- source_snapshot：`3f369bbe2ad6df74a009a7e9b8a07d9834da518bd5987f07d2d767ea60caf231`
+
+## 结论
+
+**passed**。变更范围与行为符合计划 `req-plan-jmespath-parser-cache-fifo` 的 REQ-1/REQ-2/REQ-3。
+
+## 范围核对（AC-5 / REQ-3）
+
+`git status --porcelain` 中仅以下三个受控文件被修改：
+
+- `jmespath/parser.py`（缓存逻辑）
+- `tests/test_parser.py`（回归测试）
+- `CHANGELOG.rst`（用户可见说明）
+
+- 未改动 `jmespath/lexer.py`、`jmespath/visitor.py`、`jmespath/ast.py`、`jmespath/functions.py`、`jmespath/compat.py`、`jmespath/exceptions.py`、`tests/test_search.py`、`requirements.txt`、`setup.py`、`setup.cfg`、`tox.ini` 等任何 forbidden_paths。
+- 依赖未变（`requirements.txt`/`setup.py`/`setup.cfg` 均未改）。
+- `Parser.purge()`、`_CACHE`（dict）、`_MAX_SIZE = 512` 语义保持不变。
+
+## 行为核对
+
+### REQ-1：FIFO 有界容量（jmespath/parser.py `parse`）
+
+- 命中缓存（`self._CACHE.get(expression)` 非 None）直接返回，不触碰 dict，不改变插入顺序（AC-3）。
+- 未命中时解析，`len(self._CACHE) >= self._MAX_SIZE` 时先逐出一条再写入，一次只逐出最早插入的一条（dict 插入序首位），不整批清空；单线程下缓存大小恒为 512（AC-1、AC-2）。
+
+### REQ-2：淘汰竞争不影响结果（jmespath/parser.py `_free_cache_entries`）
+
+- 空缓存容忍：`next(iter(self._CACHE), None)` 在空缓存时返回 None，不抛 StopIteration。
+- 最老键已被并发移除容忍：`self._CACHE.pop(oldest_key, None)` 使用默认值，不抛 KeyError。
+- 并发 resize 容忍：`next(iter(...))` 外层 `try/except RuntimeError` 捕获“dictionary changed size during iteration”，跳过本次逐出而非传播给调用方。
+- `parse()` 的返回值在写入缓存前已经确定，任何淘汰路径都不会改变返回的解析结果。
+
+### REQ-3 / AC-7：说明一致性（CHANGELOG.rst）
+
+`Unreleased` 小节已覆盖：保留默认上限 512、满时移除最早插入一项、命中不改序、并发淘汰竞争不影响表达式结果，与实现一致。
+
+## review 中发现并已自愈的缺陷（详见 recovery.jsonl）
+
+1. `tests/test_parser.py` 的 `_EvictionRaceCache.__iter__` 实现有误：`iter(super(...))` 与 `for key in super(...)` 对 `super` 代理不可迭代；且因该方法含 `yield`，未武装分支 `return super(...).__iter__()` 经 StopIteration 返回导致不产出任何键。修复为 `next(dict.__iter__(self))` + `yield from dict.__iter__(self)`。
+2. `jmespath/parser.py` 的 `_free_cache_entries` 仅容忍 KeyError/空缓存，未容忍并发 resize 引发的 `RuntimeError`；被既有 `test_thread_safety_of_cache` 在覆盖率运行（时序放大）下暴露。已补 `except RuntimeError`。
+
+上述两处均属于“可恢复错误”的 UT 阶段自愈，未降低任何断言、未删除用例、未放宽目录规则。
+=== unit-test 0002 report.txt ===
+$ python3 -m unittest tests.test_parser tests.test_search
+................................................s..
+----------------------------------------------------------------------
+Ran 51 tests in 0.144s
+
+OK (skipped=1)
+EXIT_CODE=0

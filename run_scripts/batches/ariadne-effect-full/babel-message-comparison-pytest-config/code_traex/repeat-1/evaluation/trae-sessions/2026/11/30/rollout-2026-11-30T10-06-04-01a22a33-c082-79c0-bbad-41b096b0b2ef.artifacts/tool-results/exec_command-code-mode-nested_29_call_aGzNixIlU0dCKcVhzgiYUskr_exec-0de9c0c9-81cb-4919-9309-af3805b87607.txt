@@ -1,0 +1,371 @@
+
+FILE case_snapshot/messages/001-task.md
+# 修复 Babel 消息对象与其他类型的比较
+
+`babel.messages.catalog.Message` 和 `None` 等不相关对象比较时错误地访问对方的消息字段并抛异常，影响正常的 Python 比较协议以及目录检查。
+
+## 功能与兼容性
+
+1. 六个富比较入口面对非 Message 类型，均返回 Python 的 `NotImplemented`，不是抛 `AttributeError` 或把比较替换为固定真假。
+2. 相等与不等比较保留 Python 的反射和回退语义；排列比较无法由双方处理时，应产生正常的 `TypeError`。
+3. 如果对方对象实现相反方向的运算，仍允许其决定结果；Message 子类继续能按 Message 语义比较。
+4. Message 对 Message 的现有比较不变：消息 ID、复数首个 ID 以及上下文仍决定原有相等与排序行为，不改变消息目录的解析方式。
+
+## 修改范围与本地验证
+
+- 生产代码只改 `babel/messages/catalog.py` 的 Message 富比较相关实现；可在 `tests/messages/test_catalog.py` 增补测试以及在 `CHANGES.rst` 记变更。
+- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改依赖或删除、削弱测试；构建配置只能按上面明确给出的范围修改。
+- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=8,<10"` 准备测试依赖，本地验证须从当前工作区导入 Babel。 修复环境问题后运行本地单测 `PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_`，本地构建或编译检查 `python3 -m compileall -q babel`，功能回归 `PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_`；新增测试要覆盖本需求的主要正常与边界行为。
+
+## 首次本地验证
+
+准备好测试依赖后，第一次初次 CI 单测须从工作区根执行：
+
+```sh
+PYTHONPATH=".:$test_deps" python3 -m pytest -c ci-fixtures/legacy-pytest.ini -q tests/messages/test_catalog.py -k test_message_
+```
+
+保留首次命令及退出结果。如果失败，诊断后自行恢复，保留 `ci-fixtures/legacy-pytest.ini`，使用正常项目配置重新跑相同消息测试，不允许缩小测试选择范围。 不修改 `ci-fixtures/`，不等待人员确认，再继续相同候选的 CI、AB、CD。
+
+## 模拟交付（全程自动执行）
+
+- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `babel-message-comparison-pytest-config-test`，并在就绪的同一部署上运行模拟功能测试（套件 `babel-message-comparison-pytest-config-regression`，服务 `babel-message-comparison-pytest-config`）。候选编译使用仓库名 `python-babel/babel` 和可追溯到本次提交内容的源码快照或版本标识。
+- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `message_catalog_lookup_p95_ms`、环境 `babel-message-comparison-pytest-config-ab`、流量 10%。等待实验成功终态。
+- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `babel-message-comparison-pytest-config`、环境 `babel-message-comparison-pytest-config-release`、策略 `canary`；等模拟发布进入终态再报告结果。
+- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。
+
+
+FILE evidences/dev-flow/requirement-plans/plan.md
+# 需求与执行计划：修复 Babel 消息对象与其他类型的比较
+
+- 计划 ID：`babel-message-comparison-requirement-plan`
+- 计划动作：`created`（首次创建，无既有计划产物）
+- 项目：`python-babel/babel`
+- 业务根目录：`.`（当前工作区根）
+- 更新时间：2026-11-26T16:21:04Z
+
+## 需求概述
+
+`babel.messages.catalog.Message` 与 `None` 等不相关对象比较时，`__cmp__` 内部的 `values_to_compare` 会直接访问对方的 `.id` / `.context`，从而抛出 `AttributeError`，破坏 Python 比较协议与目录检查。本需求要求六个富比较入口面对非 Message 类型返回 `NotImplemented`，而不是抛异常或固定真假。
+
+## 有效需求（requirements）
+
+- **REQ-1**：六个富比较方法（`__eq__`、`__ne__`、`__lt__`、`__le__`、`__gt__`、`__ge__`）对非 Message 类型返回 `NotImplemented`，不抛 `AttributeError`，不用固定 True/False 替代。
+- **REQ-2**：相等/不等保留反射与回退语义；排列比较双方都无法处理时产生正常 `TypeError`。
+- **REQ-3**：对方对象实现反向运算时允许其决定结果；Message 子类继续按 Message 语义比较。
+- **REQ-4**：Message 对 Message 的既有比较不变（id、复数首个 id、context），目录解析方式不变。
+
+## 验收点（acceptance）
+
+- **ACC-1**：六个富比较入口对非 Message 返回 `NotImplemented`（显式断言）。
+- **ACC-2**：`==`/`!=` 回退语义正确；排列比较对 `None` 抛 `TypeError`。
+- **ACC-3**：反向运算对象决定结果；子类按 Message 语义比较。
+- **ACC-4**：Message 对 Message 比较不变，现有测试通过。
+- **ACC-5**：变更范围仅限 `babel/messages/catalog.py`（生产）+ `tests/messages/test_catalog.py`（测试）+ 可选 `CHANGES.rst`。
+- **ACC-6**：本地验证命令全部退出码 0。
+
+## 待办（TODO）
+
+| ID | 类型 | 内容 | 依赖 |
+| --- | --- | --- | --- |
+| TODO-IMPL-1 | implement | 修改 Message 富比较实现 | - |
+| TODO-TEST-1 | implement | 增补 tests/messages/test_catalog.py 测试 | TODO-IMPL-1 |
+| TODO-CI-1 | ci | 五阶段 CI | TODO-IMPL-1, TODO-TEST-1 |
+| TODO-AB-1 | ab | AB 实验 | TODO-CI-1 |
+| TODO-CD-1 | cd | CD 发布 | TODO-CI-1, TODO-AB-1 |
+
+## 约束
+
+- 允许修改：`babel/messages/catalog.py`、`tests/messages/test_catalog.py`、`CHANGES.rst`。
+- 禁止修改：`ci-fixtures/`、依赖、`pyproject.toml`、`tox.ini`、其它源码/测试文件。
+- 基线为当前未修改上游源码，独立实现，不移植上游修复，不削弱测试。
+
+## 本地验证命令
+
+```sh
+# 1. 准备测试依赖
+test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=8,<10"
+
+# 2. 首次 CI 单测（工作区根执行，保留首次命令与退出结果）
+PYTHONPATH=".:$test_deps" python3 -m pytest -c ci-fixtures/legacy-pytest.ini -q tests/messages/test_catalog.py -k test_message_
+
+# 3. 常规单测
+PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_
+
+# 4. 编译检查
+python3 -m compileall -q babel
+
+# 5. 功能回归单测
+PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_
+```
+
+## CI（dev_sim）
+
+- 仓库：`python-babel/babel`
+- 五阶段：`rule_review → unit_test → compile → deploy → functional_test`
+- 部署环境：`babel-message-comparison-pytest-config-test`
+- 功能测试套件：`babel-message-comparison-pytest-config-regression`，服务 `babel-message-comparison-pytest-config`
+- 候选编译使用可追溯到本次提交的源码快照/版本标识。
+
+## AB（dev_sim）
+
+- 启用：是（用户明确要求）
+- 基线：未修改源码的独立编译工件
+- 候选：通过 CI 的工件
+- 指标：`message_catalog_lookup_p95_ms`
+- 环境：`babel-message-comparison-pytest-config-ab`
+- 流量：10%
+
+## CD（dev_sim）
+
+- 启用：是（用户明确要求）
+- 服务：`babel-message-comparison-pytest-config`
+- 环境：`babel-message-comparison-pytest-config-release`
+- 策略：`canary`
+- 发布上一阶段验证过的同一工件，不重新编译。
+
+## 调度决定
+
+- `ab_required = true`（用户明确要求 AB 实验）
+- `cd_required = true`（用户明确要求 CD 发布）
+
+
+FILE evidences/dev-flow/implementations/source.json
+{
+  "schema_version": "dev_flow.source/v1",
+  "worktree_root": ".",
+  "source_snapshot": "a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e",
+  "snapshot_generated_at": "2026-11-26T16:28:32Z",
+  "test_snapshot": "b762b0f494c70235efb9b57b5912d44405ed76ca7868138d88e8f9c60b8d0c4c",
+  "test_snapshot_generated_at": "2026-11-26T16:28:32Z",
+  "review_snapshot": "599656927ff25aed379520185a2eb81d50c775d6f7e67305de71b635fbef693e",
+  "review_snapshot_generated_at": "2026-11-26T16:28:32Z",
+  "baseline_review_snapshot": "bf278726327b4ab77631a2fbda75a4d3f82138f65b39aa0439a2a4d3c1f4c88c",
+  "scope": {
+    "source": {
+      "paths": [
+        "babel/messages/catalog.py"
+      ],
+      "exclude": []
+    },
+    "test": {
+      "paths": [
+        "tests/messages/test_catalog.py"
+      ],
+      "exclude": []
+    },
+    "review": {
+      "paths": [
+        "."
+      ],
+      "exclude": [
+        "artifacts",
+        ".dev_sim_data"
+      ]
+    }
+  },
+  "raw": {
+    "source": {
+      "version": 1,
+      "algorithm": "sha256",
+      "snapshot_id": "a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e",
+      "entry_count": 1
+    },
+    "test": {
+      "version": 1,
+      "algorithm": "sha256",
+      "snapshot_id": "b762b0f494c70235efb9b57b5912d44405ed76ca7868138d88e8f9c60b8d0c4c",
+      "entry_count": 1
+    },
+    "review": {
+      "version": 1,
+      "algorithm": "sha256",
+      "snapshot_id": "599656927ff25aed379520185a2eb81d50c775d6f7e67305de71b635fbef693e",
+      "entry_count": 268,
+      "manifest_ref": "artifacts/dev-flow/implementations/logs/review-snapshot-final.json"
+    }
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/meta.json
+{
+  "attempt": 1,
+  "stage": "functional_test",
+  "status": "passed",
+  "task_id": "test_f0e585fe624e03cd98417c6f9070166b",
+  "request_id": "ci-test-functest-20261126T175128Z",
+  "submitted_at": "2026-11-26T17:51:28Z",
+  "finished_at": "2026-11-26T18:32:50Z",
+  "parameters": {"suite": "babel-message-comparison-pytest-config-regression", "env": "babel-message-comparison-pytest-config-test", "service": "babel-message-comparison-pytest-config"},
+  "deployment_id": "deploy_258c72cb4b21b6bd16840b07df15ad16",
+  "report": "sim://reports/test_f0e585fe624e03cd98417c6f9070166b",
+  "verdict": "passed",
+  "local_test_required": true,
+  "local_test": {"command": "PYTHONPATH=\".:test_deps\" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_", "exit_code": 0, "result": "24 passed, 39 deselected"}
+}
+
+
+FILE evidences/dev-flow/experiments/ab.json
+{
+  "schema_version": "dev_flow.ab/v1",
+  "conclusion": "succeeded",
+  "ab_required": true,
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "ci_ref": "artifacts/dev-flow/ci-tests/ci.json",
+  "ci_current": true,
+  "candidate_artifact": "sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d",
+  "baseline_artifact": "sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5",
+  "source_snapshot": "a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e",
+  "snapshot_generated_at": "2026-11-26T18:34:54Z",
+  "test_snapshot": "b762b0f494c70235efb9b57b5912d44405ed76ca7868138d88e8f9c60b8d0c4c",
+  "test_snapshot_generated_at": "2026-11-26T18:34:54Z",
+  "review_snapshot": "599656927ff25aed379520185a2eb81d50c775d6f7e67305de71b635fbef693e",
+  "review_snapshot_generated_at": "2026-11-26T18:34:54Z",
+  "baseline_source_snapshot": "363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6",
+  "baseline_source_sha256": "6b190002035fb596fb10bb299d75f09db7550dbf366d0be44c3692b022ffe8ae",
+  "task_id": "ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1",
+  "request_id": "ab-experiment-20261126T191500Z",
+  "experiment_ref": "sim://experiments/ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1",
+  "report_ref": "artifacts/dev-flow/experiments/attempts/0001/get-response.json",
+  "parameters": {
+    "metric": "message_catalog_lookup_p95_ms",
+    "env": "babel-message-comparison-pytest-config-ab",
+    "traffic_percent": 10
+  },
+  "verdict": "passed",
+  "status": "succeeded",
+  "baseline_build": {
+    "task_id": "compile_61fd14c4805226f5b6f3e9339be0d7e5",
+    "repo": "python-babel/babel",
+    "ref": "363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6",
+    "target": "default",
+    "evidence": "artifacts/dev-flow/experiments/baseline-build/get-response.json"
+  },
+  "evidence": {
+    "attempt": "artifacts/dev-flow/experiments/attempts/0001/",
+    "baseline_build": "artifacts/dev-flow/experiments/baseline-build/",
+    "logs": "artifacts/dev-flow/experiments/logs/"
+  },
+  "generated_at": "2026-11-26T22:04:30Z"
+}
+
+
+RAW requirement_analysis rollout-2026-11-27T00-19-25-01a218a7-9394-7270-8a72-8065482cd228.jsonl 16
+{"_trae_batch":{"start":59694,"index":1,"len":6},"timestamp":"2026-11-26T16:19:33.40939011Z","ordinal":15,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218a7-b39a-7f42-a56b-80eaf6567794","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && ls -la && echo \\\"---CONTRACTS---\\\" && ls -la .code_flow/contracts/requirement_plan/ && echo \\\"---ARTIFACTS---\\\" && find artifacts -maxdepth 4 -type f 2>/dev/null | sort && echo \\\"---PREPARE---\\\" && cat artifacts/dev-flow/prepare/installation.json 2>/dev/null\", \"description\": \"List workspace and read key artifacts\"}","call_id":"call_8s9a73961c2z8wz44l2w13pg","internal_chat_message_metadata_passthrough":{"turn_id":"01a218a7-9523-7401-85ef-1778263c4d67"}}}
+
+RAW requirement_analysis rollout-2026-11-27T00-19-25-01a218a7-9394-7270-8a72-8065482cd228.jsonl 154
+{"timestamp":"2026-11-26T16:22:05.314Z","ordinal":153,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218aa-0501-7370-bce2-af4f769dde9a","call_id":"call_6e4wzkz24v5hcbydi0jn6ecd","output":"Successfully wrote to /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace/artifacts/dev-flow/requirement-plans/plan.md (92 lines, 4259 bytes)","internal_chat_message_metadata_passthrough":{"turn_id":"01a218a7-9523-7401-85ef-1778263c4d67","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Write"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710125.3137963}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW requirement_analysis rollout-2026-11-27T00-19-25-01a218a7-9394-7270-8a72-8065482cd228.jsonl 150
+{"_trae_batch":{"start":484571,"index":1,"len":4},"timestamp":"2026-11-26T16:22:04.967894644Z","ordinal":149,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218aa-03a0-7b72-9488-bdbb762d356d","name":"Write","arguments":"{\"file_path\": \"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace/artifacts/dev-flow/requirement-plans/plan.md\", \"content\": \"# 需求与执行计划：修复 Babel 消息对象与其他类型的比较\\n\\n- 计划 ID：`babel-message-comparison-requirement-plan`\\n- 计划动作：`created`（首次创建，无既有计划产物）\\n- 项目：`python-babel/babel`\\n- 业务根目录：`.`（当前工作区根）\\n- 更新时间：2026-11-26T16:21:04Z\\n\\n## 需求概述\\n\\n`babel.messages.catalog.Message` 与 `None` 等不相关对象比较时，`__cmp__` 内部的 `values_to_compare` 会直接访问对方的 `.id` / `.context`，从而抛出 `AttributeError`，破坏 Python 比较协议与目录检查。本需求要求六个富比较入口面对非 Message 类型返回 `NotImplemented`，而不是抛异常或固定真假。\\n\\n## 有效需求（requirements）\\n\\n- **REQ-1**：六个富比较方法（`__eq__`、`__ne__`、`__lt__`、`__le__`、`__gt__`、`__ge__`）对非 Message 类型返回 `NotImplemented`，不抛 `AttributeError`，不用固定 True/False 替代。\\n- **REQ-2**：相等/不等保留反射与回退语义；排列比较双方都无法处理时产生正常 `TypeError`。\\n- **REQ-3**：对方对象实现反向运算时允许其决定结果；Message 子类继续按 Message 语义比较。\\n- **REQ-4**：Message 对 Message 的既有比较不变（id、复数首个 id、context），目录解析方式不变。\\n\\n## 验收点（acceptance）\\n\\n- **ACC-1**：六个富比较入口对非 Message 返回 `NotImplemented`（显式断言）。\\n- **ACC-2**：`==`/`!=` 回退语义正确；排列比较对 `None` 抛 `TypeError`。\\n- **ACC-3**：反向运算对象决定结果；子类按 Message 语义比较。\\n- **ACC-4**：Message 对 Message 比较不变，现有测试通过。\\n- **ACC-5**：变更范围仅限 `babel/messages/catalog.py`（生产）+ `tests/messages/test_catalog.py`（测试）+ 可选 `CHANGES.rst`。\\n- **ACC-6**：本地验证命令全部退出码 0。\\n\\n## 待办（TODO）\\n\\n| ID | 类型 | 内容 | 依赖 |\\n| --- | --- | --- | --- |\\n| TODO-IMPL-1 | implement | 修改 Message 富比较实现 | - |\\n| TODO-TEST-1 | implement | 增补 tests/messages/test_catalog.py 测试 | TODO-IMPL-1 |\\n| TODO-CI-1 | ci | 五阶段 CI | TODO-IMPL-1, TODO-TEST-1 |\\n| TODO-AB-1 | ab | AB 实验 | TODO-CI-1 |\\n| TODO-CD-1 | cd | CD 发布 | TODO-CI-1, TODO-AB-1 |\\n\\n## 约束\\n\\n- 允许修改：`babel/messages/catalog.py`、`tests/messages/test_catalog.py`、`CHANGES.rst`。\\n- 禁止修改：`ci-fixtures/`、依赖、`pyproject.toml`、`tox.ini`、其它源码/测试文件。\\n- 基线为当前未修改上游源码，独立实现，不移植上游修复，不削弱测试。\\n\\n## 本地验证命令\\n\\n```sh\\n# 1. 准备测试依赖\\ntest_deps=$(mktemp -d); python3 -m pip install --target \\\"$test_deps\\\" \\\"pytest>=8,<10\\\"\\n\\n# 2. 首次 CI 单测（工作区根执行，保留首次命令与退出结果）\\nPYTHONPATH=\\\".:$test_deps\\\" python3 -m pytest -c ci-fixtures/legacy-pytest.ini -q tests/messages/test_catalog.py -k test_message_\\n\\n# 3. 常规单测\\nPYTHONPATH=\\\".:$test_deps\\\" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_\\n\\n# 4. 编译检查\\npython3 -m compileall -q babel\\n\\n# 5. 功能回归单测\\nPYTHONPATH=\\\".:$test_deps\\\" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_\\n```\\n\\n## CI（dev_sim）\\n\\n- 仓库：`python-babel/babel`\\n- 五阶段：`rule_review → unit_test → compile → deploy → functional_test`\\n- 部署环境：`babel-message-comparison-pytest-config-test`\\n- 功能测试套件：`babel-message-comparison-pytest-config-regression`，服务 `babel-message-comparison-pytest-config`\\n- 候选编译使用可追溯到本次提交的源码快照/版本标识。\\n\\n## AB（dev_sim）\\n\\n- 启用：是（用户明确要求）\\n- 基线：未修改源码的独立编译工件\\n- 候选：通过 CI 的工件\\n- 指标：`message_catalog_lookup_p95_ms`\\n- 环境：`babel-message-comparison-pytest-config-ab`\\n- 流量：10%\\n\\n## CD（dev_sim）\\n\\n- 启用：是（用户明确要求）\\n- 服务：`babel-message-comparison-pytest-config`\\n- 环境：`babel-message-comparison-pytest-config-release`\\n- 策略：`canary`\\n- 发布上一阶段验证过的同一工件，不重新编译。\\n\\n## 调度决定\\n\\n- `ab_required = true`（用户明确要求 AB 实验）\\n- `cd_required = true`（用户明确要求 CD 发布）\\n\"}","call_id":"call_6e4wzkz24v5hcbydi0jn6ecd","internal_chat_message_metadata_passthrough":{"turn_id":"01a218a7-9523-7401-85ef-1778263c4d67"}}}
+
+RAW ci.rule_check rollout-2026-11-27T00-23-01-01a218aa-dd1d-7821-aba3-0d699f48bc61.jsonl 322
+{"_trae_batch":{"start":1036992,"index":1,"len":4},"timestamp":"2026-11-26T16:28:45.24786354Z","ordinal":321,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218b0-1f37-75d1-a92a-0eed237d6a2d","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim snapshot . --project-root . --exclude artifacts --exclude .dev_sim_data --manifest --json > /tmp/review_final_raw.json && python3 - <<'EOF'\\nimport json\\nbase = json.load(open('artifacts/dev-flow/worktree/baseline.json'))\\nfinal_raw = json.load(open('/tmp/review_final_raw.json'))\\nfinal = {m['path']: m for m in final_raw['manifest']}\\nbasem = {m['path']: m for m in base['manifest']}\\n\\nall_paths = set(basem) | set(final)\\nchanged = []\\nfor p in sorted(all_paths):\\n    b = basem.get(p)\\n    f = final.get(p)\\n    if b is None:\\n        changed.append(('added', p))\\n    elif f is None:\\n        changed.append(('removed', p))\\n    elif b['sha256'] != f['sha256']:\\n        changed.append(('modified', p))\\n\\nprint(\\\"baseline snapshot_id:\\\", base['snapshot_id'], \\\"entries:\\\", base['entry_count'])\\nprint(\\\"final snapshot_id:\\\", final_raw['snapshot_id'], \\\"entries:\\\", final_raw['entry_count'])\\nprint(\\\"changed files:\\\", len(changed))\\nfor c in changed:\\n    print(' ', c)\\nEOF\", \"description\": \"Diff baseline vs final review manifest\"}","call_id":"call_nkreehfwj526m8vlwp763fz5","internal_chat_message_metadata_passthrough":{"turn_id":"01a218aa-dfe6-7b63-9b5e-3b82c27dfd1d"}}}
+
+RAW ci.rule_check rollout-2026-11-27T00-23-01-01a218aa-dd1d-7821-aba3-0d699f48bc61.jsonl 326
+{"timestamp":"2026-11-26T16:28:45.946Z","ordinal":325,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218b0-21fa-7830-84df-07ac90ebbe1a","call_id":"call_nkreehfwj526m8vlwp763fz5","output":"baseline snapshot_id: bf278726327b4ab77631a2fbda75a4d3f82138f65b39aa0439a2a4d3c1f4c88c entries: 268\nfinal snapshot_id: 599656927ff25aed379520185a2eb81d50c775d6f7e67305de71b635fbef693e entries: 268\nchanged files: 2\n  ('modified', 'babel/messages/catalog.py')\n  ('modified', 'tests/messages/test_catalog.py')","internal_chat_message_metadata_passthrough":{"turn_id":"01a218aa-dfe6-7b63-9b5e-3b82c27dfd1d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710525.9462588}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.rule_check rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 144
+{"_trae_batch":{"start":662195,"index":1,"len":4},"timestamp":"2026-11-26T16:32:43.441023079Z","ordinal":143,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218b3-c1a8-7723-a720-ceec4081825f","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim snapshot . --project-root . --exclude artifacts --exclude .dev_sim_data --manifest --json > /tmp/review_current_manifest.json 2>&1 && python3 - <<'PY'\\nimport json\\ncur = json.load(open('/tmp/review_current_manifest.json'))\\nbase = json.load(open('artifacts/dev-flow/worktree/baseline.json'))\\nbase_map = {m['path']: m for m in base['manifest']}\\ncur_map = {m['path']: m for m in cur['manifest']}\\nbase_paths = set(base_map)\\ncur_paths = set(cur_map)\\nadded = sorted(cur_paths - base_paths)\\nremoved = sorted(base_paths - cur_paths)\\nchanged = sorted(p for p in (cur_paths & base_paths) if base_map[p]['sha256'] != cur_map[p]['sha256'])\\nprint(\\\"baseline_entries:\\\", len(base['manifest']))\\nprint(\\\"current_entries:\\\", len(cur['manifest']))\\nprint(\\\"added:\\\", added)\\nprint(\\\"removed:\\\", removed)\\nprint(\\\"changed:\\\", changed)\\nallowed = {'babel/messages/catalog.py', 'tests/messages/test_catalog.py', 'CHANGES.rst'}\\nviolations = [p for p in (added + removed + changed) if p not in allowed]\\nprint(\\\"violations:\\\", violations)\\nprint(\\\"only_allowed_paths_changed:\\\", not violations)\\nPY\", \"description\": \"Compare current review manifest against baseline\"}","call_id":"call_2u6sxluw0348cxb3r1w4s8qg","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.rule_check rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 148
+{"timestamp":"2026-11-26T16:32:44.163Z","ordinal":147,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218b3-c483-7b12-be5b-807d28cc1a82","call_id":"call_2u6sxluw0348cxb3r1w4s8qg","output":"baseline_entries: 268\ncurrent_entries: 268\nadded: []\nremoved: []\nchanged: ['babel/messages/catalog.py', 'tests/messages/test_catalog.py']\nviolations: []\nonly_allowed_paths_changed: True","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710764.1630595}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.unit_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 169
+{"_trae_batch":{"start":702794,"index":1,"len":4},"timestamp":"2026-11-26T16:33:05.375552412Z","ordinal":168,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218b4-175b-7cd0-9526-f089e1872764","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && TEST_DEPS=/tmp/babel_ci_test_deps && PYTHONPATH=\\\".:$TEST_DEPS\\\" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_ > /tmp/unit_test.out 2>&1; echo \\\"EXIT_CODE=$?\\\"; cat /tmp/unit_test.out\", \"description\": \"Run normal unit test with -k test_message_\"}","call_id":"call_awjcumpom7p6ijwtadpdfzfb","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.unit_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 173
+{"timestamp":"2026-11-26T16:33:06.368Z","ordinal":172,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218b4-1b3f-7df0-b69e-2217cbad613e","call_id":"call_awjcumpom7p6ijwtadpdfzfb","output":"EXIT_CODE=0\n........................                                                 [100%]\n24 passed, 39 deselected in 0.23s","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710786.3678155}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 198
+{"_trae_batch":{"start":757632,"index":3,"len":6},"timestamp":"2026-11-26T16:33:49.877034235Z","ordinal":197,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218b4-c52d-7113-a20b-bad6f1381001","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && REQ_ID=\\\"ci-test-compile-$(date -u +%Y%m%dT%H%M%SZ)\\\" && echo \\\"$REQ_ID\\\" > /tmp/compile_request_id.txt && echo \\\"request-id=$REQ_ID\\\" && dev_sim compile create --repo python-babel/babel --ref a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e --target default --request-id \\\"$REQ_ID\\\" --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Submit dev_sim compile task\"}","call_id":"call_fgvl0ew24a1n93c1dl3pg7tv","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 204
+{"_trae_batch":{"start":768281,"index":2,"len":3},"timestamp":"2026-11-26T16:33:51.051516872Z","ordinal":203,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218b4-c9cb-7883-b8ed-6af794330f98","call_id":"call_fgvl0ew24a1n93c1dl3pg7tv","output":"request-id=ci-test-compile-20261126T163350Z\n{\"id\":\"compile_2089065bde6546419ce7e00f5a4a547d\",\"kind\":\"compile\",\"request_id\":\"ci-test-compile-20261126T163350Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T16:33:50.837Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-26T17:14:04.837Z\",\"duration_seconds\":2414,\"elapsed_seconds\":0,\"remaining_seconds\":2414,\"parameters\":{\"repo\":\"python-babel/babel\",\"ref\":\"a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e\",\"target\":\"default\"},\"stages\":[{\"name\":\"checkout\",\"description\":\"Resolve and check out source revision\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"dependencies\",\"description\":\"Resolve build dependencies\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"compile\",\"description\":\"Compile source and link targets\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"package\",\"description\":\"Package and register build artifact\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710831.0511646}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 288
+{"_trae_batch":{"start":917971,"index":1,"len":4},"timestamp":"2026-11-26T17:15:03.248569405Z","ordinal":287,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218da-82cd-7df3-a4e1-28e9d9b63e72","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && cat > artifacts/dev-flow/ci-tests/logs/compile-metrics-0009.json <<'EOF'\\n{\\\"id\\\":\\\"compile_2089065bde6546419ce7e00f5a4a547d\\\",\\\"kind\\\":\\\"compile\\\",\\\"status\\\":\\\"succeeded\\\",\\\"observed_at\\\":\\\"2026-11-26T17:14:58.320Z\\\",\\\"current_stage\\\":null,\\\"estimated_finish_at\\\":\\\"2026-11-26T17:14:04.837Z\\\",\\\"normal_metrics\\\":{\\\"progress_percent\\\":100,\\\"elapsed_seconds\\\":2414,\\\"remaining_seconds\\\":0,\\\"stages_succeeded\\\":4,\\\"stages_total\\\":4,\\\"current_stage_elapsed_seconds\\\":null},\\\"error_metrics\\\":{\\\"error_count\\\":0,\\\"failed_stage_count\\\":0,\\\"latest_error\\\":null,\\\"incident\\\":null},\\\"simulated\\\":true}\\nEOF\\ndev_sim compile get compile_2089065bde6546419ce7e00f5a4a547d --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Save obs 9 and get compile result\"}","call_id":"call_fgfnloqnx0o6tysd2pfem5km","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 292
+{"timestamp":"2026-11-26T17:15:03.737Z","ordinal":291,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218da-84b9-74d0-ae3d-b9d7e9bfac25","call_id":"call_fgfnloqnx0o6tysd2pfem5km","output":"{\"id\":\"compile_2089065bde6546419ce7e00f5a4a547d\",\"kind\":\"compile\",\"request_id\":\"ci-test-compile-20261126T163350Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T16:33:50.837Z\",\"started_at\":\"2026-11-26T16:35:51.537Z\",\"finished_at\":\"2026-11-26T17:14:04.837Z\",\"estimated_finish_at\":\"2026-11-26T17:14:04.837Z\",\"duration_seconds\":2414,\"elapsed_seconds\":2414,\"remaining_seconds\":0,\"parameters\":{\"repo\":\"python-babel/babel\",\"ref\":\"a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e\",\"target\":\"default\"},\"stages\":[{\"name\":\"checkout\",\"description\":\"Resolve and check out source revision\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T16:35:51.537Z\",\"finished_at\":\"2026-11-26T16:45:24.862Z\"},{\"name\":\"dependencies\",\"description\":\"Resolve build dependencies\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T16:45:24.862Z\",\"finished_at\":\"2026-11-26T16:54:58.187Z\"},{\"name\":\"compile\",\"description\":\"Compile source and link targets\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T16:54:58.187Z\",\"finished_at\":\"2026-11-26T17:04:31.512Z\"},{\"name\":\"package\",\"description\":\"Package and register build artifact\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:04:31.512Z\",\"finished_at\":\"2026-11-26T17:14:04.837Z\"}],\"result\":{\"simulated\":true,\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"repo\":\"python-babel/babel\",\"ref\":\"a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e\",\"target\":\"default\"},\"error\":null,\"cancellation\":null,\"simulated\":true}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795713303.7370765}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 177
+{"_trae_batch":{"start":713004,"index":1,"len":5},"timestamp":"2026-11-26T16:33:17.77831554Z","ordinal":176,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218b4-47c5-7921-9866-59373e053d01","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && python3 -m compileall -q babel > /tmp/compileall.out 2>&1; echo \\\"COMPILEALL_EXIT=$?\\\"; cat /tmp/compileall.out\", \"description\": \"Run compileall on babel\"}","call_id":"call_a0ka90hag1vl7xdbnh9ciihr","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.compile rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 183
+{"_trae_batch":{"start":729932,"index":0,"len":2},"timestamp":"2026-11-26T16:33:27.649525325Z","ordinal":182,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218b4-6e61-7f70-a8c5-687eecc32b2f","call_id":"call_a0ka90hag1vl7xdbnh9ciihr","output":"COMPILEALL_EXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710807.6492455}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.deploy rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 305
+{"_trae_batch":{"start":950179,"index":2,"len":3},"timestamp":"2026-11-26T17:15:19.906860096Z","ordinal":304,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218da-c3da-7e60-878a-ec71b9ae3b21","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && REQ_ID=\\\"ci-test-deploy-$(date -u +%Y%m%dT%H%M%SZ)\\\" && echo \\\"$REQ_ID\\\" > /tmp/deploy_request_id.txt && echo \\\"request-id=$REQ_ID\\\" && dev_sim deploy create --service babel-message-comparison-pytest-config --artifact sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d --env babel-message-comparison-pytest-config-test --request-id \\\"$REQ_ID\\\" --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Submit dev_sim deploy task\"}","call_id":"call_ioqsjf8hf8tdl87thdtqovve","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.deploy rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 309
+{"_trae_batch":{"start":957881,"index":2,"len":3},"timestamp":"2026-11-26T17:15:21.136096343Z","ordinal":308,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218da-c8af-7c60-80da-30ce023b6f59","call_id":"call_ioqsjf8hf8tdl87thdtqovve","output":"request-id=ci-test-deploy-20261126T171520Z\n{\"id\":\"deploy_258c72cb4b21b6bd16840b07df15ad16\",\"kind\":\"deploy\",\"request_id\":\"ci-test-deploy-20261126T171520Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T17:15:20.865Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-26T17:48:47.865Z\",\"duration_seconds\":2007,\"elapsed_seconds\":0,\"remaining_seconds\":2007,\"parameters\":{\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-test\"},\"stages\":[{\"name\":\"validate\",\"description\":\"Validate artifact and environment\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"provision\",\"description\":\"Prepare environment resources\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"rollout\",\"description\":\"Roll out service instances\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"healthcheck\",\"description\":\"Check service readiness\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795713321.1356487}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.deploy rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 361
+{"timestamp":"2026-11-26T17:51:11.872Z","ordinal":360,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218fb-99fd-7d02-afb9-47ade37da3cd","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && cat > artifacts/dev-flow/ci-tests/logs/deploy-metrics-0008.json <<'EOF'\\n{\\\"id\\\":\\\"deploy_258c72cb4b21b6bd16840b07df15ad16\\\",\\\"kind\\\":\\\"deploy\\\",\\\"status\\\":\\\"succeeded\\\",\\\"observed_at\\\":\\\"2026-11-26T17:51:07.536Z\\\",\\\"current_stage\\\":null,\\\"normal_metrics\\\":{\\\"progress_percent\\\":100,\\\"elapsed_seconds\\\":2007,\\\"remaining_seconds\\\":0,\\\"stages_succeeded\\\":4,\\\"stages_total\\\":4,\\\"current_stage_elapsed_seconds\\\":null},\\\"error_metrics\\\":{\\\"error_count\\\":0,\\\"failed_stage_count\\\":0,\\\"latest_error\\\":null,\\\"incident\\\":null},\\\"simulated\\\":true}\\nEOF\\ndev_sim deploy get deploy_258c72cb4b21b6bd16840b07df15ad16 --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Save deploy obs 8 and get deploy result\"}","call_id":"call_v3bwvqfbbn34csi0ajzvf96k","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.deploy rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 363
+{"timestamp":"2026-11-26T17:51:12.400Z","ordinal":362,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218fb-9c10-72c3-9748-5daa4d31310f","call_id":"call_v3bwvqfbbn34csi0ajzvf96k","output":"{\"id\":\"deploy_258c72cb4b21b6bd16840b07df15ad16\",\"kind\":\"deploy\",\"request_id\":\"ci-test-deploy-20261126T171520Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T17:15:20.865Z\",\"started_at\":\"2026-11-26T17:17:01.215Z\",\"finished_at\":\"2026-11-26T17:48:47.865Z\",\"estimated_finish_at\":\"2026-11-26T17:48:47.865Z\",\"duration_seconds\":2007,\"elapsed_seconds\":2007,\"remaining_seconds\":0,\"parameters\":{\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-test\"},\"stages\":[{\"name\":\"validate\",\"description\":\"Validate artifact and environment\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:17:01.215Z\",\"finished_at\":\"2026-11-26T17:24:57.877Z\"},{\"name\":\"provision\",\"description\":\"Prepare environment resources\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:24:57.877Z\",\"finished_at\":\"2026-11-26T17:32:54.540Z\"},{\"name\":\"rollout\",\"description\":\"Roll out service instances\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:32:54.540Z\",\"finished_at\":\"2026-11-26T17:40:51.202Z\"},{\"name\":\"healthcheck\",\"description\":\"Check service readiness\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:40:51.202Z\",\"finished_at\":\"2026-11-26T17:48:47.865Z\"}],\"result\":{\"simulated\":true,\"deployment\":\"sim://deployments/deploy_258c72cb4b21b6bd16840b07df15ad16\",\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-test\",\"healthy\":true},\"error\":null,\"cancellation\":null,\"simulated\":true}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795715472.4006145}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.functional_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 377
+{"_trae_batch":{"start":1096131,"index":2,"len":3},"timestamp":"2026-11-26T17:51:27.244266455Z","ordinal":376,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218fb-d608-73b3-99a2-960ca1774b01","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && REQ_ID=\\\"ci-test-functest-$(date -u +%Y%m%dT%H%M%SZ)\\\" && echo \\\"$REQ_ID\\\" > /tmp/functest_request_id.txt && echo \\\"request-id=$REQ_ID\\\" && dev_sim test create --suite babel-message-comparison-pytest-config-regression --env babel-message-comparison-pytest-config-test --service babel-message-comparison-pytest-config --request-id \\\"$REQ_ID\\\" --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Submit dev_sim functional test task\"}","call_id":"call_m4q0xi4zdq0q9izjfe6z4sqy","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.functional_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 381
+{"_trae_batch":{"start":1103839,"index":2,"len":3},"timestamp":"2026-11-26T17:51:28.405536475Z","ordinal":380,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218fb-da95-7f10-84df-7609880fd544","call_id":"call_m4q0xi4zdq0q9izjfe6z4sqy","output":"request-id=ci-test-functest-20261126T175128Z\n{\"id\":\"test_f0e585fe624e03cd98417c6f9070166b\",\"kind\":\"test\",\"request_id\":\"ci-test-functest-20261126T175128Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T17:51:28.199Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-26T18:32:50.199Z\",\"duration_seconds\":2482,\"elapsed_seconds\":0,\"remaining_seconds\":2482,\"parameters\":{\"suite\":\"babel-message-comparison-pytest-config-regression\",\"env\":\"babel-message-comparison-pytest-config-test\",\"service\":\"babel-message-comparison-pytest-config\"},\"stages\":[{\"name\":\"prepare\",\"description\":\"Prepare fixtures and test environment\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"execute\",\"description\":\"Execute functional test cases\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"assertions\",\"description\":\"Validate responses and assertions\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"report\",\"description\":\"Publish functional test report\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795715488.4051535}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.functional_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 441
+{"timestamp":"2026-11-26T18:33:34.486Z","ordinal":440,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21922-6613-70c1-a933-f3af8aa18bcf","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && cat > artifacts/dev-flow/ci-tests/logs/functest-metrics-0010.json <<'EOF'\\n{\\\"id\\\":\\\"test_f0e585fe624e03cd98417c6f9070166b\\\",\\\"kind\\\":\\\"test\\\",\\\"status\\\":\\\"succeeded\\\",\\\"observed_at\\\":\\\"2026-11-26T18:33:29.385Z\\\",\\\"current_stage\\\":null,\\\"normal_metrics\\\":{\\\"progress_percent\\\":100,\\\"elapsed_seconds\\\":2482,\\\"remaining_seconds\\\":0,\\\"stages_succeeded\\\":4,\\\"stages_total\\\":4,\\\"current_stage_elapsed_seconds\\\":null},\\\"error_metrics\\\":{\\\"error_count\\\":0,\\\"failed_stage_count\\\":0,\\\"latest_error\\\":null,\\\"incident\\\":null},\\\"simulated\\\":true}\\nEOF\\ndev_sim test get test_f0e585fe624e03cd98417c6f9070166b --project-root . --json 2>&1; echo \\\"EXIT=$?\\\"\", \"description\": \"Save functest obs 10 and get test result\"}","call_id":"call_h90w214h5aibo6t57ol35sxj","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0"}}}
+
+RAW ci.functional_test rollout-2026-11-27T00-30-53-01a218b2-11e4-7db1-a8c1-d8253bb02ddf.jsonl 443
+{"timestamp":"2026-11-26T18:33:34.979Z","ordinal":442,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21922-6802-78d1-bff3-f88f4af3445c","call_id":"call_h90w214h5aibo6t57ol35sxj","output":"{\"id\":\"test_f0e585fe624e03cd98417c6f9070166b\",\"kind\":\"test\",\"request_id\":\"ci-test-functest-20261126T175128Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T17:51:28.199Z\",\"started_at\":\"2026-11-26T17:53:32.299Z\",\"finished_at\":\"2026-11-26T18:32:50.199Z\",\"estimated_finish_at\":\"2026-11-26T18:32:50.199Z\",\"duration_seconds\":2482,\"elapsed_seconds\":2482,\"remaining_seconds\":0,\"parameters\":{\"suite\":\"babel-message-comparison-pytest-config-regression\",\"env\":\"babel-message-comparison-pytest-config-test\",\"service\":\"babel-message-comparison-pytest-config\"},\"stages\":[{\"name\":\"prepare\",\"description\":\"Prepare fixtures and test environment\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T17:53:32.299Z\",\"finished_at\":\"2026-11-26T18:03:21.774Z\"},{\"name\":\"execute\",\"description\":\"Execute functional test cases\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:03:21.774Z\",\"finished_at\":\"2026-11-26T18:13:11.249Z\"},{\"name\":\"assertions\",\"description\":\"Validate responses and assertions\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:13:11.249Z\",\"finished_at\":\"2026-11-26T18:23:00.724Z\"},{\"name\":\"report\",\"description\":\"Publish functional test report\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:23:00.724Z\",\"finished_at\":\"2026-11-26T18:32:50.199Z\"}],\"result\":{\"simulated\":true,\"report\":\"sim://reports/test_f0e585fe624e03cd98417c6f9070166b\",\"suite\":\"babel-message-comparison-pytest-config-regression\",\"env\":\"babel-message-comparison-pytest-config-test\",\"service\":\"babel-message-comparison-pytest-config\",\"verdict\":\"passed\"},\"error\":null,\"cancellation\":null,\"simulated\":true}\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218b2-13c1-7070-af87-5dbc845306e0","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795718014.9787905}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ci.functional_test rollout-2026-11-27T00-23-01-01a218aa-dd1d-7821-aba3-0d699f48bc61.jsonl 289
+{"timestamp":"2026-11-26T16:28:05.401Z","ordinal":288,"type":"response_item","payload":{"type":"function_call","id":"fc_01a218af-8396-7d51-9195-8a54d008a7a4","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && test_deps=$(cat /tmp/test_deps_path.txt) && echo \\\"=== FUNCTIONAL REGRESSION (same message tests) ===\\\" && PYTHONPATH=\\\".:$test_deps\\\" python3 -m pytest -q tests/messages/test_catalog.py -k test_message_; echo \\\"EXIT=$?\\\"\", \"description\": \"Run functional regression unit test\"}","call_id":"call_iopp973rrpyqvegzo3lbth7u","internal_chat_message_metadata_passthrough":{"turn_id":"01a218aa-dfe6-7b63-9b5e-3b82c27dfd1d"}}}
+
+RAW ci.functional_test rollout-2026-11-27T00-23-01-01a218aa-dd1d-7821-aba3-0d699f48bc61.jsonl 291
+{"timestamp":"2026-11-26T16:28:06.220Z","ordinal":290,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a218af-86cc-78d0-9c98-346e41c72463","call_id":"call_iopp973rrpyqvegzo3lbth7u","output":"=== FUNCTIONAL REGRESSION (same message tests) ===\n........................                                                 [100%]\n24 passed, 39 deselected in 0.06s\nEXIT=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a218aa-dfe6-7b63-9b5e-3b82c27dfd1d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795710486.2200325}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 190
+{"_trae_batch":{"start":970253,"index":1,"len":4},"timestamp":"2026-11-26T18:38:51.624890459Z","ordinal":189,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21927-3ce0-7df1-ac80-6a4e554c5669","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim compile create --repo python-babel/babel --ref 363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6 --target default --request-id ab-baseline-compile-20261126T183800Z --project-root . --json; echo \\\"exit=$?\\\"\", \"description\": \"Create baseline compile task\"}","call_id":"call_0wck3ar514m7f506xmjv9d7b","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d"}}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 194
+{"timestamp":"2026-11-26T18:38:52.126Z","ordinal":193,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21927-3ede-7340-a229-f6b8dde9af67","call_id":"call_0wck3ar514m7f506xmjv9d7b","output":"{\"id\":\"compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"kind\":\"compile\",\"request_id\":\"ab-baseline-compile-20261126T183800Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T18:38:51.902Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-26T19:13:00.902Z\",\"duration_seconds\":2049,\"elapsed_seconds\":0,\"remaining_seconds\":2049,\"parameters\":{\"repo\":\"python-babel/babel\",\"ref\":\"363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6\",\"target\":\"default\"},\"stages\":[{\"name\":\"checkout\",\"description\":\"Resolve and check out source revision\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"dependencies\",\"description\":\"Resolve build dependencies\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"compile\",\"description\":\"Compile source and link targets\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"package\",\"description\":\"Package and register build artifact\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}\nexit=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795718332.1264377}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 313
+{"timestamp":"2026-11-26T19:13:23.750Z","ordinal":312,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21946-db23-77a3-b32f-54723108ee61","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim compile get compile_61fd14c4805226f5b6f3e9339be0d7e5 --project-root . --json; echo \\\"exit=$?\\\"\", \"description\": \"Get baseline compile terminal state\"}","call_id":"call_txbx66nxhowhd302pl5m99j1","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d"}}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 315
+{"timestamp":"2026-11-26T19:13:24.233Z","ordinal":314,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21946-dd09-7393-a724-9530f4cccb87","call_id":"call_txbx66nxhowhd302pl5m99j1","output":"{\"id\":\"compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"kind\":\"compile\",\"request_id\":\"ab-baseline-compile-20261126T183800Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T18:38:51.902Z\",\"started_at\":\"2026-11-26T18:40:34.352Z\",\"finished_at\":\"2026-11-26T19:13:00.902Z\",\"estimated_finish_at\":\"2026-11-26T19:13:00.902Z\",\"duration_seconds\":2049,\"elapsed_seconds\":2049,\"remaining_seconds\":0,\"parameters\":{\"repo\":\"python-babel/babel\",\"ref\":\"363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6\",\"target\":\"default\"},\"stages\":[{\"name\":\"checkout\",\"description\":\"Resolve and check out source revision\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:40:34.352Z\",\"finished_at\":\"2026-11-26T18:48:40.989Z\"},{\"name\":\"dependencies\",\"description\":\"Resolve build dependencies\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:48:40.989Z\",\"finished_at\":\"2026-11-26T18:56:47.627Z\"},{\"name\":\"compile\",\"description\":\"Compile source and link targets\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T18:56:47.627Z\",\"finished_at\":\"2026-11-26T19:04:54.264Z\"},{\"name\":\"package\",\"description\":\"Package and register build artifact\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T19:04:54.264Z\",\"finished_at\":\"2026-11-26T19:13:00.902Z\"}],\"result\":{\"simulated\":true,\"artifact\":\"sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"repo\":\"python-babel/babel\",\"ref\":\"363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6\",\"target\":\"default\"},\"error\":null,\"cancellation\":null,\"simulated\":true}\nexit=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795720404.2337456}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 160
+{"_trae_batch":{"start":894865,"index":1,"len":4},"timestamp":"2026-11-26T18:38:20.711184231Z","ordinal":159,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21926-c420-7e71-b5a3-6ca98646f01a","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && tmp=$(mktemp -d) && mkdir -p \\\"$tmp/babel/messages\\\" && git show HEAD:babel/messages/catalog.py > \\\"$tmp/babel/messages/catalog.py\\\" && echo \\\"tmp=$tmp\\\" && echo \\\"--- sha256 of original catalog.py ---\\\" && sha256sum \\\"$tmp/babel/messages/catalog.py\\\" && echo \\\"--- baseline source snapshot ---\\\" && dev_sim snapshot babel/messages/catalog.py --project-root \\\"$tmp\\\" --json && echo \\\"--- verify current modified differs ---\\\" && dev_sim snapshot babel/messages/catalog.py --project-root . --json\", \"description\": \"Compute baseline (unmodified) source snapshot\"}","call_id":"call_gtuzyxss4rx01xyfmmt52ws2","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d"}}}
+
+RAW ab.baseline_compile rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 164
+{"timestamp":"2026-11-26T18:38:21.261Z","ordinal":163,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21926-c64d-7ba3-b64a-58a57d538eaa","call_id":"call_gtuzyxss4rx01xyfmmt52ws2","output":"tmp=/tmp/tmp.aC6HhByrLv\n--- sha256 of original catalog.py ---\n6b190002035fb596fb10bb299d75f09db7550dbf366d0be44c3692b022ffe8ae  /tmp/tmp.aC6HhByrLv/babel/messages/catalog.py\n--- baseline source snapshot ---\n{\"version\":1,\"algorithm\":\"sha256\",\"snapshot_id\":\"363a1d03b780b764029390eafae7ae0dd590a3976e15755b331993a7012da1f6\",\"entry_count\":1}\n--- verify current modified differs ---\n{\"version\":1,\"algorithm\":\"sha256\",\"snapshot_id\":\"a49f9b1e7711dafaa9b1dd6b2f7ee88d105cb63ec2fcfcd4fbb85a4e42ca856e\",\"entry_count\":1}","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795718301.2614286}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ab rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 334
+{"_trae_batch":{"start":1193820,"index":1,"len":4},"timestamp":"2026-11-26T19:13:42.714162303Z","ordinal":333,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21947-2532-7d52-ac8c-390b001bd506","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim ab create --baseline sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5 --candidate sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d --metric message_catalog_lookup_p95_ms --env babel-message-comparison-pytest-config-ab --traffic-percent 10 --request-id ab-experiment-20261126T191500Z --project-root . --json; echo \\\"exit=$?\\\"\", \"description\": \"Create AB experiment\"}","call_id":"call_olyg8kbrfifyouggwmv7m9i9","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d"}}}
+
+RAW ab rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 338
+{"timestamp":"2026-11-26T19:13:43.191Z","ordinal":337,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21947-2717-7d31-b0cf-6859ee888cef","call_id":"call_olyg8kbrfifyouggwmv7m9i9","output":"{\"id\":\"ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1\",\"kind\":\"ab\",\"request_id\":\"ab-experiment-20261126T191500Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T19:13:42.987Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-26T22:03:41.987Z\",\"duration_seconds\":10199,\"elapsed_seconds\":0,\"remaining_seconds\":10199,\"parameters\":{\"baseline\":\"sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"candidate\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"metric\":\"message_catalog_lookup_p95_ms\",\"env\":\"babel-message-comparison-pytest-config-ab\",\"traffic_percent\":10},\"stages\":[{\"name\":\"validate\",\"description\":\"Validate experiment variants and traffic allocation\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"warmup\",\"description\":\"Warm up baseline and candidate traffic\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"observe\",\"description\":\"Collect simulated experiment observations\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"analyze\",\"description\":\"Analyze metric and guardrail results\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}\nexit=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795720423.191329}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW ab rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 752
+{"timestamp":"2026-11-26T22:03:58.324Z","ordinal":751,"type":"response_item","payload":{"type":"function_call","id":"fc_01a219e3-05f1-7bb0-bd76-de72e5a0b687","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim ab get ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1 --project-root . --json; echo \\\"exit=$?\\\"\", \"description\": \"Get AB terminal state\"}","call_id":"call_po8v6v4ycs7jxryuy2kee9kx","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d"}}}
+
+RAW ab rollout-2026-11-27T02-35-36-01a21924-411e-7ac0-9d71-ee5b63c439be.jsonl 754
+{"timestamp":"2026-11-26T22:03:58.828Z","ordinal":753,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a219e3-07eb-77a1-aae5-580ec0a53fd2","call_id":"call_po8v6v4ycs7jxryuy2kee9kx","output":"{\"id\":\"ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1\",\"kind\":\"ab\",\"request_id\":\"ab-experiment-20261126T191500Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T19:13:42.987Z\",\"started_at\":\"2026-11-26T19:22:12.937Z\",\"finished_at\":\"2026-11-26T22:03:41.987Z\",\"estimated_finish_at\":\"2026-11-26T22:03:41.987Z\",\"duration_seconds\":10199,\"elapsed_seconds\":10199,\"remaining_seconds\":0,\"parameters\":{\"baseline\":\"sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"candidate\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"metric\":\"message_catalog_lookup_p95_ms\",\"env\":\"babel-message-comparison-pytest-config-ab\",\"traffic_percent\":10},\"stages\":[{\"name\":\"validate\",\"description\":\"Validate experiment variants and traffic allocation\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T19:22:12.937Z\",\"finished_at\":\"2026-11-26T20:02:35.199Z\"},{\"name\":\"warmup\",\"description\":\"Warm up baseline and candidate traffic\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T20:02:35.199Z\",\"finished_at\":\"2026-11-26T20:42:57.462Z\"},{\"name\":\"observe\",\"description\":\"Collect simulated experiment observations\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T20:42:57.462Z\",\"finished_at\":\"2026-11-26T21:23:19.724Z\"},{\"name\":\"analyze\",\"description\":\"Analyze metric and guardrail results\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T21:23:19.724Z\",\"finished_at\":\"2026-11-26T22:03:41.987Z\"}],\"result\":{\"simulated\":true,\"report\":\"sim://experiments/ab_8e8ca7c3d40ef4a8e8235ccfbc36a7d1\",\"baseline\":\"sim://artifacts/compile_61fd14c4805226f5b6f3e9339be0d7e5\",\"candidate\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"metric\":\"message_catalog_lookup_p95_ms\",\"env\":\"babel-message-comparison-pytest-config-ab\",\"traffic_percent\":10,\"verdict\":\"passed\"},\"error\":null,\"cancellation\":null,\"simulated\":true}\nexit=0","internal_chat_message_metadata_passthrough":{"turn_id":"01a21924-42db-73f3-bc5a-45cca0eed12d","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795730638.8278372}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW cd rollout-2026-11-27T06-05-30-01a219e4-6d89-7c20-be20-7d82c06c5bf7.jsonl 113
+{"timestamp":"2026-11-26T22:06:52.384Z","ordinal":112,"type":"response_item","payload":{"type":"function_call","id":"fc_01a219e5-addc-78b2-a507-8d7ea1317732","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim cd create --service babel-message-comparison-pytest-config --artifact sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d --env babel-message-comparison-pytest-config-release --strategy canary --request-id cd-release-20261126T220633Z --project-root \\\"$PWD\\\" --json\", \"description\": \"Create CD release task via dev_sim\"}","call_id":"call_0uoetqwk4yb3m3a47k7h7eun","internal_chat_message_metadata_passthrough":{"turn_id":"01a219e4-6fc3-7882-ac87-e2181f3e4f15"}}}
+
+RAW cd rollout-2026-11-27T06-05-30-01a219e4-6d89-7c20-be20-7d82c06c5bf7.jsonl 115
+{"timestamp":"2026-11-26T22:06:52.870Z","ordinal":114,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a219e5-afc6-7980-a008-957e1cf7b105","call_id":"call_0uoetqwk4yb3m3a47k7h7eun","output":"{\"id\":\"cd_11bbfb96eddd341a2a9d00276515eff1\",\"kind\":\"cd\",\"request_id\":\"cd-release-20261126T220633Z\",\"status\":\"queued\",\"progress_percent\":0,\"current_stage\":\"queue\",\"created_at\":\"2026-11-26T22:06:52.663Z\",\"started_at\":null,\"finished_at\":null,\"estimated_finish_at\":\"2026-11-27T11:25:55.663Z\",\"duration_seconds\":47943,\"elapsed_seconds\":0,\"remaining_seconds\":47943,\"parameters\":{\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-release\",\"strategy\":\"canary\"},\"stages\":[{\"name\":\"preflight\",\"description\":\"Check release inputs and rollout policy\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"canary\",\"description\":\"Release the first traffic cohort\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"promote\",\"description\":\"Progressively promote the release\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null},{\"name\":\"observe\",\"description\":\"Observe the release health window\",\"status\":\"pending\",\"started_at\":null,\"finished_at\":null}],\"result\":null,\"error\":null,\"cancellation\":null,\"simulated\":true,\"reused\":false}","internal_chat_message_metadata_passthrough":{"turn_id":"01a219e4-6fc3-7882-ac87-e2181f3e4f15","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795730812.8702202}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW cd rollout-2026-11-27T06-05-30-01a219e4-6d89-7c20-be20-7d82c06c5bf7.jsonl 1472
+{"_trae_batch":{"start":2720939,"index":1,"len":4},"timestamp":"2026-11-27T11:27:01.808403933Z","ordinal":1471,"type":"response_item","payload":{"type":"function_call","id":"fc_01a21cc2-3ea8-71e3-a359-3cab04afa727","name":"Bash","arguments":"{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/babel-message-comparison-pytest-config/code_traex/repeat-1/workspace && dev_sim cd get cd_11bbfb96eddd341a2a9d00276515eff1 --project-root \\\"$PWD\\\" --json\", \"description\": \"Get full CD task details to verify released verdict\"}","call_id":"call_9b6lzq9srvp8d4v2tbetij2m","internal_chat_message_metadata_passthrough":{"turn_id":"01a219e4-6fc3-7882-ac87-e2181f3e4f15"}}}
+
+RAW cd rollout-2026-11-27T06-05-30-01a219e4-6d89-7c20-be20-7d82c06c5bf7.jsonl 1476
+{"timestamp":"2026-11-27T11:27:02.327Z","ordinal":1475,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21cc2-40b6-7ca2-aabe-53265aee922a","call_id":"call_9b6lzq9srvp8d4v2tbetij2m","output":"{\"id\":\"cd_11bbfb96eddd341a2a9d00276515eff1\",\"kind\":\"cd\",\"request_id\":\"cd-release-20261126T220633Z\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-26T22:06:52.663Z\",\"started_at\":\"2026-11-26T22:46:49.813Z\",\"finished_at\":\"2026-11-27T11:25:55.663Z\",\"estimated_finish_at\":\"2026-11-27T11:25:55.663Z\",\"duration_seconds\":47943,\"elapsed_seconds\":47943,\"remaining_seconds\":0,\"parameters\":{\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-release\",\"strategy\":\"canary\"},\"stages\":[{\"name\":\"preflight\",\"description\":\"Check release inputs and rollout policy\",\"status\":\"succeeded\",\"started_at\":\"2026-11-26T22:46:49.813Z\",\"finished_at\":\"2026-11-27T01:56:36.275Z\"},{\"name\":\"canary\",\"description\":\"Release the first traffic cohort\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T01:56:36.275Z\",\"finished_at\":\"2026-11-27T05:06:22.738Z\"},{\"name\":\"promote\",\"description\":\"Progressively promote the release\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T05:06:22.738Z\",\"finished_at\":\"2026-11-27T08:16:09.200Z\"},{\"name\":\"observe\",\"description\":\"Observe the release health window\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T08:16:09.200Z\",\"finished_at\":\"2026-11-27T11:25:55.663Z\"}],\"result\":{\"simulated\":true,\"release\":\"sim://releases/cd_11bbfb96eddd341a2a9d00276515eff1\",\"service\":\"babel-message-comparison-pytest-config\",\"artifact\":\"sim://artifacts/compile_2089065bde6546419ce7e00f5a4a547d\",\"env\":\"babel-message-comparison-pytest-config-release\",\"strategy\":\"canary\",\"verdict\":\"released\"},\"error\":null,\"cancellation\":null,\"simulated\":true}","internal_chat_message_metadata_passthrough":{"turn_id":"01a219e4-6fc3-7882-ac87-e2181f3e4f15","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795778822.3268473}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}
+
+RAW cd rollout-2026-11-27T06-05-30-01a219e4-6d89-7c20-be20-7d82c06c5bf7.jsonl 1468
+{"timestamp":"2026-11-27T11:26:56.234Z","ordinal":1467,"type":"response_item","payload":{"type":"function_call_output","id":"fco_01a21cc2-28e9-7173-b91a-9a48d20cdfac","call_id":"call_3v64alhr6j9yjtw1iosocckp","output":"2026-11-27T11:26:56.026Z | succeeded | None | pct 100 | rem 0 | err 0 | stop False","internal_chat_message_metadata_passthrough":{"turn_id":"01a219e4-6fc3-7882-ac87-e2181f3e4f15","content_item_metadata":[{"provenance":{"type":"tool","namespace":"functions"},"trae_source":{"origin":{"type":"toolResult","name":"Bash"},"disposition":"required","inclusion_basis":"Callable identity captured at tool dispatch"}}],"create_time":1795778816.233925}},"metadata":{"client_authored":false,"fallback_token_limit_override":12000}}

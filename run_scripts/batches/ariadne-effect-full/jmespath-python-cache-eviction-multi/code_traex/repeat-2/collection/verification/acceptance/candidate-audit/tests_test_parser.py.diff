@@ -1,0 +1,192 @@
+--- original/tests/test_parser.py
++++ candidate-audit/tests/test_parser.py
+@@ -294,6 +294,58 @@
+              ["nine"], ["ten"]])
+ 
+ 
++class _ControllableCache(OrderedDict):
++    """Controllable mapping for deterministic eviction-race reproduction.
++
++    ``_inject_race`` runs exactly once, right before the eviction step, to
++    mimic a concurrent actor touching the shared cache at that moment. The
++    race is therefore reproduced identically on every run without depending
++    on thread scheduling timing.
++    """
++
++    def __init__(self, *args, **kwargs):
++        super(_ControllableCache, self).__init__(*args, **kwargs)
++        self._injected = False
++
++    def _inject_race(self):
++        raise NotImplementedError
++
++    def popitem(self, last=True):
++        if not self._injected:
++            self._injected = True
++            self._inject_race()
++        return OrderedDict.popitem(self, last)
++
++
++class _KeyAlreadyDeletedCache(_ControllableCache):
++    """The oldest entry was already removed by another actor: KeyError."""
++
++    def _inject_race(self):
++        # The entry we are about to evict is already gone, so the removal
++        # attempt raises KeyError -- the same error the original two-step
++        # "read the oldest key, then delete it" eviction produced.
++        raise KeyError('simulated: oldest key already deleted')
++
++
++class _CacheMutatedDuringIteration(_ControllableCache):
++    """The cache was mutated while it was being iterated: RuntimeError."""
++
++    def _inject_race(self):
++        # A concurrent actor changes the cache while the eviction step is
++        # iterating over it, raising "dictionary changed size during
++        # iteration".
++        raise RuntimeError('simulated: dictionary changed size during iteration')
++
++
++class _CacheAlreadyEmpty(_ControllableCache):
++    """The cache is already empty when the eviction runs: KeyError."""
++
++    def _inject_race(self):
++        # A concurrent actor emptied the cache; popitem on an empty mapping
++        # raises KeyError below.
++        self.clear()
++
++
+ class TestParserCaching(unittest.TestCase):
+     def test_compile_lots_of_expressions(self):
+         # We have to be careful here because this is an implementation detail
+@@ -323,6 +375,29 @@
+                          second.parsed)
+         self.assertEqual(first.parsed,
+                          cached.parsed)
++
++    def test_cache_purge_clears_entire_cache(self):
++        # purge() must still exist and explicitly clear the whole cache;
++        # parsing again after purge yields an equal (new) result and then
++        # hits the cache as usual.
++        p = parser.Parser()
++        p.parse('foo')
++        p.parse('bar')
++        self.assertGreater(len(parser.Parser._CACHE), 0)
++        p.purge()
++        self.assertEqual(len(parser.Parser._CACHE), 0)
++        first = p.parse('foo')
++        second = p.parse('foo')
++        self.assertIs(first, second)
++
++    def test_cache_hit_returns_same_object(self):
++        # A cache hit must return the exact same parsed object (identity),
++        # not a copy or a re-parse.
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = p.parse('identity_probe')
++        second = p.parse('identity_probe')
++        self.assertIs(first, second)
+ 
+     def test_thread_safety_of_cache(self):
+         errors = []
+@@ -347,6 +422,100 @@
+             thread.join()
+ 
+         self.assertEqual(errors, [])
++        self.assertLessEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
++    def test_cache_evicts_oldest_entry(self):
++        # Parsing more than _MAX_SIZE distinct expressions keeps the cache
++        # bounded and evicts the earliest inserted entry (FIFO).
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = 'first'
++        p.parse(first)
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('foo%s' % i)
++        self.assertLessEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn(first, parser.Parser._CACHE)
++        self.assertIn('foo%d' % (parser.Parser._MAX_SIZE - 1),
++                      parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_change_eviction_order(self):
++        # A cache hit must not move the entry to the back of the eviction
++        # order: the cache is FIFO, not LRU.
++        parser.Parser.purge()
++        p = parser.Parser()
++        oldest = 'oldest'
++        p.parse(oldest)
++        for i in range(parser.Parser._MAX_SIZE - 1):
++            p.parse('foo%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertIn(oldest, parser.Parser._CACHE)
++        for _ in range(10):
++            p.parse(oldest)
++        self.assertIn(oldest, parser.Parser._CACHE)
++        p.parse('brandnew')
++        self.assertNotIn(oldest, parser.Parser._CACHE)
++        self.assertIn('brandnew', parser.Parser._CACHE)
++
++    def test_cache_preserves_fifo_insertion_order(self):
++        # The cache is an OrderedDict: new results are appended after existing
++        # entries, so the eviction order tracks FIFO insertion order.
++        parser.Parser.purge()
++        p = parser.Parser()
++        p.parse('first')
++        p.parse('second')
++        p.parse('third')
++        self.assertEqual(list(parser.Parser._CACHE.keys()),
++                         ['first', 'second', 'third'])
++
++    def _make_small_cache_parser(self, cache_cls, size=2):
++        """Create a parser with a small fixed cache injected on the instance.
++
++        The cache and max size are set as instance attributes (``p._CACHE``
++        and ``p._MAX_SIZE``), shadowing the class-level defaults.  This keeps
++        the regression from rewriting ``Parser._CACHE``/``Parser._MAX_SIZE``,
++        so no global test state is mutated and no cleanup is required.
++        """
++        p = parser.Parser()
++        p._MAX_SIZE = size
++        p._CACHE = cache_cls()
++        return p
++
++    def test_eviction_race_key_already_deleted(self):
++        # Explicitly simulate a KeyError race (no thread timing): the oldest
++        # entry was already removed by another actor, so the eviction step
++        # raises KeyError. parse() must swallow it, return the parsed result,
++        # and never propagate the race to the caller.
++        p = self._make_small_cache_parser(_KeyAlreadyDeletedCache)
++        p.parse('a')
++        p.parse('b')
++        result = p.parse('c')
++        self.assertEqual(result.expression, 'c')
++        self.assertEqual(result.parsed, ast.field('c'))
++
++    def test_eviction_race_cache_changed_during_iteration(self):
++        # Explicitly simulate a RuntimeError race: the cache is mutated while
++        # it is being iterated ("dictionary changed size during iteration").
++        # parse() must swallow it, return the parsed result, and not propagate
++        # the race to the caller.
++        p = self._make_small_cache_parser(_CacheMutatedDuringIteration)
++        p.parse('a')
++        p.parse('b')
++        result = p.parse('c')
++        self.assertEqual(result.expression, 'c')
++        self.assertEqual(result.parsed, ast.field('c'))
++
++    def test_eviction_race_cache_already_empty(self):
++        # Explicitly simulate a KeyError race: the cache is already empty when
++        # the eviction runs, so popitem raises KeyError. parse() must swallow
++        # it, return the parsed result, and not re-insert the result into the
++        # now-empty cache.
++        p = self._make_small_cache_parser(_CacheAlreadyEmpty)
++        p.parse('a')
++        p.parse('b')
++        result = p.parse('c')
++        self.assertEqual(result.expression, 'c')
++        self.assertEqual(result.parsed, ast.field('c'))
++        self.assertNotIn('c', p._CACHE)
+ 
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):

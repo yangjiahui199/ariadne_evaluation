@@ -1,0 +1,7 @@
+package mapstructure
+import("reflect";"testing";"time")
+type benchChild struct{ Value string `mapstructure:"value"`; Time *time.Time `mapstructure:"time"` }
+func TestBenchmarkTaggedPointer(t *testing.T){ p:=time.Unix(0,0); in:=struct{ Child *benchChild `mapstructure:"child"` }{&benchChild{"one",&p}}; out:=map[string]interface{}{}; if err:=Decode(in,&out);err!=nil{t.Fatal(err)}; want:=map[string]interface{}{"value":"one","time":&p};if !reflect.DeepEqual(out["child"],want){t.Fatalf("%#v",out)} }
+type BenchmarkGroup struct { Nested *struct{ Num int `wire:"number"` } `wire:"nested"` }
+func TestBenchmarkSquashAndTag(t *testing.T){ in:=struct{ *BenchmarkGroup `wire:",squash"` }{&BenchmarkGroup{&struct{ Num int `wire:"number"` }{44}}}; out:=map[string]interface{}{}; d,err:=NewDecoder(&DecoderConfig{Result:&out,TagName:"wire"});if err!=nil{t.Fatal(err)};if err=d.Decode(in);err!=nil{t.Fatal(err)}; if !reflect.DeepEqual(out["nested"],map[string]interface{}{"number":44}){t.Fatalf("%#v",out)} }
+func TestBenchmarkLeafAndReverse(t *testing.T){ leaf:=&struct{ Text string }{"leaf"}; in:=struct{ Leaf *struct{ Text string }; Nil *benchChild }{Leaf:leaf}; out:=map[string]interface{}{};if err:=Decode(in,&out);err!=nil||out["Leaf"]!=leaf{t.Fatalf("%#v %v",out,err)}; var reverse struct{ Child *benchChild `mapstructure:"child"` }; if err:=Decode(map[string]interface{}{"child":map[string]interface{}{"value":"back"}},&reverse);err!=nil||reverse.Child==nil||reverse.Child.Value!="back"{t.Fatalf("%#v %v",reverse,err)} }

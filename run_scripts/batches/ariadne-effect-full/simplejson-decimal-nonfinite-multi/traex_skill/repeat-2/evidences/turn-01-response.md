@@ -1,0 +1,1 @@
+已收到。背景已记录：JSON 输出中有限 Decimal 保留精度；非有限 Decimal 遵循既有 `allow_nan`／`ignore_nan` 控制，两个编码后端（`simplejson/encoder.py` 与 `simplejson/_speedups.c` 的 Decimal 分支）均适用，改动范围限定于指定文件及相关说明，不修改依赖或禁用 C 编码器。当前不动代码、不启动任务。

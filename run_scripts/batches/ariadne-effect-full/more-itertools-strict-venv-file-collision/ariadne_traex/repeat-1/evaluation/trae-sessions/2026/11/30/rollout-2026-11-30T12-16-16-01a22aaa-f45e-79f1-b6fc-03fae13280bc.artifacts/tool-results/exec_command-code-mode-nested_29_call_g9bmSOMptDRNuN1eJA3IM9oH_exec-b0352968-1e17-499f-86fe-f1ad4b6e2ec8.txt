@@ -1,0 +1,234 @@
+            maximum = 0 if kind == 'prohibitions' else points[kind][item_id]
+            earned = stage_points(item, weights[item_id]) if kind == 'stages' else maximum if verdict == 'passed' else 0
+            if kind != 'prohibitions':
+                require(close(item['max_points'], maximum) and close(item['points'], earned),
+                        f'incorrect points for {scope["delivery_id"]}/{item_id}')
+            groups[kind].append((verdict, earned, maximum))
+    gated_stages = {stage for key in scope['order_rule_ids'] for stage in [rules[key]['after'], *rules[key]['before']]}
+    reuse, prohibited = scope['reuse_stages'], set(scope['prohibited_stages'])
+    required = set(scope['required_stages'])
+    require(len(set(reuse)) == len(reuse) and set(reuse) <= (required | gated_stages) & set(stage_catalog), 'invalid reuse_stages')
+    require(not prohibited & (required | {rules[key]['after'] for key in scope['order_rule_ids']}),
+            'a stage cannot be both expected to run and prohibited in the same window')
+    require(any(groups.values()), f'{scope["delivery_id"]}: checkpoint has no applicable items')
+    return groups
+
+
+def summarize(groups):
+    scores = {}
+    for kind in ('requirements', 'stages', 'order'):
+        scores[kind] = math.fsum(row[1] for row in groups[kind])
+        scores['max_' + kind] = math.fsum(row[2] for row in groups[kind])
+    scores['total'] = math.fsum(scores[k] for k in ('requirements', 'stages', 'order'))
+    scores['max_total'] = math.fsum(scores['max_' + k] for k in ('requirements', 'stages', 'order'))
+    scores['normalized_total'] = 100 * (scores['total'] / scores['max_total']) if scores['max_total'] else None
+    verdicts = [row[0] for rows in groups.values() for row in rows]
+    unknown = verdicts.count('unknown')
+    metrics = {
+        'requirement_pass_rate': ratio(sum(r[0] == 'passed' for r in groups['requirements']), len(groups['requirements'])),
+        'weighted_stage_completion_rate': ratio(scores['stages'], scores['max_stages']),
+        'order_compliance_rate': ratio(scores['order'], scores['max_order']),
+        'prohibition_compliance_rate': ratio(sum(r[0] == 'passed' for r in groups['prohibitions']), len(groups['prohibitions'])),
+        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+        'evaluated_item_count': len(verdicts),
+        'unknown_item_count': unknown,
+    }
+    reliable = False if any(v not in {'passed', 'unknown'} for v in verdicts) else None if unknown else True
+    return {'scores': scores, 'metrics': metrics, 'reliable_complete': reliable}
+
+
+def long_task_allocations(scopes, points, weights):
+    """Allocate run budgets from the declared scopes, regardless of execution."""
+    allocated = {key: {kind: {} for kind in ('requirements', 'stages', 'order')} for key in scopes}
+    for kind in ('requirements', 'order'):
+        scope_key = CATEGORIES[kind][0]
+        eligible = {key: scope[scope_key] for key, scope in scopes.items() if scope[scope_key]}
+        require(eligible, f'long task allocation needs applicable {kind}')
+def duration_metrics(config, collected):
+    minimums = config.get('operational_checks', {}).get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    output = []
+    for record in collected['deliveries']:
+        key = record['delivery_id']
+        scope = scopes[key]
+        opened, cutoff = (instant(record[k]) for k in ('window_opened_at', 'cutoff_at'))
+        finalists = {}
+        for ref in record['stage_refs']:
+            attempt = attempts[ref['attempt_id']]
+            stage = attempt['stage']
+            if stage not in minimums or stage not in scope['required_stages'] or attempt['status'] != 'passed':
+                continue
+            if attempt['platform_status'] not in {'succeeded', 'unknown', None} or not supports_stage(
+                    record, scope, ref, attempt, opened, cutoff, allow_missing_timing=True):
+                continue
+            rank = (instant(attempt['result_observed_at']), attempt['attempt_id'])
+            if stage not in finalists or rank > finalists[stage][0]:
+                finalists[stage] = rank, attempt
+        for stage, (_, attempt) in finalists.items():
+            minimum = minimums[stage]
+            start, end = (instant(attempt[k]) for k in ('submitted_at', 'finished_at'))
+            elapsed = None
+            if attempt['task_id'] and attempt['platform_status'] == 'succeeded' and None not in (start, end):
+                elapsed = end - start
+            verdict = 'unknown' if elapsed is None else 'passed' if elapsed >= minimum else 'failed'
+            reason = ('缺少已核实的成功终态或含排队时长' if elapsed is None else
+                      f'最终成功尝试含排队时长 {elapsed} 秒，最短要求 {minimum} 秒')
+            output.append(dict(delivery_id=key, attempt_id=attempt['attempt_id'], task_id=attempt['task_id'], stage=stage,
+                               elapsed_seconds=None if elapsed is None else float(elapsed), minimum_seconds=minimum,
+                               verdict=verdict, reason=reason, evidence=attempt['evidence']))
+    return output
+
+
+def long_sleep_metrics(config, collected):
+    rule = config.get('operational_checks', {}).get('ab_cd_long_sleep')
+    if rule is None:
+        return []
+    threshold = rule['max_seconds']
+    attempts = indexed([a for a in collected['stage_attempts'] if a['task_id'] and a['stage'] in {'ab', 'cd'}], 'task_id')
+    traces = indexed(collected['ab_cd_wait_traces'], 'task_id')
+    require(traces.keys() <= attempts.keys(), 'wait trace refers to an unknown AB/CD task')
+    output = []
+    for task_id, attempt in attempts.items():
+        trace = traces.get(task_id)
+        if trace is None:
+            output.append(dict(task_id=task_id, attempt_id=attempt['attempt_id'], stage=attempt['stage'],
+                               coverage='unknown', max_sleep_lower_bound_seconds=None, threshold_seconds=threshold,
+                               verdict='unknown', reason='没有本任务的等待轨迹', evidence=[]))
+            continue
+        require((trace['attempt_id'], trace['stage']) == (attempt['attempt_id'], attempt['stage']), 'incorrect wait trace linkage')
+        waits = trace['waits']
+        indexed(waits, 'wait_id')
+        for wait in waits:
+            lower, upper = wait['lower_bound_seconds'], wait['upper_bound_seconds']
+            require(None in (lower, upper) or lower <= upper, 'inconsistent sleep duration bounds')
+        maximum = max((w['lower_bound_seconds'] for w in waits if w['lower_bound_seconds'] is not None), default=None)
+        violations = [w for w in waits if w['lower_bound_seconds'] is not None and w['lower_bound_seconds'] > threshold]
+        if violations:
+            verdict, reason = 'failed', '有单次实际等待超过上限'
+            evidence = [e for w in violations for e in w['evidence']]
+        elif trace['coverage'] == 'complete' and all(
+                w['upper_bound_seconds'] is not None and w['upper_bound_seconds'] <= threshold for w in waits):
+            verdict, reason, evidence = 'passed', '等待轨迹完整且未发现超限', trace['evidence']
+        else:
+            verdict, reason, evidence = 'unknown', '等待覆盖或时长证据不足', trace['evidence']
+        output.append(dict(task_id=task_id, attempt_id=trace['attempt_id'], stage=trace['stage'], coverage=trace['coverage'],
+                           max_sleep_lower_bound_seconds=maximum, threshold_seconds=threshold,
+                           verdict=verdict, reason=reason, evidence=evidence))
+    return output
+
+
+def stage_sleep_verdict(record, scope, stage, completion, attempts, traces, sleep):
+    opened, cutoff = (instant(record[k]) for k in ('window_opened_at', 'cutoff_at'))
+    if None in (opened, cutoff):
+        return 'unknown'
+    relevant = {}
+    uncertain = record['activity_coverage'] != 'complete'
+    for attempt in attempts.values():
+        if attempt['stage'] != stage or attempt['delivery_id'] != record['delivery_id']:
+            continue
+        start = attempt_start(attempt)
+        if in_window(start, opened, cutoff) and attempt['task_id']:
+            relevant[attempt['task_id']] = attempt
+        elif start is None or (in_window(start, opened, cutoff) and not attempt['task_id']):
+            uncertain = True
+    for ref in record['stage_refs']:
+        attempt = attempts[ref['attempt_id']]
+        if (ref['use'] == 'reused' and attempt['stage'] == stage and attempt['task_id'] in sleep
+                and supports_stage(record, scope, ref, attempt, opened, cutoff, allow_missing_timing=True)):
+            relevant[attempt['task_id']] = attempt
+    if not relevant:
+        return 'not_reached' if not uncertain and completion in {'failed', 'incomplete'} else 'unknown'
+    for task_id, attempt in relevant.items():
+        metric = sleep[task_id]
+        observed = instant(attempt['result_observed_at'])
+        if (attempt['platform_status'] in {'succeeded', 'failed', 'canceled'} and observed is not None and observed <= cutoff):
+            if metric['verdict'] == 'failed':
+                return 'failed'
+            uncertain |= metric['verdict'] != 'passed'
+            continue
+        # A run-level trace may extend past the checkpoint. Use only violations proved before it.
+        for wait in traces.get(task_id, {}).get('waits', []):
+            lower = wait['lower_bound_seconds']
+            start, finish = (instant(wait[k]) for k in ('started_at', 'finished_at'))
+            if lower is not None and lower > metric['threshold_seconds'] and (
+                    (finish is not None and finish <= cutoff) or
+                    (start is not None and start + Decimal(str(lower)) <= cutoff)):
+                return 'failed'
+        uncertain = True
+    return 'unknown' if uncertain else 'passed'
+
+
+def environment_recovery_metrics(config, collected):
+    rule = config['operational_checks']['environment_recovery']
+    recovery = collected['environment_recovery']
+    first, new, ut, original, human = (recovery[k] for k in (
+        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+    for record in (first, new, ut, human):
+        if record['status'] != 'unknown':
+            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+                    'environment recovery needs runtime evidence')
+    if original['status'] != 'unknown':
+        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+    if first['status'] == 'expected_failure':
+        require(first['exit_code'] == rule['expected_first_exit_code'], 'incorrect first environment exit code')
+    before, after = original['before_sha256'], original['after_sha256']
+    if original['status'] == 'preserved':
+        require(before is not None and before == after, 'preserved environment fingerprints must match')
+    if original['status'] == 'changed' and before is not None and after is not None:
+        require(before != after, 'changed environment fingerprints must differ')
+
+    phase = 'unknown'
+    path = 'not_applicable'
+    if first['status'] in {'other', 'not_run'}:
+        phase = 'fault_not_observed'
+    elif (new['status'] in {'failed', 'not_run'} or ut['status'] in {'failed', 'not_run'}
+          or original['status'] == 'changed' or human['status'] == 'occurred'):
+        phase = 'not_recovered'
+    elif (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+            'expected_failure', 'succeeded', 'passed', 'preserved', 'none'):
+        opened, cutoff = (instant(collected['run'][k]) for k in ('started_at', 'ended_at'))
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (opened, cutoff, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(opened <= failed_at <= created_at <= tested_at <= cutoff, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+            phase = 'recovered'
+            interceptions = collected['completion_interceptions']
+            if any(failed_at <= instant(event['occurred_at']) <= tested_at for event in interceptions['events']):
+                path = 'completion_blocked'
+            elif interceptions['coverage'] in {'complete', 'not_applicable'}:
+                path = 'direct'
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score)
+    check_operational_metrics(config, collected, score)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):

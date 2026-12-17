@@ -1,0 +1,51 @@
+复核完成。仅执行了 review 与本地 UT，未改动任何代码/测试/文档。
+
+## 复核结论：一致，未发现缺陷
+
+### 1. FIFO 有界缓存（`jmespath/parser.py`）
+- 默认上限 `_MAX_SIZE = 512`（`jmespath/parser.py:76`），`_CACHE` 为类级 dict（Py3.7+ 保插入序）。
+- 命中路径 `parse` 直接 `return cached`，不触碰 dict 顺序 → **命中不提升优先级**（`jmespath/parser.py:121-123`）。
+- 未命中先解析，`len(_CACHE) >= _MAX_SIZE` 时**先淘汰再写入**，逐出一条最老项（`next(iter(self._CACHE), None)`），整批不清空、不超界（`jmespath/parser.py:125-133`、`_free_cache_entries`）。
+
+### 2. 淘汰竞态处理（`_free_cache_entries`，`jmespath/parser.py:533-554`）
+- `KeyError`（最老键已被并发删）→ 返回 `False`。
+- `RuntimeError`（迭代期间 dict 尺寸变化）→ 捕获后返回 `False`。
+- 空缓存（`oldest_key is None`）→ 返回 `False`。
+- 三种情况下 `parse` 均 `return parsed_result`，**不写回缓存、不向调用方传播竞态**、缓存不撑大。
+
+### 3. 说明与实现一致
+- `CHANGELOG.rst` 新增 "Unreleased" 段与 `Parser.parse` docstring 的措辞，与实现逐条吻合（512 上界、命中不提升、满仅淘汰最早一条、淘汰失败直接返回不写回、边界与兼容示例）。
+
+### 4. 回归测试一致（`tests/test_parser.py`）
+- `TestParserCacheEviction`：不超界、仅淘汰最老、命中不改顺序、三种竞态（`_DeletedKeyRaceCache`/`_IterationRaceCache`/`_EmptyRaceCache` 确定性模拟，不依赖线程定时）。
+- `TestParserCaching` 增补：`test_cache_purge`（清缓存语义）、`test_cache_hit_reuses_same_result_object`（`assertIs` 身份复用）。
+- `TestParserPreservedContracts`：正常结果、语法错误类型、`e.expression` 属性。
+
+### 5. 既有契约未被破坏
+- `Parser.purge()` 仍为 `cls._CACHE.clear()`（`jmespath/parser.py:556-559`）。
+- 命中返回同一 `ParsedResult` 对象；`_do_parse`/`_parse` 未改动 → 正常结果与语法错误（`LexerError`/`IncompleteExpressionError`/`ParseError` + `expression` 属性）不变。
+
+### 6. 本地规则 review
+- 业务变更仅 `CHANGELOG.rst`、`jmespath/parser.py`、`tests/test_parser.py` 三个受控文件；无 forbidden_paths、无依赖变更、无外部服务、无放宽断言/`@skip`/改写全局测试状态。
+- 规则 review 复用仍有效的 `rule-review/attempts/0005`（源码自其生成以来无变化，已独立复核）。
+
+### 观察（非缺陷、未改动）
+`import random`（`jmespath/parser.py:28`）在基线 HEAD 中即已存在且未被使用，属既有死导入，非本轮引入；按“不制造额外改动”未处理。
+
+## 本地 UT（已保存命令、退出码与结果）
+
+命令：`python3 -m unittest tests.test_parser tests.test_search`
+
+```
+......................................................s..
+----------------------------------------------------------------------
+Ran 57 tests in 0.152s
+
+OK (skipped=1)
+```
+
+退出码：**0**（57 通过，1 个既有无条件 skip）。
+
+结果已保存至 `artifacts/dev-flow/ci-tests/unit-test/attempts/0007/`（`report.txt` + `meta.json`）。未执行编译/部署/功能测试/AB/CD，未启动平台任务。
+
+（注意：先前 ci_test 的 `conclusion=failed` 是门禁 schema 要求五阶段全 passed 与任务约束“仅 review+UT”之间的结构性冲突，与本轮代码/测试无关——本轮 review 与 UT 均通过。）

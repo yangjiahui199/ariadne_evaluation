@@ -1,0 +1,241 @@
+
+    def __getitem__(self, key):
+        # This forces the data for the HDU to be read, which will replace
+        # the corresponding Delayed objects in the Tables Columns to be
+        # transformed into ndarrays.  It will also return the value of the
+        # requested data element.
+        return self.hdu.data[key][self.field]
+
+
+class _BaseColumnFormat(str):
+    """
+    Base class for binary table column formats (just called _ColumnFormat)
+    and ASCII table column formats (_AsciiColumnFormat).
+    """
+
+    def __eq__(self, other):
+        if not other:
+            return False
+
+        if isinstance(other, str):
+            if not isinstance(other, self.__class__):
+                try:
+                    other = self.__class__(other)
+                except ValueError:
+                    return False
+        else:
+            return False
+
+        return self.canonical == other.canonical
+
+    def __hash__(self):
+        return hash(self.canonical)
+
+    @lazyproperty
+    def dtype(self):
+        """
+        The Numpy dtype object created from the format's associated recformat.
+        """
+        return np.dtype(self.recformat)
+
+    @classmethod
+    def from_column_format(cls, format):
+        """Creates a column format object from another column format object
+        regardless of their type.
+
+        That is, this can convert a _ColumnFormat to an _AsciiColumnFormat
+        or vice versa at least in cases where a direct translation is possible.
+        """
+        return cls.from_recformat(format.recformat)
+
+
+class _ColumnFormat(_BaseColumnFormat):
+    """
+    Represents a FITS binary table column format.
+
+    This is an enhancement over using a normal string for the format, since the
+    repeat count, format code, and option are available as separate attributes,
+    and smart comparison is used.  For example 1J == J.
+    """
+
+    def __new__(cls, format):
+        self = super().__new__(cls, format)
+        self.repeat, self.format, self.option = _parse_tformat(format)
+        self.format = self.format.upper()
+        if self.format in ("P", "Q"):
+            # TODO: There should be a generic factory that returns either
+            # _FormatP or _FormatQ as appropriate for a given TFORMn
+            if self.format == "P":
+                recformat = _FormatP.from_tform(format)
+            else:
+                recformat = _FormatQ.from_tform(format)
+            # Format of variable length arrays
+            self.p_format = recformat.format
+        else:
+            self.p_format = None
+        return self
+
+    @classmethod
+    def from_recformat(cls, recformat):
+        """Creates a column format from a Numpy record dtype format."""
+        return cls(_convert_format(recformat, reverse=True))
+
+    @lazyproperty
+    def recformat(self):
+        """Returns the equivalent Numpy record format string."""
+        return _convert_format(self)
+
+    @lazyproperty
+    def canonical(self):
+        """
+        Returns a 'canonical' string representation of this format.
+
+        This is in the proper form of rTa where T is the single character data
+        type code, a is the optional part, and r is the repeat.  If repeat == 1
+        (the default) it is left out of this representation.
+        """
+        if self.repeat == 1:
+            repeat = ""
+        else:
+            repeat = str(self.repeat)
+
+        return f"{repeat}{self.format}{self.option}"
+
+
+class _AsciiColumnFormat(_BaseColumnFormat):
+    """Similar to _ColumnFormat but specifically for columns in ASCII tables.
+
+    The formats of ASCII table columns and binary table columns are inherently
+    incompatible in FITS.  They don't support the same ranges and types of
+    values, and even reuse format codes in subtly different ways.  For example
+    the format code 'Iw' in ASCII columns refers to any integer whose string
+    representation is at most w characters wide, so 'I' can represent
+    effectively any integer that will fit in a FITS columns.  Whereas for
+    binary tables 'I' very explicitly refers to a 16-bit signed integer.
+
+    Conversions between the two column formats can be performed using the
+    ``to/from_binary`` methods on this class, or the ``to/from_ascii``
+    methods on the `_ColumnFormat` class.  But again, not all conversions are
+    possible and may result in a `ValueError`.
+    """
+
+    def __new__(cls, format, strict=False):
+        self = super().__new__(cls, format)
+        self.format, self.width, self.precision = _parse_ascii_tformat(format, strict)
+
+        # If no width has been specified, set the dtype here to default as well
+        if format == self.format:
+            self.recformat = ASCII2NUMPY[format]
+
+        # This is to support handling logical (boolean) data from binary tables
+        # in an ASCII table
+        self._pseudo_logical = False
+        return self
+
+    @classmethod
+    def from_column_format(cls, format):
+        inst = cls.from_recformat(format.recformat)
+        # Hack
+        if format.format == "L":
+            inst._pseudo_logical = True
+        return inst
+
+    @classmethod
+    def from_recformat(cls, recformat):
+        """Creates a column format from a Numpy record dtype format."""
+        return cls(_convert_ascii_format(recformat, reverse=True))
+
+    @lazyproperty
+    def recformat(self):
+        """Returns the equivalent Numpy record format string."""
+        return _convert_ascii_format(self)
+
+    @lazyproperty
+    def canonical(self):
+        """
+        Returns a 'canonical' string representation of this format.
+
+        This is in the proper form of Tw.d where T is the single character data
+        type code, w is the width in characters for this field, and d is the
+        number of digits after the decimal place (for format codes 'E', 'F',
+        and 'D' only).
+        """
+        if self.format in ("E", "F", "D"):
+            return f"{self.format}{self.width}.{self.precision}"
+
+        return f"{self.format}{self.width}"
+
+
+class _FormatX(str):
+    """For X format in binary tables."""
+
+    def __new__(cls, repeat=1):
+        nbytes = ((repeat - 1) // 8) + 1
+        # use an array, even if it is only ONE u1 (i.e. use tuple always)
+        obj = super().__new__(cls, repr((nbytes,)) + "u1")
+        obj.repeat = repeat
+        return obj
+
+    def __getnewargs__(self):
+        return (self.repeat,)
+
+    @property
+    def tform(self):
+        return f"{self.repeat}X"
+
+
+# TODO: Table column formats need to be verified upon first reading the file;
+# as it is, an invalid P format will raise a VerifyError from some deep,
+# unexpected place
+class _FormatP(str):
+    """For P format in variable length table."""
+
+    # As far as I can tell from my reading of the FITS standard, a type code is
+    # *required* for P and Q formats; there is no default
+    _format_re_template = (
+        r"(?P<repeat>\d+)?{}(?P<dtype>[LXBIJKAEDCM])(?:\((?P<max>\d*)\))?"
+    )
+    _format_code = "P"
+    _format_re = re.compile(_format_re_template.format(_format_code))
+    _descriptor_format = "2i4"
+
+    def __new__(cls, dtype, repeat=None, max=None):
+        obj = super().__new__(cls, cls._descriptor_format)
+        obj.format = NUMPY2FITS[dtype]
+        obj.dtype = dtype
+        obj.repeat = repeat
+        obj.max = max
+        return obj
+
+    def __getnewargs__(self):
+        return (self.dtype, self.repeat, self.max)
+
+    @classmethod
+    def from_tform(cls, format):
+        m = cls._format_re.match(format)
+        if not m or m.group("dtype") not in FITS2NUMPY:
+            raise VerifyError(f"Invalid column format: {format}")
+        repeat = m.group("repeat")
+        array_dtype = m.group("dtype")
+        max = m.group("max")
+        if not max:
+            max = None
+        return cls(FITS2NUMPY[array_dtype], repeat=repeat, max=max)
+
+    @property
+    def tform(self):
+        repeat = "" if self.repeat is None else self.repeat
+        max = "" if self.max is None else self.max
+        return f"{repeat}{self._format_code}{self.format}({max})"
+
+
+class _FormatQ(_FormatP):
+    """Carries type description of the Q format for variable length arrays.
+
+    The Q format is like the P format but uses 64-bit integers in the array
+    descriptors, allowing for heaps stored beyond 2GB into a file.
+    """
+
+    _format_code = "Q"
+    _format_re = re.compile(_FormatP._format_re_template.format(_format_code))
+    _descriptor_format = "2i8"

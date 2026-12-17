@@ -1,0 +1,35 @@
+Done. The fix is in place and verified.
+
+## Root cause
+
+In signature mode, the Python domain parses return annotations via `_parse_annotation` (`sphinx/domains/python.py:71`), which always created the `pending_xref` with `reftype='class'`. CPython's intersphinx inventory documents `None` as `py:data`, which the `class` role doesn't search (it covers class/exception types), so intersphinx failed and `builtin_resolver` then stripped the node to plain text. Description mode already special-cases `None` to the `obj` role in `PyField`/`PyTypedField` (`sphinx/domains/python.py:264-287`), which searches all Python object types and resolves `py:data` `None`.
+
+Additionally, on Python 3.8+, `ast.parse('None')` yields `ast.Constant`, which `unparse` doesn't handle, so the simple `-> None` case takes the `except SyntaxError` fallback — meaning the fix had to apply to `make_xref` itself, not just the parsed-Text loop.
+
+## Fix
+
+```diff
+ def _parse_annotation(annotation: str) -> List[Node]:
+     """Parse type annotation."""
+     def make_xref(text: str) -> addnodes.pending_xref:
++        if text == 'None':
++            reftype = 'obj'
++        else:
++            reftype = 'class'
++
+         return pending_xref('', nodes.Text(text),
+-                            refdomain='py', reftype='class', reftarget=text)
++                            refdomain='py', reftype=reftype, reftarget=text)
+```
+
+## Verification
+
+- `.swe-bench/run-tests`: **28 passed** (`tests/test_domain_py.py`).
+- Offline HTML reproducer (autodoc + intersphinx pointed at a hand-built local inventory):
+  - Before fix: `f1` → plain `None`, `f2` → linked `int` (negative control reproduced the issue).
+  - After fix: `f1` → `<a ... href="https://docs.python.org/3/library/constants.html#None">None</a>`, `f2` → linked `int` (functions.html#int).
+  - `autodoc_typehints='description'`: both links still present, unchanged.
+- Attribute checks: `_parse_annotation('None')` → `refdomain='py', reftype='obj', reftarget='None'`; `'int'` stays `reftype='class'`; the `.. py:function:: hello() -> None` directive path emits a `desc_returns` containing the `obj` xref.
+- Related suites (`test_ext_autodoc`, `test_ext_autodoc_configs`, `test_ext_intersphinx`, etc.) pass except two failures (`test_signature_annotations`, `test_cython`) that were confirmed identical on the unpatched baseline — pre-existing environment issues unrelated to this change.
+
+Final working-tree change: `sphinx/domains/python.py` (+6/−1), nothing else modified.

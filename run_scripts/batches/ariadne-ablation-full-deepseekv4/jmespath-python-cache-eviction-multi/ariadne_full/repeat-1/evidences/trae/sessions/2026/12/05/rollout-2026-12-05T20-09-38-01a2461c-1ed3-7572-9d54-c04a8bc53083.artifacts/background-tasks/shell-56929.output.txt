@@ -1,0 +1,152 @@
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..0c397d8 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -294,6 +294,13 @@ class TestMergedLists(unittest.TestCase):
+              ["nine"], ["ten"]])
+ 
+ 
++class _CacheMutatedDuringIteration(dict):
++    """A cache that reports a size change while its oldest key is read."""
++
++    def __iter__(self):
++        raise RuntimeError('dictionary changed size during iteration')
++
++
+ class TestParserCaching(unittest.TestCase):
+     def test_compile_lots_of_expressions(self):
+         # We have to be careful here because this is an implementation detail
+@@ -304,8 +311,9 @@ class TestParserCaching(unittest.TestCase):
+         compiled2 = []
+         for i in range(parser.Parser._MAX_SIZE + 1):
+             compiled.append(p.parse('foo%s' % i))
+-        # Rerun the test and half of these entries should be from the
+-        # cache but they should still be equal to compiled.
++        # Rerun the parse.  The cache is bounded and keeps only the most
++        # recent _MAX_SIZE expressions via single-entry FIFO eviction, but
++        # every parse must still return a result equal to the first pass.
+         for i in range(parser.Parser._MAX_SIZE + 1):
+             compiled2.append(p.parse('foo%s' % i))
+         self.assertEqual(len(compiled), len(compiled2))
+@@ -313,6 +321,46 @@ class TestParserCaching(unittest.TestCase):
+             [expr.parsed for expr in compiled],
+             [expr.parsed for expr in compiled2])
+ 
++    def test_max_size_is_512(self):
++        self.assertEqual(parser.Parser._MAX_SIZE, 512)
++
++    def test_fifo_evicts_single_oldest_entry(self):
++        p = parser.Parser()
++        p.purge()
++        expressions = ['foo%s' % i for i in range(parser.Parser._MAX_SIZE)]
++        for expression in expressions:
++            p.parse(expression)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
++        # One more expression overflows the cache by exactly one entry: only
++        # the oldest inserted entry is evicted (no bulk clear).
++        p.parse('foo_overflow')
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn(expressions[0], parser.Parser._CACHE)
++        self.assertIn('foo_overflow', parser.Parser._CACHE)
++        for expression in expressions[1:]:
++            self.assertIn(expression, parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_reorder(self):
++        p = parser.Parser()
++        p.purge()
++        p.parse('a')
++        p.parse('b')
++        # Hitting 'a' must not move it behind 'b' (FIFO, not LRU).
++        p.parse('a')
++        for i in range(parser.Parser._MAX_SIZE - 2):
++            p.parse('fill%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertIn('a', parser.Parser._CACHE)
++        self.assertIn('b', parser.Parser._CACHE)
++
++        # Overflow by one: the oldest entry 'a' must be evicted before 'b'.
++        p.parse('overflow')
++        self.assertNotIn('a', parser.Parser._CACHE)
++        self.assertIn('b', parser.Parser._CACHE)
++        self.assertIn('overflow', parser.Parser._CACHE)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
+     def test_cache_purge(self):
+         p = parser.Parser()
+         first = p.parse('foo')
+@@ -324,19 +372,60 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_eviction_on_empty_cache_does_not_raise(self):
++        p = parser.Parser()
++        p.purge()
++        # An already-empty cache during eviction must be a silent no-op
++        # (no StopIteration propagating to the caller) and the freshly
++        # parsed result is never written back by the eviction path.
++        p._free_cache_entries()
++        self.assertEqual(len(parser.Parser._CACHE), 0)
++
++    def test_eviction_when_oldest_key_already_removed(self):
++        p = parser.Parser()
++        p.purge()
++        p.parse('a')
++        p.parse('b')
++        # Simulate another executor having already removed the oldest key.
++        parser.Parser._CACHE.pop('a', None)
++        # Eviction must not raise KeyError/StopIteration; the remaining 'b'
++        # is now the oldest entry and is evicted normally.
++        p._free_cache_entries()
++        self.assertNotIn('b', parser.Parser._CACHE)
++        self.assertEqual(len(parser.Parser._CACHE), 0)
++
++    def test_eviction_when_cache_mutated_during_iteration(self):
++        p = parser.Parser()
++        p.purge()
++        original_cache = parser.Parser._CACHE
++        parser.Parser._CACHE = _CacheMutatedDuringIteration()
++        try:
++            # A cache that changes size while its oldest key is read must
++            # not propagate a RuntimeError to the caller.
++            p._free_cache_entries()
++        finally:
++            parser.Parser._CACHE = original_cache
++        self.assertEqual(len(original_cache), 0)
++
+     def test_thread_safety_of_cache(self):
+         errors = []
++        results = {}
++        lock = threading.Lock()
+         expressions = [
+             ''.join(random.choice(string.ascii_letters) for _ in range(3))
+             for _ in range(2000)
+         ]
++
+         def worker():
+             p = parser.Parser()
+             for expression in expressions:
+                 try:
+-                    p.parse(expression)
++                    parsed = p.parse(expression)
+                 except Exception as e:
+                     errors.append(e)
++                else:
++                    with lock:
++                        results.setdefault(expression, parsed)
+ 
+         threads = []
+         for i in range(10):
+@@ -347,6 +436,12 @@ class TestParserCaching(unittest.TestCase):
+             thread.join()
+ 
+         self.assertEqual(errors, [])
++        # Cache eviction contention must not change the result: every
++        # returned result must equal a fresh parse of the same expression.
++        fresh_parser = parser.Parser()
++        for expression, parsed in results.items():
++            self.assertEqual(
++                parsed.parsed, fresh_parser._do_parse(expression).parsed)
+ 
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):

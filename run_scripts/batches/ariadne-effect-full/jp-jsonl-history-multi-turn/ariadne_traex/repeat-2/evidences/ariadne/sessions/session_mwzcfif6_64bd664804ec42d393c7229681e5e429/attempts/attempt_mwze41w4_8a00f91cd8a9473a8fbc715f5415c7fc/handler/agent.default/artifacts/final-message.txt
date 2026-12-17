@@ -1,0 +1,30 @@
+已完成以真实 JP 子进程为被测对象的回归测试，本地验证全部通过。
+
+## 新增测试（`jp_subprocess_test.go`）
+
+1. **流式输出测试** `TestJSONLSubprocessStreamsFirstRecordBeforeStdinClose`
+   - 在临时目录 `go build` 出真实 `jp` 二进制并启动子进程。
+   - 通过 stdin 管道写入第一条完整记录 `{"a":1}` 后**保持 stdin 开启**，随后在**关闭 stdin 之前**用带超时的读（`readLineWithTimeout`，读操作放在 goroutine + `select`/`time.After` 中，超时即失败而非挂死）从 stdout 读到 `1`，证明程序在 stdin 未关闭时即流式输出。
+   - 之后再关闭 stdin、排空 stdout（`drainAll` 同样带超时，读到 EOF 即表示进程已退出）、`cmd.Wait` 校验退出码 0。
+   - 用 `defer` 保证 stdin 关闭、进程被杀、`Wait` 被消费（只 reaping 一次），`t.TempDir()` 自动清理临时目录。
+
+2. **skip 超长行场景** `TestJSONLSubprocessSkipOverlongRecord`
+   - 以 `--jsonl --on-error=skip --max-record-bytes=8 a` 启动子进程，输入 `{"a":1}` + 100 字节超长行 + `{"a":3}`。
+   - 用 `exec.CommandContext` + `context.WithTimeout` 提供等待超时保护，`cmd.Run` 后校验：
+     - 退出码为 2；
+     - stdout 为 `"1\n3\n"`（超长行被丢弃、下一条正常记录仍被处理并输出）；
+     - stderr 含 `line 2`（与实际超长行所在物理行一致）与 `exceeds`。
+
+## 实现缺陷排查结论
+
+两个子进程测试暴露的是**测试脚手架自身**的问题（`cmd.Wait()` 会关闭 stdout 管道，先 Wait 再读会读空），已按正确顺序修正为「先读/排空、后 Wait」，或用 `bytes.Buffer` 直接承接输出。被测实现（`jp.go`）的流式输出、skip 恢复、物理行号与退出码行为均已验证正确，**本轮无需改动实现**，既有能力不回退。
+
+## 验证结果
+
+- `gofmt -l` 干净；`go vet ./...` ✅
+- `go test ./...` ✅（含全部既有单测 + 2 个新子进程测试）
+- `go test -race ./...` ✅（子进程测试的 goroutine/超时/清理无数据竞争）
+- `go test -coverprofile=coverage.out ./...` ✅ **实测语句覆盖率 81.1%**
+- 既有 bats CLI 用例 11 项全部通过，旧模式行为不变
+
+未执行 CI 编译/部署/功能测试阶段，未执行 AB/CD。产物为新增 `jp_subprocess_test.go`（`jp.go`、`jp_test.go` 本轮无改动，仍为会话累计修改），`coverage.out` 为覆盖率命令生成。

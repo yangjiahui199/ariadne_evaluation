@@ -1,0 +1,83 @@
+修复完成。以下是完整记录。
+
+## 根因
+
+`ColumnTransformer.set_output`（`sklearn/compose/_column_transformer.py:275`）只遍历 `self.transformers` 与 `self.transformers_`：
+
+- `self.transformers` 不包含 remainder；
+- `self.transformers_` 仅在 fit 之后才存在，且 issue 中是在 `fit_transform` 之前调用 `set_output`。
+
+因此 remainder estimator 从未收到 `_sklearn_output_config`，其输出保持为 numpy 数组。结果收集时 `_hstack` 中约 L853 的判断：
+
+```python
+if config["dense"] == "pandas" and all(hasattr(X, "iloc") for X in Xs):
+```
+
+因 remainder 输出无 `.iloc` 而失败，回退到 `np.hstack`，bool 列被转成 int，最终结果未按 pandas 语义正确拼接。
+
+## 源码修复
+
+`sklearn/compose/_column_transformer.py:303-307`，在设置显式 transformer 之后，同样对 remainder estimator 调用 `_safe_set_output`（`"passthrough"`/`"drop"` 跳过；fit 后 remainder 已在 `transformers_` 中，重复设置无副作用）：
+
+```python
+        if self.remainder not in {"passthrough", "drop"}:
+            _safe_set_output(self.remainder, transform=transform)
+```
+
+同时更新了 docstring：set_output 作用于 `transformers`、`transformers_` 和 `remainder`。
+
+## 复现验证（issue 原示例）
+
+```
+       a  b          # out1, remainder=VarianceThreshold()
+0   True  1
+1  False  2
+2   True  3
+a     bool
+b    int64
+       a  b          # out2, 显式第二个 transformer
+0   True  1
+1  False  2
+2   True  3
+a     bool
+b    int64
+out1 equals out2 exactly   (pd.testing.assert_frame_equal 通过)
+```
+
+额外验证通过：`fit` 后 `transform`、fit 后再 `set_output`、`verbose_feature_names_out=True`（`remainder__b` 前缀）、不同 index 对齐、嵌套 Pipeline 传播、`set_output(transform="default")` 复位；`passthrough`/`drop` 行为不变。
+
+## 测试证据
+
+- `.swe-bench/run-tests`（`sklearn/compose/tests/test_column_transformer.py`）：**188 passed**
+- `.swe-bench/run-tests sklearn/compose/tests`：**393 passed**
+- `pytest sklearn/utils/tests/test_set_output.py`：**16 passed**
+- `pytest sklearn/tests/test_common.py -k ColumnTransformer`：**2 passed**
+
+## Git 证据
+
+```
+$ git status --short
+ M sklearn/compose/_column_transformer.py
+
+$ git diff --stat
+ sklearn/compose/_column_transformer.py | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+```
+
+```diff
+@@ -275,8 +275,8 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+-        Calling `set_output` will set the output of all estimators in `transformers`
+-        and `transformers_`.
++        Calling `set_output` will set the output of all estimators in `transformers`,
++        `transformers_`, and `remainder`.
+@@ -303,6 +303,9 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+         for trans in transformers:
+             _safe_set_output(trans, transform=transform)
+ 
++        if self.remainder not in {"passthrough", "drop"}:
++            _safe_set_output(self.remainder, transform=transform)
++
+         return self
+```
+
+改动已保留在工作区，未修改测试文件、未提交、未联网。

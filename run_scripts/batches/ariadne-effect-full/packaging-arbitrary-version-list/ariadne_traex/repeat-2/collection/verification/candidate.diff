@@ -1,0 +1,126 @@
+--- baseline/CHANGELOG.rst
++++ candidate/CHANGELOG.rst
+@@ -3,6 +3,12 @@
+ 
+ *unreleased*
+ ~~~~~~~~~~~~
++
++Bugfixes:
++
++* Accept ``===`` arbitrary versions followed by a whitespace-separated
++  specifier, e.g. ``example===custom,>= 1``, by treating the comma as the
++  specifier separator again instead of swallowing the following operator.
+ 
+ Removals:
+ 
+--- baseline/src/packaging/_parser.py
++++ candidate/src/packaging/_parser.py
+@@ -309,6 +309,15 @@
+     return specifiers
+ 
+ 
++# Operators that can directly follow a `===` arbitrary version inside a single
++# SPECIFIER token. The tokenizer's arbitrary-version rule matches any run of
++# non-whitespace / non-semicolon / non-closing-paren characters, so a following
++# ``,<operator>`` is swallowed when the next specifier separates its operator
++# and version with whitespace (e.g. ``===custom,>= 1``). ``_parse_version_many``
++# hands that comma + operator back so the comma stays a specifier separator.
++_ARBITRARY_TAIL_OPERATORS = frozenset({"===", "==", "~=", "!=", "<=", ">=", "<", ">"})
++
++
+ def _parse_version_many(tokenizer: Tokenizer) -> str | SpecifierSet:
+     """
+     version_many = (SPECIFIER (WS? COMMA WS? SPECIFIER)*)?
+@@ -323,6 +332,15 @@
+     while tokenizer.check("SPECIFIER"):
+         span_start = tokenizer.position
+         specifier = tokenizer.read().text
++        if specifier.startswith("===") and "," in specifier:
++            arbitrary, _, trailing = specifier.rpartition(",")
++            if trailing in _ARBITRARY_TAIL_OPERATORS:
++                # The `===` arbitrary version swallowed the comma + operator of
++                # the following specifier (``===custom,>= 1``). Keep only the
++                # arbitrary version and rewind to the comma so the loop below
++                # treats it as the specifier separator again.
++                specifier = arbitrary
++                tokenizer.position = span_start + len(arbitrary)
+         parsed_specifiers += specifier
+         if tokenizer.check("VERSION_PREFIX_TRAIL", peek=True):
+             message = ".* suffix can only be used with `==` or `!=` operators"
+--- baseline/tests/test_requirements.py
++++ candidate/tests/test_requirements.py
+@@ -249,6 +249,74 @@
+     assert round_tripped_marker.evaluate() is False
+ 
+ 
++@pytest.mark.parametrize(
++    ("requirement", "expected"),
++    [
++        # Arbitrary version first, followed by a whitespace-separated specifier.
++        ("example===custom,>= 1", {("===", "custom"), (">=", "1")}),
++        # Arbitrary version in the middle of the specifier list.
++        ("example>=1,===custom", {("===", "custom"), (">=", "1")}),
++        ("example>=1,===custom,< 2", {("===", "custom"), (">=", "1"), ("<", "2")}),
++        # Arbitrary version on its own (single, at the end).
++        ("example===custom", {("===", "custom")}),
++    ],
++)
++def test_arbitrary_version_mixed_with_spaced_specifier(
++    requirement: str, expected: set[tuple[str, str]]
++) -> None:
++    req = Requirement(requirement)
++    assert {(s.operator, s.version) for s in req.specifier} == expected
++
++
++def test_arbitrary_version_preserves_extras_parens_and_marker() -> None:
++    req = Requirement("example[foo]===custom,>= 1")
++    assert req.extras == {"foo"}
++    assert {(s.operator, s.version) for s in req.specifier} == {
++        ("===", "custom"),
++        (">=", "1"),
++    }
++
++    req = Requirement("example(===custom,>= 1)")
++    assert {(s.operator, s.version) for s in req.specifier} == {
++        ("===", "custom"),
++        (">=", "1"),
++    }
++
++    req = Requirement('example===custom,>= 1; python_version >= "3.8"')
++    assert req.marker is not None
++    assert str(req.marker) == 'python_version >= "3.8"'
++    assert {(s.operator, s.version) for s in req.specifier} == {
++        ("===", "custom"),
++        (">=", "1"),
++    }
++
++
++@pytest.mark.parametrize(
++    "requirement",
++    [
++        "example>=",  # ordinary specifier missing its version
++        "example===custom,>=x",  # bad version after an arbitrary version
++        "example===custom,>= 1.bad",  # bad spaced version after an arbitrary version
++        "example===,>=1",  # arbitrary version with no value
++        "example===custom,>= ",  # operator with no version at all
++    ],
++)
++def test_arbitrary_version_still_rejects_invalid_specifiers(
++    requirement: str,
++) -> None:
++    with pytest.raises(InvalidRequirement):
++        Requirement(requirement)
++
++
++def test_arbitrary_version_fix_keeps_existing_parsing() -> None:
++    assert Requirement("example==1.0").specifier == SpecifierSet("==1.0")
++    assert Requirement("example>=1,<2").specifier == SpecifierSet(">=1,<2")
++    assert Requirement("example===custom").specifier == SpecifierSet("===custom")
++    url_req = Requirement("name @ https://example.com")
++    assert url_req.url == "https://example.com"
++    assert url_req.specifier == SpecifierSet()
++
++
+ class TestRequirementParsing:
+     @pytest.mark.parametrize(
+         "marker",

@@ -1,0 +1,200 @@
+--- T4/jsonl_test.go
++++ T5/jsonl_test.go
+@@ -3,11 +3,14 @@
+ import (
+ 	"bufio"
+ 	"bytes"
++	"context"
+ 	"errors"
+ 	"flag"
+ 	"io"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
++	"runtime"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -703,3 +706,182 @@
+ 		t.Fatalf("output = %q, want %q", out, "\"bar\"\n")
+ 	}
+ }
++
++// buildJPBinary compiles the real jp CLI into dir and returns the binary path.
++// Building and running the actual binary (rather than calling runJSONL directly)
++// exercises the full CLI end to end: flag parsing, the main entrypoint, exit
++// codes and the os.Stdout pipe the subprocess writes to.
++func buildJPBinary(t *testing.T, dir string) string {
++	t.Helper()
++	_, thisFile, _, ok := runtime.Caller(0)
++	if !ok {
++		t.Fatal("runtime.Caller failed")
++	}
++	bin := filepath.Join(dir, "jp")
++	cmd := exec.Command("go", "build", "-o", bin, ".")
++	cmd.Dir = filepath.Dir(thisFile)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("go build: %v\n%s", err, out)
++	}
++	return bin
++}
++
++// readLineWithTimeout reads one line from r, failing the test if no line is
++// available within d. The buffered channel lets a reader goroutine left blocked
++// by a failed test exit without leaking once the subprocess is reaped.
++func readLineWithTimeout(t *testing.T, r *bufio.Reader, d time.Duration) string {
++	t.Helper()
++	type result struct {
++		line string
++		err  error
++	}
++	ch := make(chan result, 1)
++	go func() {
++		line, err := r.ReadString('\n')
++		ch <- result{line, err}
++	}()
++	select {
++	case res := <-ch:
++		if res.err != nil {
++			t.Fatalf("read line: %v", res.err)
++		}
++		return res.line
++	case <-time.After(d):
++		t.Fatalf("timed out after %v waiting for output", d)
++		return ""
++	}
++}
++
++// reapOnCleanup closes stdin and, if the test body has not already waited for
++// the process, kills and reaps it so a failing test never leaks a child.
++func reapOnCleanup(t *testing.T, cmd *exec.Cmd, stdin io.Closer) {
++	t.Helper()
++	t.Cleanup(func() {
++		stdin.Close()
++		if cmd.ProcessState == nil {
++			cmd.Process.Kill()
++			cmd.Wait()
++		}
++	})
++}
++
++// TestJSONLSubprocessStreamsOutputBeforeEOF starts the real jp binary as a
++// subprocess, writes one complete record while keeping stdin open, and verifies
++// the first result is already readable from stdout before stdin reaches EOF.
++func TestJSONLSubprocessStreamsOutputBeforeEOF(t *testing.T) {
++	bin := buildJPBinary(t, t.TempDir())
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, bin, "--jsonl", "foo")
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatalf("stdin pipe: %v", err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatalf("stdout pipe: %v", err)
++	}
++	stderr, err := cmd.StderrPipe()
++	if err != nil {
++		t.Fatalf("stderr pipe: %v", err)
++	}
++
++	if err := cmd.Start(); err != nil {
++		t.Fatalf("start: %v", err)
++	}
++	reapOnCleanup(t, cmd, stdin)
++
++	// Write the first complete record but keep stdin open: the result must be
++	// readable now, before any EOF is sent.
++	if _, err := stdin.Write([]byte("{\"foo\":\"bar\"}\n")); err != nil {
++		t.Fatalf("write stdin: %v", err)
++	}
++	line := readLineWithTimeout(t, bufio.NewReader(stdout), 5*time.Second)
++	if line != "\"bar\"\n" {
++		t.Fatalf("first output line = %q, want %q", line, "\"bar\"\n")
++	}
++
++	// Close stdin and confirm the process finishes cleanly with no further
++	// output and exit code 0.
++	if err := stdin.Close(); err != nil {
++		t.Fatalf("close stdin: %v", err)
++	}
++	var rest, errBuf bytes.Buffer
++	if _, err := io.Copy(&rest, stdout); err != nil {
++		t.Fatalf("read rest of stdout: %v", err)
++	}
++	if _, err := io.Copy(&errBuf, stderr); err != nil {
++		t.Fatalf("read stderr: %v", err)
++	}
++	if err := cmd.Wait(); err != nil {
++		t.Fatalf("wait: %v (stderr=%s)", err, errBuf.String())
++	}
++	if rest.String() != "" {
++		t.Fatalf("unexpected extra stdout = %q", rest.String())
++	}
++}
++
++// TestJSONLSubprocessSkipOverlongRecovers starts the real jp binary with
++// --jsonl --on-error=skip and a small --max-record-bytes, feeds it a normal
++// record, an overlong record, then another normal record, and verifies the
++// overlong record is discarded with the correct physical line number, the later
++// record is still processed, and the process exits with code 2.
++func TestJSONLSubprocessSkipOverlongRecovers(t *testing.T) {
++	bin := buildJPBinary(t, t.TempDir())
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, bin, "--jsonl", "--on-error=skip", "--max-record-bytes=2", "foo")
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatalf("stdin pipe: %v", err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatalf("stdout pipe: %v", err)
++	}
++	stderr, err := cmd.StderrPipe()
++	if err != nil {
++		t.Fatalf("stderr pipe: %v", err)
++	}
++
++	if err := cmd.Start(); err != nil {
++		t.Fatalf("start: %v", err)
++	}
++	reapOnCleanup(t, cmd, stdin)
++
++	// normal record (line 1) -> overlong record (line 2) -> normal record
++	// (line 3). The overlong line is written in a single Write; the child drains
++	// and discards it as it streams, so this does not deadlock.
++	if _, err := stdin.Write([]byte("12\n")); err != nil {
++		t.Fatalf("write line 1: %v", err)
++	}
++	if _, err := stdin.Write([]byte(strings.Repeat("x", 1024*1024) + "\n")); err != nil {
++		t.Fatalf("write overlong line: %v", err)
++	}
++	if _, err := stdin.Write([]byte("34\n")); err != nil {
++		t.Fatalf("write line 3: %v", err)
++	}
++	if err := stdin.Close(); err != nil {
++		t.Fatalf("close stdin: %v", err)
++	}
++
++	var outBuf, errBuf bytes.Buffer
++	if _, err := io.Copy(&outBuf, stdout); err != nil {
++		t.Fatalf("read stdout: %v", err)
++	}
++	if _, err := io.Copy(&errBuf, stderr); err != nil {
++		t.Fatalf("read stderr: %v", err)
++	}
++	err = cmd.Wait()
++	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 {
++		t.Fatalf("wait: exit = %v, want 2 (stderr=%s)", err, errBuf.String())
++	}
++	if got, want := outBuf.String(), "null\nnull\n"; got != want {
++		t.Fatalf("output = %q, want %q (records 1 and 3)", got, want)
++	}
++	if !strings.Contains(errBuf.String(), "line 2") {
++		t.Fatalf("stderr = %q, want physical line number 2", errBuf.String())
++	}
++}

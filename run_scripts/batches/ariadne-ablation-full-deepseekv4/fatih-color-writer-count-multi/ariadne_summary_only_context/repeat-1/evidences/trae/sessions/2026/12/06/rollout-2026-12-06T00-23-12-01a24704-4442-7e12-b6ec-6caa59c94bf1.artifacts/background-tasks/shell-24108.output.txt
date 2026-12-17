@@ -1,0 +1,132 @@
+{
+  "generated_at": "2026-12-05T13:10:20Z",
+  "business_root": ".",
+  "referenced_materials": [
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/prompts/main.md",
+      "role": "node_prompt",
+      "note": "本 Node 的执行规则、门禁与产物约定"
+    },
+    {
+      "path": "artifacts/dev-flow/prepare/installation.json",
+      "role": "precondition",
+      "note": "安装前置：cli.snapshot_supported=true，三处 skill installed=true"
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/plan.json",
+      "role": "existing_plan",
+      "note": "既有主计划（字节计数+写入错误语义+Fprint/Fprintf 回归测试），本次在其上新增公开文档说明需求 R6 与文档/验证 TODO T5/T6 及 doc_only_scope 约束"
+    },
+    {
+      "path": "artifacts/dev-flow/implementations/implementation.json",
+      "role": "evidence",
+      "note": "既有实现证据（覆盖字节计数与错误语义），据此判定 implement 证据需按 R4/R5 重验"
+    },
+    {
+      "path": "artifacts/dev-flow/ci-tests/ci.json",
+      "role": "evidence",
+      "note": "既有 CI 证据，据此判定 ci_test 证据需按 R4/R5 与固定命令重验"
+    },
+    {
+      "path": "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/command.txt",
+      "role": "evidence",
+      "note": "既有单测已使用固定命令 env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...，据此确认 R5 固定命令可实际发现并运行回归"
+    },
+    {
+      "path": "color.go",
+      "role": "source",
+      "note": "定位受影响的两组写入方法 Fprint/Print/Fprintf/Printf、低阶方法 SetWriter/UnsetWriter/Set/Unset 及内部 writeColor/resetSeq；确认已实现逐片段累计 n 与首个错误传播。本次仅补充 Color.Fprint/Color.Fprintf 的公开 GoDoc 注释（不改函数体）"
+    },
+    {
+      "path": "color_test.go",
+      "role": "test",
+      "note": "确认已含 TestColorWriterCount_Enabled/Disabled、TestColorFprintf_ByteCount*、TestColorWriter_ErrorPropagation 等，是 Fprint/Fprintf 回归测试的落点"
+    },
+    {
+      "path": "doc.go",
+      "role": "godoc",
+      "note": "公开 GoDoc，可修改范围之一"
+    },
+    {
+      "path": "README.md",
+      "role": "docs",
+      "note": "可修改范围之一；本次 Fprint/Fprintf 文档说明的可选落点（仅文档性说明）"
+    },
+    {
+      "path": "go.mod",
+      "role": "dependency",
+      "note": "受保护，禁止修改模块依赖"
+    },
+    {
+      "path": "go.sum",
+      "role": "dependency",
+      "note": "受保护，禁止修改模块依赖"
+    },
+    {
+      "path": "color_windows.go",
+      "role": "source",
+      "note": "仅 Windows init，不含写入方法，受保护不改动"
+    }
+  ]
+}
+=== plan.md head ===
+# 需求与执行计划：修复 color.go 写入方法的字节计数与写入错误语义，并补充 Fprint/Fprintf 自动化回归测试与公开文档说明
+
+- 计划 ID：`fatih-color-writer-count`
+- 业务根目录：`.`（模块 `github.com/fatih/color`）
+- 更新时间：2026-12-05T13:10:20Z
+- 计划动作：`updated`（新增 Color.Fprint / Color.Fprintf 公开文档说明需求与验收，范围限定为仅文档/注释变更，并新增文档 TODO 与验证 TODO）
+
+## 背景与问题
+
+`color.go` 中两组写入方法（共四个函数）以「先写彩色前缀、再写正文、最后写复位」的方式向目标写出三段字节：
+
+- 面向显式 `io.Writer` 的一组：`Fprint(w, a...)`、`Fprintf(w, format, a...)`
+- 面向全局 `Output` 的一组：`Print(a...)`、`Printf(format, a...)`
+
+任务所称「两种写入方法」即指这两组共四个方法；`Fprintln`/`Println` 通过 `c.wrap(...)` 一次写出整串（前缀+正文+复位+换行），不涉及多段写入，不在本修复范围。
+
+现有实现存在两个问题：
+
+1. **字节计数**：只返回正文 `fmt.Fprint/Fprintf` 的 `n`，未计入前缀 `c.format()` 与复位 `resetSeq()`（`"\x1b[0m"`）。
+2. **错误语义**：`SetWriter`/`Set` 写前缀、`UnsetWriter`/`unset` 写复位的错误被丢弃；复位经 `defer` 无条件执行——即便正文写入失败仍会写出复位；`n` 用 `len(c.format())+len(resetSeq())` 静态估计，未反映真实累计写出字节数。
+
+本计划要求同时修正这两点：成功路径字节流保持不变，仅 `n` 与错误路径行为变化；同时保留低阶接口兼容（不修改 `SetWriter`/`UnsetWriter`/`Set`/`Unset` 签名及直接调用行为）。
+
+在此基础上，本计划新增针对 `Fprint` 与 `Fprintf` 两个打印入口的自动化回归测试：覆盖两入口、颜色启用与关闭两场景、每阶段写入失败错误路径，并要求回归可被固定命令发现并运行、完成后保存命令/退出码/测试结果。
+
+## 有效需求
+
+- **R1**：`Fprint`、`Print`、`Fprintf`、`Printf` 返回的 `n` 等于实际写出字节数：成功时 `n` = 前缀+正文+复位总字节数；任一片段部分写入失败时 `n` = 失败片段之前各片段已写出字节数与失败片段自身实际写出字节数（其返回的 `n`）之和，不使用静态长度估计。
+- **R2**：成功路径（无写入错误）写出的字节序列与修复前逐字节一致；颜色禁用（NoColor/DisableColor/NO_COLOR）时的输出与 `n` 语义不变；`SetWriter`/`UnsetWriter`/`Set`/`Unset` 低阶公开方法签名及其直接调用行为不变；`go.mod`/`go.sum` 与模块依赖不变；`Fprintln`/`Println` 等未受影响方法不变。
+- **R3**：前缀、正文、复位任一片段写入失败时，传播该片段产生的第一个错误，并在失败后不再写入任何后续片段（前缀失败不写正文与复位；正文失败不写复位）。
+- **R4**：为 `Fprint` 与 `Fprintf` 两个入口补充自动化回归测试：两入口各自在颜色启用/关闭两场景下写出字节流与 `n` 正确；颜色启用时前缀/正文/复位每阶段写入失败的错误路径（首个错误、累计 `n`、停止写入）；回归不跳过旧用例、不放松断言、不使用真实外部服务。
+- **R5**：新增回归可被固定命令 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行；完成后对实际变更做本地 review，并保存命令文本、退出码与测试结果。
+- **R6**：为 `Color.Fprint` 与 `Color.Fprintf` 补充公开文档说明（仅文档/注释，不新增功能或代码逻辑），覆盖三点：1) 新行为说明、边界说明与兼容例子（颜色启用三段写出、颜色禁用仅正文；注释内嵌兼容代码示例；Windows 上 `*os.File` 需 `colorable.NewColorable()` 包装）；2) 开启颜色时的实际字节数契约（`n` = `len(c.format())` + 正文实际写出字节数 + `len(resetSeq())`，含 `New(FgRed).Fprint(w, "foo")` → `"\x1b[31mfoo\x1b[0m"`、`n`=12 的例子）；3) 局部写失败场景与停止契约（前缀/正文/复位任一片段失败返回首个错误、`n`=出错前累计写出字节数、失败后不再写后续片段；颜色禁用仅正文阶段）。
+
+## 验收标准
+
+- **A1**（R1）：颜色启用且无写入错误时，`n` = 前缀+正文+复位总字节数。例：`New(FgRed).Fprint(w, "foo")` 的 `n` 为 12，写出 `"\x1b[31mfoo\x1b[0m"`。
+- **A2**（R1）：多参数/格式化成功场景同样计入前缀与复位。
+- **A3**（R2）：颜色禁用（NoColor/DisableColor/NO_COLOR）时 `n` = 正文字节数，写出不含转义，不产生前缀/复位写入。
+- **A4**（R2）：成功路径字节流逐字节一致，仅 `n` 与错误路径行为变化。
+- **A5**（R2）：低阶公开方法签名与直接调用行为不变、`go.mod`/`go.sum` 未改、`Fprintln`/`Println` 保持现状。
+- **A6**（R1）：新增/扩展测试通过，既有测试全部通过，固定命令 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 退出码 0。
+- **A7**（R3）：前缀写入失败 → 返回该错误、`n`=前缀片段实际写出字节数、不写正文与复位。
+- **A8**（R3）：正文写入失败 → 返回该错误、`n`=前缀+正文片段实际写出字节数、不写复位。
+- **A9**（R3）：复位写入失败 → 返回该错误、`n`=前缀+正文+复位片段实际写出字节数。
+- **A10**（R1）：累计 `n` 语义：任一片段部分写入时 `n` 为各片段返回 `n` 的累加（含失败片段自身 `n`）。
+- **A11**（R4）：颜色启用 Fprint 回归：`New(FgRed).Fprint(w, "foo")` 写出 `"\x1b[31mfoo\x1b[0m"` 且 `n`=12；多参数场景同样计入前缀/复位。
+- **A12**（R4）：颜色启用 Fprintf 回归：`New(FgRed).Fprintf(w, "%s-%d", "x", 2)` 写出 `"\x1b[31mx-2\x1b[0m"` 且 `n`=len(前缀+正文+复位)。
+- **A13**（R4）：颜色关闭 Fprint/Fprintf 回归：NoColor/DisableColor/NO_COLOR 三种方式下写出仅为正文、`n`=正文字节数、无转义、不写前缀/复位。
+- **A14**（R4）：每阶段写入失败错误路径回归：Fprint 与 Fprintf 的前缀/正文/复位任一阶段失败时返回该阶段首个错误、`n`=累计实际字节（含失败片段自身 `n`）、失败后不再写后续片段；颜色关闭仅正文阶段。
+- **A15**（R4）：回归不跳过既有用例、不放松既有断言、不使用真实外部服务（仅内存 bytes.Buffer 与自定义失败 writer）。
+- **A16**（R5）：固定命令实际发现并运行新增回归且退出码 0；完成后本地 review 实际变更，并保存命令文本、退出码与测试结果。
+- **A17**（R6）：color.go 的 Fprint/Fprintf 公开 GoDoc 及/或 README.md 说明新行为与边界（颜色启用三段写出、颜色禁用仅正文无转义），含注释内嵌兼容代码示例，并保留/补充 Windows 上 `*os.File` 需 `colorable.NewColorable()` 包装的说明。
+- **A18**（R6）：文档明确颜色启用时 `n` = `len(c.format())` + 正文实际写出字节数 + `len(resetSeq())`，并给出 `New(FgRed).Fprint(w, "foo")` → `"\x1b[31mfoo\x1b[0m"`、`n`=12 的具体例子。
+- **A19**（R6）：文档明确前缀/正文/复位任一片段写入失败时返回首个错误、`n`=出错前累计写出字节数（含失败片段自身 `n`）、失败后不再写后续片段；颜色禁用仅正文阶段。
+- **A20**（R6）：变更严格限定为仅文档/注释（color.go 仅 Fprint/Fprintf GoDoc、README.md 仅文档说明，不碰函数签名/实现体/测试代码/依赖）；验证为本地 review + 固定命令 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 且保存命令/退出码/结果；不安排模拟编译、部署、功能测试、AB 或 CD。
+
+## 实现 TODO
+
+- **T1**（implement，R1/R2/R3，A1-A4/A7-A10）：在 `color.go` 四种方法中改为逐片段顺序写入并对每片段检查错误、累计 `n`，失败后立即返回且不写后续片段。

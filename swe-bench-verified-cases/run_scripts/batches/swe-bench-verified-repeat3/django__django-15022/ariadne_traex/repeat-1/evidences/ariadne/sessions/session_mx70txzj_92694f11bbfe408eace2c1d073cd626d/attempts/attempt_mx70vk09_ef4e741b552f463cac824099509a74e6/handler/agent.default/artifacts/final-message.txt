@@ -1,0 +1,36 @@
+已完成修复并验证。总结如下：
+
+## 源码修复
+
+`django/contrib/admin/options.py:1032` 的 `ModelAdmin.get_search_results()`：原先每个搜索词调用一次 `queryset.filter(or_queries)`，每次 filter 会重置可复用 join 集合，导致跨关系字段（如 `clientoffice__name`）按词重复产生 JOIN。现改为收集所有词级 OR `Q` 对象，用单个 `queryset.filter(models.Q(*term_queries))` 应用，使 ORM 在同一次 filter 内复用同一关联表别名。
+
+```python
+term_queries = []
+for bit in smart_split(search_term):
+    ...
+    term_queries.append(or_queries)
+queryset = queryset.filter(models.Q(*term_queries))
+```
+
+## 测试变更（tests/admin_changelist/tests.py）
+
+- 新增 `test_search_with_multiple_terms_and_relations`：3 个词跨 `child__name` 搜索时断言 `alias_map` 中 JOIN 数为 1、SQL 中 `JOIN` 出现 1 次、`may_have_duplicates` 为 True、结果正确。
+- 更新 `test_multiple_search_fields` 中 `('Mary Jonathan Duo', 1)` → `0`：共享单个 JOIN 后，多词 AND 必须由同一关联行满足，这是消除逐词 JOIN 的必然语义结果；其余所有用例期望不变。
+
+## 验证证据
+
+**JOIN 级（修复前 → 修复后，同一探针：3 个词，`search_fields = ['name', 'child__name']`）**
+- 修复前：`... LEFT OUTER JOIN "admin_changelist_child" ... LEFT OUTER JOIN "admin_changelist_child" T3 ... LEFT OUTER JOIN "admin_changelist_child" T4 ...`，JOIN 数 **3**。
+- 修复后：`... LEFT OUTER JOIN "admin_changelist_child" ON (...)`，JOIN 数 **1**；WHERE 为 `(name~alpha OR child.name~alpha) AND (name~beta OR child.name~beta) AND (...)`。
+
+**语义级**
+- 同词 OR：`'Other alpha'`（Other 在 `name`，alpha 在 `child__name`）→ 1 条；`'Concert'` 经 name/group__name 匹配 2 条。
+- 多词 AND：`'Mary zeta'` → 0；既有 `'Duo Woodstock'` → 0、`'Duo Concert'` → 1。
+- 无重复：一个 parent 下两条子记录都命中时，changelist 通过 `EXISTS(... LIMIT 1)` 包装，最终 `count() == 1`；既有 `test_no_duplicates_*` 测试均通过。
+- 边界不变：纯空白搜索词不追加 WHERE；引号短语搜索正常；单词搜索仍为 1 个 JOIN。
+
+**测试命令与结果（使用 `.swe-bench/run-tests`）**
+- `./.swe-bench/run-tests` → `Ran 68 tests ... OK (skipped=6)`
+- `./.swe-bench/run-tests admin_views.test_autocomplete_view` → `Ran 87 tests ... OK (skipped=9)`
+
+最终改动仅保留在 `django/contrib/admin/options.py` 与 `tests/admin_changelist/tests.py`，临时探针文件已删除。

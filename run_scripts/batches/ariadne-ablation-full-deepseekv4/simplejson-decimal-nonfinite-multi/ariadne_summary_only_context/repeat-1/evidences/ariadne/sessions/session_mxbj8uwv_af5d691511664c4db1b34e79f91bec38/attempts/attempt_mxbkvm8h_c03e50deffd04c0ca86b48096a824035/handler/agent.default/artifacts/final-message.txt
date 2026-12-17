@@ -1,0 +1,48 @@
+本地验证与证据收集已完成。以下是完整结果。
+
+## 1. 双后端测试通过
+
+**全量 `_cibw_runner`**（`python3.11 -m simplejson.tests._cibw_runner .`，同一进程先跑 C speedups 路径、再经 `NoExtensionTestSuite` 跑纯 Python 路径）：
+
+```
+Ran 460 tests in 1.187s
+OK (skipped=71)
+```
+
+**`test_decimal.py` 双后端聚焦验证**（C 与纯 Python 各 13 个用例，全部通过）：
+
+| 路径 | 结果 |
+|---|---|
+| C speedups | ran=13 ok=13 failures=0 errors=0 |
+| 纯 Python（`_toggle_speedups(False)`） | ran=13 ok=13 failures=0 errors=0 |
+
+新增用例 `test_decimal_precision`、`test_decimal_precision_nested`、`test_decimal_nonfinite_{allow,deny,ignore,nested,key}` 均在两条路径通过。
+
+## 2. 精度保留证据（与 str/repr 一致）
+
+`simplejson/encoder.py:372-394` 的 `decimalstr` 与 `simplejson/_speedups.c:2835-2887` 的 `encoder_encode_decimal` 对有限 Decimal 走 `str()`，两条路径对全部样本（含尾随零）均不丢位：
+
+```
+1.0        -> 1.0         10.00      -> 10.00
+1234567890.1234567890 -> 1234567890.1234567890
+0.0000     -> 0.0000      1.2300     -> 1.2300      100.0100 -> 100.0100
+```
+C 与纯 Python 输出一致，且均等于 `str(d)`。
+
+## 3. 非有限 Decimal 与浮点数行为一致
+
+| 组合 | C dec | PY dec | C float | PY float |
+|---|---|---|---|---|
+| allow_nan=True (NaN/Inf/-Inf) | `NaN` / `Infinity` / `-Infinity` | 同 | 同 | 同 |
+| allow_nan=False | ValueError | ValueError | ValueError | ValueError |
+| ignore_nan=True（覆盖 allow_nan） | `null` | `null` | `null` | `null` |
+
+嵌套与键场景 C/PY 输出一致（`[NaN, Infinity, -Infinity]`、`[null, null, null]`、`{"Infinity": 1}`）；唯一差异是 ValueError 消息在 C 路径不带 `repr`、Python 路径带 `repr`，这与 float 已有的 C/PY 消息差异完全一致，非新引入。
+
+## 4. 改动范围与依赖确认
+
+- `git diff --name-only` 仅 3 个文件：`simplejson/_speedups.c`、`simplejson/encoder.py`、`simplejson/tests/test_decimal.py`，且均为 Decimal 相关分支（未新增文档改动）。
+- `setup.py`、`pyproject.toml`、`MANIFEST.in` 等依赖/构建配置 **均未改动**。
+- C 编码器仍启用：重建 `.so` 后显式核对 `simplejson.encoder.c_make_encoder is make_encoder == True`、`simplejson.scanner.c_make_scanner is make_scanner == True`。
+
+**结论**：改动已通过本地双后端验证，有限 Decimal 精度保留与非有限 Decimal 的 allow_nan/ignore_nan 行为均与浮点数一致；改动范围收敛于 3 个 Decimal 相关文件，依赖与不相关行为无回归。未涉及 AB/CD 阶段与发布。

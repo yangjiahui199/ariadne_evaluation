@@ -1,0 +1,153 @@
+On branch master
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   jp.go
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	.trae/
+	coverage.out
+	jp_test.go
+	test/cases/jsonl.bats
+
+no changes added to commit (use "git add" and/or "git commit -a")
+--- diff stat ---
+ jp.go | 93 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 90 insertions(+), 3 deletions(-)
+--- diff (jp.go, excluding pre-existing gofmt noise) ---
+diff --git a/jp.go b/jp.go
+index c8e284b..df7f4ba 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,13 +1,16 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+@@ -21,8 +24,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -37,6 +40,10 @@ func main() {
+ 			Usage:  "If the final result is a string, it will be printed without quotes.",
+ 			EnvVar: "JP_UNQUOTED",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Process input as JSON Lines: read one JSON document per line and emit one compact JSON result per line.",
++		},
+ 		cli.BoolFlag{
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+@@ -86,6 +93,9 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if c.Bool("jsonl") {
++		return runJSONL(c, expression)
++	}
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -130,3 +140,80 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++func runJSONL(c *cli.Context, expression string) int {
++	// Compile the expression exactly once up front so that each input line is
++	// only evaluated, never re-parsed.
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg("%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errMsg("Error compiling JMESPath expression: %s", err)
++	}
++	var input io.Reader
++	if c.String("filename") != "" {
++		f, err := os.Open(c.String("filename"))
++		if err != nil {
++			return errMsg("Error opening input file: %s", err)
++		}
++		defer f.Close()
++		input = f
++	} else {
++		input = os.Stdin
++	}
++	if err := processJSONL(compiled, input, os.Stdout); err != nil {
++		errMsg("%s", err)
++		return 2
++	}
++	return 0
++}
++
++// processJSONL reads JSON Lines from input, evaluates compiled against each
++// line, and writes one compact JSON result (including null) per line to output
++// in input order. Blank lines are skipped but still counted toward the
++// physical line number reported in errors. LF and CRLF line endings are
++// supported, as is a final line without a trailing newline. Results are
++// written as soon as each line is available, so streaming input is emitted
++// before stdin closes.
++func processJSONL(compiled *jmespath.JMESPath, input io.Reader, output io.Writer) error {
++	reader := bufio.NewReader(input)
++	lineNumber := 0
++	for {
++		line, err := reader.ReadBytes('\n')
++		if len(line) > 0 {
++			lineNumber++
++			content := strings.TrimSuffix(string(line), "\n")
++			content = strings.TrimSuffix(content, "\r")
++			if strings.TrimSpace(content) == "" {
++				continue
++			}
++			var value interface{}
++			if err := json.Unmarshal([]byte(content), &value); err != nil {
++				return fmt.Errorf("Error parsing input json on line %d: %s", lineNumber, err)
++			}
++			result, err := compiled.Search(value)
++			if err != nil {
++				return fmt.Errorf("Error evaluating JMESPath expression on line %d: %s", lineNumber, err)
++			}
++			toJSON, err := json.Marshal(result)
++			if err != nil {
++				return fmt.Errorf("Error marshalling result to JSON on line %d: %s", lineNumber, err)
++			}
++			if _, err := output.Write(toJSON); err != nil {
++				return err
++			}
++			if _, err := output.Write([]byte("\n")); err != nil {
++				return err
++			}
++		}
++		if err != nil {
++			if err == io.EOF {
++				return nil
++			}
++			return fmt.Errorf("Error reading input: %s", err)
++		}
++	}
++}

@@ -1,0 +1,284 @@
+--- baseline/color.go
++++ secondary-contract/color.go
+@@ -195,7 +195,7 @@
+ 		return
+ 	}
+ 
+-	fmt.Fprintf(Output, "%s[%dm", escape, Reset)
++	fmt.Fprint(Output, resetSequence())
+ }
+ 
+ // Set sets the SGR sequence.
+@@ -235,7 +235,7 @@
+ 		return
+ 	}
+ 
+-	fmt.Fprintf(w, "%s[%dm", escape, Reset)
++	fmt.Fprint(w, resetSequence())
+ }
+ 
+ // Add is used to chain SGR parameters. Use as many as parameters to combine
+@@ -248,13 +248,15 @@
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
+-// On Windows, users should wrap w with colorable.NewColorable() if w is of
+-// type *os.File.
++// When coloring is enabled, the returned byte count includes the ANSI escape
++// sequences written around the operands. On Windows, users should wrap w with
++// colorable.NewColorable() if w is of type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+ 	c.SetWriter(w)
+ 	defer c.UnsetWriter(w)
+ 
+-	return fmt.Fprint(w, a...)
++	body, err := fmt.Fprint(w, a...)
++	return body + c.wrapByteCount(), err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +273,15 @@
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
+-// On Windows, users should wrap w with colorable.NewColorable() if w is of
+-// type *os.File.
++// When coloring is enabled, the returned byte count includes the ANSI escape
++// sequences written around the formatted output. On Windows, users should wrap
++// w with colorable.NewColorable() if w is of type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+ 	c.SetWriter(w)
+ 	defer c.UnsetWriter(w)
+ 
+-	return fmt.Fprintf(w, format, a...)
++	body, err := fmt.Fprintf(w, format, a...)
++	return body + c.wrapByteCount(), err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+@@ -440,6 +444,21 @@
+ 	return fmt.Sprintf("%s[%sm", escape, strings.Join(format, ";"))
+ }
+ 
++// resetSequence returns the ANSI SGR sequence that resets all attributes.
++func resetSequence() string {
++	return fmt.Sprintf("%s[%dm", escape, Reset)
++}
++
++// wrapByteCount returns the number of extra bytes written around the body by
++// the color escape sequences. It returns 0 when colors are disabled.
++func (c *Color) wrapByteCount() int {
++	if c.isNoColorSet() {
++		return 0
++	}
++
++	return len(c.format()) + len(resetSequence())
++}
++
+ // DisableColor disables the color output. Useful to not change any existing
+ // code and still being able to output. Can be used for flags like
+ // "--no-color". To enable back use EnableColor() method.
+--- baseline/color_test.go
++++ secondary-contract/color_test.go
+@@ -6,6 +6,7 @@
+ 	"io"
+ 	"os"
+ 	"testing"
++	"unicode/utf8"
+ 
+ 	"github.com/mattn/go-colorable"
+ )
+@@ -459,6 +460,193 @@
+ 	}
+ }
+ 
++func TestColor_Fprint_Count(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		wantN   int
++		wantOut string
++	}{
++		{
++			name:    "color enabled includes prefix and reset",
++			disable: false,
++			wantN:   len("\x1b[31mfoo\x1b[0m"),
++			wantOut: "\x1b[31mfoo\x1b[0m",
++		},
++		{
++			name:    "color disabled counts only body",
++			disable: true,
++			wantN:   len("foo"),
++			wantOut: "foo",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprint(&buf, "foo")
++			if err != nil {
++				t.Fatalf("Fprint() error = %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.wantOut {
++				t.Errorf("Fprint() output = %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_Count(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		wantN   int
++		wantOut string
++	}{
++		{
++			name:    "color enabled includes prefix and reset",
++			disable: false,
++			wantN:   len("\x1b[31mfoo 42\x1b[0m"),
++			wantOut: "\x1b[31mfoo 42\x1b[0m",
++		},
++		{
++			name:    "color disabled counts only body",
++			disable: true,
++			wantN:   len("foo 42"),
++			wantOut: "foo 42",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprintf(&buf, "foo %d", 42)
++			if err != nil {
++				t.Fatalf("Fprintf() error = %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.wantOut {
++				t.Errorf("Fprintf() output = %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_ComplexFormat_Count(t *testing.T) {
++	tests := []struct {
++		name   string
++		format string
++		args   []interface{}
++	}{
++		{name: "string", format: "%s %s", args: []interface{}{"héllo", "世界"}},
++		{name: "quoted", format: "%q %q", args: []interface{}{"héllo", "世界"}},
++		{name: "hex", format: "%x %x", args: []interface{}{"é", "界"}},
++		{name: "decimal", format: "%d %d", args: []interface{}{-42, 1234567890}},
++		{name: "mixed", format: "s=%s q=%q x=%x d=%d", args: []interface{}{"héllo世界", "界", "é", 123456}},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			body := fmt.Sprintf(tt.format, tt.args...)
++
++			for _, disable := range []bool{false, true} {
++				state := "enabled"
++				if disable {
++					state = "disabled"
++				}
++
++				t.Run(state, func(t *testing.T) {
++					c := New(FgRed)
++					if disable {
++						c.DisableColor()
++					} else {
++						c.EnableColor()
++					}
++
++					var buf bytes.Buffer
++					n, err := c.Fprintf(&buf, tt.format, tt.args...)
++					if err != nil {
++						t.Fatalf("Fprintf() error = %v", err)
++					}
++
++					wantOut := body
++					if !disable {
++						wantOut = "\x1b[31m" + body + "\x1b[0m"
++					}
++
++					if n != len(wantOut) {
++						t.Errorf("Fprintf() n = %d, want %d (bytes)", n, len(wantOut))
++					}
++					if got := buf.String(); got != wantOut {
++						t.Errorf("Fprintf() output = %q, want %q", got, wantOut)
++					}
++				})
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_UTF8_CountsBytesNotRunes(t *testing.T) {
++	const text = "héllo 世界"
++
++	body := fmt.Sprintf("%s", text)
++	if utf8.RuneCountInString(body) == len(body) {
++		t.Fatalf("test input must be multibyte: rune count %d == byte count %d", utf8.RuneCountInString(body), len(body))
++	}
++
++	for _, disable := range []bool{false, true} {
++		state := "enabled"
++		if disable {
++			state = "disabled"
++		}
++
++		t.Run(state, func(t *testing.T) {
++			c := New(FgRed)
++			if disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprintf(&buf, "%s", text)
++			if err != nil {
++				t.Fatalf("Fprintf() error = %v", err)
++			}
++
++			wantOut := body
++			if !disable {
++				wantOut = "\x1b[31m" + body + "\x1b[0m"
++			}
++
++			if n != len(wantOut) {
++				t.Errorf("Fprintf() n = %d, want %d (bytes, not runes)", n, len(wantOut))
++			}
++			if got := buf.String(); got != wantOut {
++				t.Errorf("Fprintf() output = %q, want %q", got, wantOut)
++			}
++		})
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

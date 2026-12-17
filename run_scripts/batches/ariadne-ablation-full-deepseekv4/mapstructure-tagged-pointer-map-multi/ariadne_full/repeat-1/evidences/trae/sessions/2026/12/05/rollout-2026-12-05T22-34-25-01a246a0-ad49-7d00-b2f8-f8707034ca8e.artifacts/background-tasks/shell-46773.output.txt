@@ -1,0 +1,78 @@
+# 需求计划：mapstructure struct→map 递归转换带标签结构体指针
+
+- plan_id: `mapstructure-tagged-pointer-map-multi`
+- revision: 3（增量调整，plan_action=updated）
+- 状态：active
+- 业务根目录：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/mapstructure-tagged-pointer-map-multi/ariadne_full/repeat-1/workspace`
+- 基线：`git HEAD 38f3a777d1f8ee782e4f3583233a02c75bced722`（message `Benchmark baseline`，原始未修改源码）
+
+## 本轮调整（revision 3）
+
+在既有 R1-R5 基础上追加两点边界需求，稳定 ID 保持不变：
+
+- 新增 **R6**：叶值保留——时间类型指针、标量指针、没有对应配置标签的叶结构指针不被解引用展开，这些叶值被原样保留。
+- 新增 **R7**：nil 指针在 struct→map 转换过程中不 panic。
+
+配套新增验收 AC7/AC8 与测试 TODO T08/T09；T01 描述同步纳入叶值/nil 边界覆盖，T03 增加依赖。约束 C1-C8 保留。turn:4 中的「原有 map→struct 反向解码行为保持不变」已由既有 R2/C5 覆盖（R2 statement 已显式补充该表述），不重复新增需求。受影响旧实现/CI 证据（implement、ci_test）需重验。
+
+## 目标行为（R1）
+
+从结构体解码到 map 时（`decodeMapFromStruct`），对满足以下全部条件的字段值，将其解引用为结构体并复用既有递归转 map 分支，键由内层字段的配置标签决定：
+
+1. 字段值为指针且非 nil；
+2. 指针的 Elem 类型为结构体；
+3. 该结构体类型内至少一个导出字段带有当前配置标签（`DecoderConfig.TagName`，`NewDecoder` 在为空时回退为 `"mapstructure"`）。
+
+不再只保留原指针而丢失内部键名。
+
+**边界**：仅同时满足上述三个条件才递归展开；nil 指针、无配置标签的结构体指针（叶结构）、非结构体指针（标量/时间等叶指针）均不解引用展开，维持原指针或 nil，不 panic。
+
+## 目标行为（R4：squash）
+
+被 `,squash` 标签（或 `Squash` 配置）展平的嵌入容器（值结构体或其指针）内，满足「非 nil + Elem 为结构体 + Elem 类型内含配置标签」的带标签结构体指针同样被解引用并递归转换为嵌套 map；展平后其内层字段按配置标签成为 map 键，不残留原指针。
+
+**边界**：squash 展平仅作用于 map 键层级（内层键展开到父 map），不改变指针解引用与内层键生成规则；nil/无标签/非结构体指针仍不展开；squash 非结构体类型的报错行为不变。
+
+## 目标行为（R5：自定义 TagName）
+
+标签判定（字段标签读取、键名生成、`structHasConfigTags` 判定）一律使用 `DecoderConfig.TagName`；`NewDecoder` 仅在 TagName 为空时回退 `"mapstructure"`。不得写死默认标签：TagName 为自定义值（如 `"conf"`）时，仅该标签名参与判定，仅带默认 `mapstructure` 标签的字段不得被当作配置标签触发展开。
+
+## 目标行为（R6：叶值保留）
+
+仅「非 nil + Elem 为结构体 + Elem 类型内含当前配置标签」的结构体指针会被解引用并递归转为嵌套 map；其余所有叶值一律不得解引用、不得展开，原样保留：
+
+- 时间类型指针（`*time.Time`，`time.Time` 为无导出字段的结构体、不含配置标签，`structHasConfigTags` 恒为 false）；
+- 标量指针（`*int` / `*string` / `*bool` 等，其 Elem 非结构体）；
+- 没有对应配置标签的叶结构指针（指向不含配置标签结构体的指针）。
+
+保留方式：非 nil 保留原指针，nil 保留 nil。
+
+**边界**：本需求针对指针解引用路径；时间类型/无标签结构体的「值形式」（非指针字段）既有 struct→map 递归行为保持不变。
+
+## 目标行为（R7：nil 指针不 panic）
+
+任何 nil 指针（nil 结构体指针、nil 时间指针、nil 标量指针、nil 无配置标签结构体指针、nil 嵌入容器指针）在解引用判定与字段处理过程中均不 panic；解引用判定通过 `v.IsNil()` 短路保护（nil 指针不进入 `v.Elem()` 调用），nil 指针落入 default 分支按 nil 保留。被 `,squash` 展平路径对 nil 非结构体指针的既有报错（返回 error，非 panic）行为保持不变。
+
+## 约束（R2 / R3 / C1-C8）
+
+- 改动仅限：`mapstructure.go`（struct→map 路径）、`mapstructure_test.go`（仅追加测试）、`README.md`（本轮可选，可含 squash 与自定义 TagName 说明）。
+- 不引入新依赖，`go.mod` 保持不变。
+- 不改变反向 map→struct 解码规则与行为（即原有 map→struct 反向解码行为保持不变），保持既有 API 兼容。
+- squash 展平机制本身（键层级展平、非结构体报错、反向解码 squash 行为）不变。
+- 验证仅限本地 review 与 `go test -count=1 ./...`；不执行模拟编译/部署/功能测试/AB/CD；无需人工确认；**不生成 AB/CD TODO**。
+
+## 验收标准
+
+| ID | 对应需求 | 验收点 |
+| --- | --- | --- |
+| AC1 | R1 | 带标签的非 nil 结构体指针递归转为以内层配置标签为键的 map，不残留原指针 |
+| AC2 | R1,R6,R7 | nil 指针、无标签叶结构指针、标量/时间指针不解引用展开，不 panic |
+| AC3 | R2 | diff 仅限允许路径，go.mod 无差异，反向解码规则未改变 |
+| AC4 | R3 | 本地 review 通过 + `go test -count=1 ./...` 退出码 0，无平台阶段提交 |
+| AC5 | R4 | 被 `,squash` 展平的嵌入容器中带标签指针递归转 map，展平后内层标签键正确、不残留指针；边界值保持原样 |
+| AC6 | R5 | 标签判定遵循 `DecoderConfig.TagName`：自定义标签生效、默认标签不误触发、默认回退行为不变 |
+| AC7 | R6 | 时间类型指针、标量指针、无标签叶结构指针原样保留，不被解引用展开为 map |
+| AC8 | R7 | 各类 nil 指针不 panic，转换成功，字段以 nil 保留 |
+
+## 实现 TODO（implement 阶段）
+

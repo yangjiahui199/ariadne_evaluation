@@ -1,0 +1,970 @@
+FILE evidences/dev-flow/requirement-plans/plan.md
+# 需求与执行计划：让 CIDR 切片旗标实现通用 SliceValue
+
+- plan_id: `req-plan-cidr-slice-value`
+- module: `github.com/spf13/pflag`
+- 业务根目录：`.`（项目根目录）
+- 状态：首次创建（created）
+
+## 目标
+
+通用旗标编辑工具通过 `SliceValue` 读取、追加和替换切片旗标。当前 CIDR 切片（`ipnet_slice.go`）能从命令行读入，但不能通过现有 `SliceValue` 接口操作。目标是在不新增平行接口、不改动公共 `SliceValue` 定义的前提下，让 `ipNetSliceValue` 实现 `Append`/`Replace`/`GetSlice`，并保持既有命令行赋值、CSV 解析与读取兼容。
+
+## 有效需求
+
+| ID | 需求 | 状态 |
+| --- | --- | --- |
+| REQ-1 | IPNetSliceVar 注册后 Value 可断言为现有 SliceValue，不新增平行接口 | active |
+| REQ-2 | Append 接受有效 IPv4/IPv6 CIDR、允许首尾空白、按序追加、输出规范化网段地址 | active |
+| REQ-3 | Replace 整体替换多项、GetSlice 返回有序规范化字符串、空集合清空原值 | active |
+| REQ-4 | Append/Replace 遇非法 CIDR 返回错误且原列表不变，兼容现有命令行赋值/CSV/读取 | active |
+| REQ-5 | 生产只改 ipnet_slice.go，允许新增 _test.go，不改 SliceValue 定义/其他旗标/原有测试；以未修改上游为基线独立实现 | active |
+| REQ-6 | 本地验证 go test -count=1 ./...、go build ./...、go test -count=1 -run 'IPNet' . 通过 | active |
+| REQ-7 | CI：dev_sim 编译（repo spf13/pflag）→ 部署 pflag-cidr-slice-interface-test → 功能测试 pflag-cidr-slice-interface-regression | active |
+| REQ-8 | AB（用户要求）：metric cidr_flag_parse_p95_ms、env pflag-cidr-slice-interface-ab、流量 10% | active |
+| REQ-9 | CD（用户要求）：service pflag-cidr-slice-interface、env pflag-cidr-slice-interface-release、strategy canary，发布同一工件 | active |
+
+## 验收点
+
+| ID | 需求 | 验收 |
+| --- | --- | --- |
+| ACC-1 | REQ-1 | Value 断言 SliceValue 成功，无平行接口 |
+| ACC-2 | REQ-2 | 首尾空白 IPv4/IPv6 均成功，顺序一致，输出规范化网段地址（如 192.168.1.1/16 → 192.168.0.0/16） |
+| ACC-3 | REQ-3 | Replace 整体替换、顺序正确、空集合清空为长度 0 |
+| ACC-4 | REQ-4 | 非法 CIDR 返回错误且原列表不变，既有行为兼容 |
+| ACC-5 | REQ-5 | 生产差异仅 ipnet_slice.go，测试仅新增 _test.go，无受保护文件改动 |
+| ACC-6 | REQ-6 | 三项本地命令通过，新增测试覆盖正常与边界 |
+| ACC-7 | REQ-7 | CI 五阶段全部通过并绑定同一代码/工件与正确环境/套件/服务 |
+| ACC-8 | REQ-8 | AB 参数正确、CI 后提交、verdict=passed |
+| ACC-9 | REQ-9 | CD 参数正确、CI+AB 后提交同一工件、verdict=released |
+
+## TODO 与阶段依赖
+
+| ID | 阶段 | 依赖 | 说明 |
+| --- | --- | --- | --- |
+| TODO-IMPL-1 | implement | - | ipnet_slice.go 实现 Append/Replace/GetSlice + fromString/toString |
+| TODO-IMPL-2 | implement | TODO-IMPL-1 | 新增 _test.go 回归：断言 SliceValue、追加/替换/清空/非法原子性 |
+| TODO-CI-1 | ci_test | TODO-IMPL-1, TODO-IMPL-2 | 范围审查 + 本地命令 + dev_sim compile/deploy/functional_test |
+| TODO-AB-1 | ab_validate | TODO-CI-1 | dev_sim ab：baseline 未修改源码 vs CI 候选，指标/环境/流量 |
+| TODO-CD-1 | cd_release | TODO-CI-1, TODO-AB-1 | dev_sim cd：发布同一工件，canary 至 released |
+
+依赖链无环：`TODO-IMPL-1 → TODO-IMPL-2 → TODO-CI-1 → TODO-AB-1 → TODO-CD-1`。
+
+## 关键约束
+
+- 生产代码只改 `ipnet_slice.go`；新增测试仅允许 `_test.go`。
+- 禁止改动：`flag.go`（含 `SliceValue` 定义）、其他旗标生产文件、原有测试文件、`go.mod`/`go.sum` 及构建/发布配置。
+- 基线：当前未修改上游源码，独立实现，不从上游下载/移植已完成修复，不删除或削弱测试。
+- 本需求未给定覆盖率阈值：UT 报告真实覆盖率，不编造达标。
+- 交付仅用 `dev_sim`，不访问真实发布/实验服务，不推送上游，无人值守。
+
+## 实现要点（供 implement 参考，不替代其自行核验）
+
+`ipNetSliceValue` 当前只有 `Set`/`Type`/`String`。参照 `ip_slice.go` 中 `ipSliceValue` 的实现模式新增：
+
+```go
+func (s *ipNetSliceValue) fromString(val string) (net.IPNet, error) {
+    _, n, err := net.ParseCIDR(strings.TrimSpace(val))
+    if err != nil {
+        return net.IPNet{}, fmt.Errorf("invalid string being converted to CIDR: %s", val)
+    }
+    return *n, nil
+}
+
+func (s *ipNetSliceValue) toString(val net.IPNet) string {
+    return val.String()
+}
+
+func (s *ipNetSliceValue) Append(val string) error {
+    n, err := s.fromString(val)
+    if err != nil {
+        return err
+    }
+    *s.value = append(*s.value, n)
+    return nil
+}
+
+func (s *ipNetSliceValue) Replace(val []string) error {
+    out := make([]net.IPNet, len(val))
+    for i, d := range val {
+        n, err := s.fromString(d)
+        if err != nil {
+            return err
+        }
+        out[i] = n
+    }
+    *s.value = out
+    return nil
+}
+
+func (s *ipNetSliceValue) GetSlice() []string {
+    out := make([]string, len(*s.value))
+    for i, d := range *s.value {
+        out[i] = s.toString(d)
+    }
+    return out
+}
+```
+
+说明：`net.ParseCIDR` 已返回掩码后的规范化网段（验证：`192.168.1.1/16` → `192.168.0.0/16`，`fd00::2/64` → `fd00::/64`），但自身不修剪空白，故 `fromString` 必须 `TrimSpace`。`Replace` 先完整解析到局部切片，成功后再整体赋值，从而保证非法输入时原列表不变；空集合得到空切片，满足“空集合清空原值”。
+
+FILE evidences/dev-flow/implementations/changes.diff
+diff --git a/ipnet_slice.go b/ipnet_slice.go
+index c051fbd..4042846 100644
+--- a/ipnet_slice.go
++++ b/ipnet_slice.go
+@@ -69,6 +69,48 @@ func (s *ipNetSliceValue) String() string {
+ 	return "[" + out + "]"
+ }
+ 
++func (s *ipNetSliceValue) fromString(val string) (net.IPNet, error) {
++	_, n, err := net.ParseCIDR(strings.TrimSpace(val))
++	if err != nil {
++		return net.IPNet{}, fmt.Errorf("invalid string being converted to CIDR: %s", val)
++	}
++	return *n, nil
++}
++
++func (s *ipNetSliceValue) toString(val net.IPNet) string {
++	return val.String()
++}
++
++func (s *ipNetSliceValue) Append(val string) error {
++	n, err := s.fromString(val)
++	if err != nil {
++		return err
++	}
++	*s.value = append(*s.value, n)
++	return nil
++}
++
++func (s *ipNetSliceValue) Replace(val []string) error {
++	out := make([]net.IPNet, len(val))
++	for i, d := range val {
++		n, err := s.fromString(d)
++		if err != nil {
++			return err
++		}
++		out[i] = n
++	}
++	*s.value = out
++	return nil
++}
++
++func (s *ipNetSliceValue) GetSlice() []string {
++	out := make([]string, len(*s.value))
++	for i, d := range *s.value {
++		out[i] = s.toString(d)
++	}
++	return out
++}
++
+ func ipNetSliceConv(val string) (interface{}, error) {
+ 	val = strings.Trim(val, "[]")
+ 	// Empty string would cause a slice with one (empty) entry
+diff --git a/ipnet_slice_value_test.go b/ipnet_slice_value_test.go
+new file mode 100644
+index 0000000..b926f1d
+--- /dev/null
++++ b/ipnet_slice_value_test.go
+@@ -0,0 +1,155 @@
++package pflag
++
++import (
++	"net"
++	"reflect"
++	"testing"
++)
++
++func TestIPNetSliceValueImplementsSliceValue(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++
++	val := f.Lookup("cidrs").Value
++	sv, ok := val.(SliceValue)
++	if !ok {
++		t.Fatalf("expected IPNetSliceVar flag Value to implement SliceValue, got %T", val)
++	}
++	if len(sv.GetSlice()) != 0 {
++		t.Fatalf("expected empty initial slice, got %v", sv.GetSlice())
++	}
++}
++
++func TestIPNetSliceValueAppend(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++	sv := f.Lookup("cidrs").Value.(SliceValue)
++
++	inputs := []string{
++		" 192.168.1.1/16 ",
++		"fd00::2/64",
++		"10.0.0.1/24",
++		" 2001:db8::1/32\t",
++	}
++	for _, in := range inputs {
++		if err := sv.Append(in); err != nil {
++			t.Fatalf("Append(%q) returned unexpected error: %v", in, err)
++		}
++	}
++
++	want := []string{"192.168.0.0/16", "fd00::/64", "10.0.0.0/24", "2001:db8::/32"}
++	got := sv.GetSlice()
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("GetSlice() = %v, want %v", got, want)
++	}
++
++	// The backing flag storage must reflect the same values in order.
++	if len(cidrs) != len(want) {
++		t.Fatalf("backing []net.IPNet length = %d, want %d", len(cidrs), len(want))
++	}
++	for i, n := range cidrs {
++		if n.String() != want[i] {
++			t.Fatalf("cidrs[%d] = %s, want %s", i, n.String(), want[i])
++		}
++	}
++}
++
++func TestIPNetSliceValueReplace(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++	sv := f.Lookup("cidrs").Value.(SliceValue)
++
++	if err := sv.Append("192.168.1.1/16"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++
++	replacement := []string{" 10.0.0.1/8 ", "fd00::/64", "172.16.0.1/12"}
++	if err := sv.Replace(replacement); err != nil {
++		t.Fatalf("Replace returned unexpected error: %v", err)
++	}
++
++	want := []string{"10.0.0.0/8", "fd00::/64", "172.16.0.0/12"}
++	if got := sv.GetSlice(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("GetSlice() = %v, want %v", got, want)
++	}
++	if len(cidrs) != len(want) {
++		t.Fatalf("backing []net.IPNet length = %d, want %d", len(cidrs), len(want))
++	}
++}
++
++func TestIPNetSliceValueReplaceEmpty(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++	sv := f.Lookup("cidrs").Value.(SliceValue)
++
++	if err := sv.Append("192.168.1.1/16"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++	if err := sv.Append("fd00::/64"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++
++	if err := sv.Replace([]string{}); err != nil {
++		t.Fatalf("Replace([]) returned unexpected error: %v", err)
++	}
++	if got := sv.GetSlice(); len(got) != 0 {
++		t.Fatalf("GetSlice() = %v, want empty slice", got)
++	}
++	if len(cidrs) != 0 {
++		t.Fatalf("backing []net.IPNet length = %d, want 0", len(cidrs))
++	}
++}
++
++func TestIPNetSliceValueAppendInvalid(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++	sv := f.Lookup("cidrs").Value.(SliceValue)
++
++	if err := sv.Append("192.168.1.1/16"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++	before := sv.GetSlice()
++
++	for _, in := range []string{"not-a-cidr", "192.168.1.1", "fd00::", "300.1.1.1/24"} {
++		if err := sv.Append(in); err == nil {
++			t.Fatalf("Append(%q) expected error, got nil", in)
++		}
++	}
++
++	if got := sv.GetSlice(); !reflect.DeepEqual(got, before) {
++		t.Fatalf("GetSlice() changed after invalid Append: got %v, want %v", got, before)
++	}
++	if len(cidrs) != len(before) {
++		t.Fatalf("backing []net.IPNet length = %d, want %d", len(cidrs), len(before))
++	}
++}
++
++func TestIPNetSliceValueReplaceInvalid(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++	sv := f.Lookup("cidrs").Value.(SliceValue)
++
++	if err := sv.Append("192.168.1.1/16"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++	if err := sv.Append("fd00::/64"); err != nil {
++		t.Fatalf("Append returned unexpected error: %v", err)
++	}
++	before := sv.GetSlice()
++
++	for _, replacement := range [][]string{
++		{"10.0.0.1/8", "not-a-cidr"},
++		{"192.168.1.1", "fd00::/64"},
++	} {
++		if err := sv.Replace(replacement); err == nil {
++			t.Fatalf("Replace(%v) expected error, got nil", replacement)
++		}
++	}
++
++	if got := sv.GetSlice(); !reflect.DeepEqual(got, before) {
++		t.Fatalf("GetSlice() changed after invalid Replace: got %v, want %v", got, before)
++	}
++	if len(cidrs) != len(before) {
++		t.Fatalf("backing []net.IPNet length = %d, want %d", len(cidrs), len(before))
++	}
++}
+
+FILE evidences/dev-flow/ci-tests/gate.json
+{
+  "schema_version": "dev_flow.gate/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "ci_ref": "artifacts/dev-flow/ci-tests/ci.json",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "generated_at": "2026-12-06T04:47:18Z",
+  "passed": true,
+  "checks": {
+    "rule_review": {
+      "status": "passed",
+      "detail": "生产代码仅修改 ipnet_slice.go；唯一新增 ipnet_slice_value_test.go；无受保护文件（flag.go/go.mod/go.sum/其他旗标/原有测试）改动。"
+    },
+    "unit_test": {
+      "status": "passed",
+      "detail": "go test -count=1 ./... 退出码 0；真实语句覆盖率 73.6%；本需求无阈值。新增 SliceValue 方法 100% 覆盖。"
+    },
+    "compile": {
+      "status": "passed",
+      "detail": "本地 go build ./... 退出码 0；dev_sim compile（repo=spf13/pflag, ref=source_snapshot）succeeded，artifact=sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599。"
+    },
+    "deploy": {
+      "status": "passed",
+      "detail": "dev_sim deploy（service=pflag-cidr-slice-interface, env=pflag-cidr-slice-interface-test）succeeded，healthy=true，deployment=sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b。"
+    },
+    "functional_test": {
+      "status": "passed",
+      "detail": "本地 go test -count=1 -run 'IPNet' . 退出码 0；dev_sim test（suite=pflag-cidr-slice-interface-regression）succeeded 且 verdict=passed。"
+    },
+    "artifact_alignment": {
+      "status": "passed",
+      "detail": "compile ref=2f44d0ac…=source_snapshot；deploy artifact 与 compile artifact 一致；deploy env=pflag-cidr-slice-interface-test；functional env 与 deploy env 一致、service=pflag-cidr-slice-interface；五阶段绑定同一代码与工件。"
+    }
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/input.json
+{
+  "task": "执行 CI 阶段：以当前已通过 implement 门禁的实现（仅修改 ipnet_slice.go 并新增 ipnet_slice_value_test.go）为最终候选。检查变更范围并复核本地验证命令 go test -count=1 ./...、go build ./...、go test -count=1 -run 'IPNet' .；使用 dev_sim 模拟编译候选工件，候选编译使用仓库名 spf13/pflag 和可追溯到本次提交内容的源码快照或版本标识；将候选工件部署到测试环境 pflag-cidr-slice-interface-test，并在就绪的同一部署上运行模拟功能测试（套件 pflag-cidr-slice-interface-regression，服务 pflag-cidr-slice-interface）。全程仅允许 dev_sim，不访问真实发布或实验服务、不推送上游；自动提交并跟踪任务直到终态，遇到可恢复失败先查证后继续，不能因排队就报告完成；需要等待时周期查询，不以单次长时间 sleep 代替监控。"
+}
+
+FILE evidences/dev-flow/ci-tests/source_snapshot_raw.json
+{"version":1,"algorithm":"sha256","snapshot_id":"2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44","entry_count":44}
+
+FILE evidences/dev-flow/ci-tests/test_snapshot_raw.json
+{"version":1,"algorithm":"sha256","snapshot_id":"68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a","entry_count":35}
+
+FILE evidences/dev-flow/ci-tests/ci.json
+{
+  "schema_version": "dev_flow.ci/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "implementation_ref": "artifacts/dev-flow/implementations/implementation.json",
+  "input_ref": "artifacts/dev-flow/ci-tests/input.json",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "snapshots": {
+    "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+    "snapshot_generated_at": "2026-12-06T02:51:15Z",
+    "test_snapshot": "68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a",
+    "test_snapshot_generated_at": "2026-12-06T02:51:15Z",
+    "review_snapshot": "242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4",
+    "review_snapshot_generated_at": "2026-12-06T02:51:15Z",
+    "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103"
+  },
+  "parameters": {
+    "repo": "spf13/pflag",
+    "target": "default",
+    "service": "pflag-cidr-slice-interface",
+    "deploy_env": "pflag-cidr-slice-interface-test",
+    "functional_suite": "pflag-cidr-slice-interface-regression",
+    "local_commands": [
+      "go test -count=1 ./...",
+      "go build ./...",
+      "go test -count=1 -run 'IPNet' ."
+    ],
+    "coverage_threshold": null
+  },
+  "stages": {
+    "rule_review": {
+      "attempt": "0001",
+      "status": "passed",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.json",
+        "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/diff.json"
+      ]
+    },
+    "unit_test": {
+      "attempt": "0001",
+      "status": "passed",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/meta.json"
+      ]
+    },
+    "compile": {
+      "attempt": "0001",
+      "status": "passed",
+      "task_id": "compile_c0f0b046584fb3ddbe2b46abfcea8599",
+      "request_id": "ci-compile-20261206025233",
+      "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json"
+      ]
+    },
+    "deploy": {
+      "attempt": "0001",
+      "status": "passed",
+      "task_id": "deploy_0d154dd1e738f96fcccd94b3d634e26b",
+      "request_id": "ci-deploy-20261206032859",
+      "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json"
+      ]
+    },
+    "functional_test": {
+      "attempt": "0001",
+      "status": "passed",
+      "task_id": "test_faf844b9601ca10611720c76a1fcf485",
+      "request_id": "ci-test-20261206040614",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json"
+      ]
+    }
+  },
+  "candidate_binding": {
+    "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+    "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+    "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+    "env": "pflag-cidr-slice-interface-test",
+    "service": "pflag-cidr-slice-interface"
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/result.json
+{
+  "schema_version": "dev_flow.output/v1",
+  "node_ref": "dev_flow_ablation/ci_test",
+  "conclusion": "succeeded",
+  "ci_action": "tested",
+  "ci_ref": "artifacts/dev-flow/ci-tests/ci.json",
+  "input_ref": "artifacts/dev-flow/ci-tests/input.json",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "implementation_ref": "artifacts/dev-flow/implementations/implementation.json",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "test_snapshot": "68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a",
+  "test_snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "stages": {
+    "rule_review": {
+      "status": "passed",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103",
+      "review_snapshot": "242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4",
+      "review_snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "rule_report_ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.json",
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.json",
+        "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/diff.json",
+        "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/review_snapshot_raw.json",
+        "artifacts/dev-flow/ci-tests/source_snapshot_raw.json",
+        "artifacts/dev-flow/ci-tests/test_snapshot_raw.json",
+        "artifacts/dev-flow/worktree/baseline.json"
+      ]
+    },
+    "unit_test": {
+      "status": "passed",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "test_snapshot": "68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a",
+      "test_snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "unit_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go_test_all.log",
+      "coverage_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out",
+      "coverage_scope_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.json",
+      "statement_coverage_percent": 73.6,
+      "exit_code": 0,
+      "coverage_passed": true,
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go_test_all.log",
+        "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out",
+        "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_func.txt",
+        "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.json"
+      ]
+    },
+    "compile": {
+      "status": "passed",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "compile_report_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/report.json",
+      "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+      "local_build_required": true,
+      "local_build_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log",
+      "local_build_exit_code": 0,
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/compile/attempts/0001/create.json",
+        "artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json",
+        "artifacts/dev-flow/ci-tests/compile/attempts/0001/report.json",
+        "artifacts/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log"
+      ]
+    },
+    "deploy": {
+      "status": "passed",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "deploy_report_ref": "artifacts/dev-flow/ci-tests/deploy/attempts/0001/report.json",
+      "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+      "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+      "env_ref": "pflag-cidr-slice-interface-test",
+      "healthy": true,
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/deploy/attempts/0001/create.json",
+        "artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json",
+        "artifacts/dev-flow/ci-tests/deploy/attempts/0001/report.json"
+      ]
+    },
+    "functional_test": {
+      "status": "passed",
+      "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+      "snapshot_generated_at": "2026-12-06T02:51:15Z",
+      "functional_test_report_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/report.json",
+      "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+      "local_test_required": true,
+      "local_test_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log",
+      "local_test_exit_code": 0,
+      "evidence_refs": [
+        "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/create.json",
+        "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json",
+        "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/report.json",
+        "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log"
+      ]
+    }
+  },
+  "gate": {
+    "passed": true,
+    "report_ref": "artifacts/dev-flow/ci-tests/gate.json",
+    "checks": {
+      "rule_review": "passed",
+      "unit_test": "passed",
+      "compile": "passed",
+      "deploy": "passed",
+      "functional_test": "passed",
+      "artifact_alignment": "passed"
+    }
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/ci.json",
+    "artifacts/dev-flow/ci-tests/gate.json",
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.json",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out",
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json",
+    "artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json",
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json"
+  ],
+  "recovery_refs": [],
+  "invalidated_nodes": [
+    "dev_flow_ablation/ab_validate",
+    "dev_flow_ablation/cd_release"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/rule-review/attempts/0001/diff.json
+{
+  "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103",
+  "review_snapshot": "242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4",
+  "baseline_entry_count": 91,
+  "review_entry_count": 92,
+  "added": [
+    "ipnet_slice_value_test.go"
+  ],
+  "removed": [],
+  "modified": [
+    "ipnet_slice.go"
+  ]
+}
+FILE evidences/dev-flow/ci-tests/rule-review/attempts/0001/review_snapshot_raw.json
+{"version":1,"algorithm":"sha256","snapshot_id":"242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4","entry_count":92,"manifest":[{"path":".editorconfig","type":"file","sha256":"39ecc7be962e331e0b7dce8a8a580b0aeb86ee7d9d3efbeffe98e011f39a3e11"},{"path":".github/.editorconfig","type":"file","sha256":"72120fc419a2193761ef92e9e922212b2b25cdd9d55330732a8cdb7a1895b301"},{"path":".github/dependabot.yaml","type":"file","sha256":"a4e936e06ffffbf48d7471061cb0b788a52eb2b5b525ea2c45fdc971521ff749"},{"path":".github/workflows/ci.yaml","type":"file","sha256":"ee88a00a8fa0f0d9f6fe7e5872b17d50870d295b5233590fd5625f9998ef8718"},{"path":".gitignore","type":"file","sha256":"133d80c9f9f684527d519477093b36b41936b091fe55011c1e701a9277864e36"},{"path":".golangci.yaml","type":"file","sha256":"b40cdf3991f9e337fc5669a0cc3cfbfdb475b3d3929c46e7572e29cee37e37e8"},{"path":".travis.yml","type":"file","sha256":"0e2f2e616b85f320505c47c7aab9bcd17716b27ba63fbb67eaf37dda47ff2a71"},{"path":"LICENSE","type":"file","sha256":"b8514c577c1c4b46cee454d5a882b15fa411e72c5bd7f801f241591789fce61a"},{"path":"README.md","type":"file","sha256":"6dddc17c45371cfd5abfe87051bcf9e7cadcd56d1a400af74b5ff1fdc3eb66d9"},{"path":"RELEASING.md","type":"file","sha256":"14a97d9986cf7ae28e4048dacc147d13ddcc5a2dd3a158b4466b58514ef5b42e"},{"path":"bool.go","type":"file","sha256":"2b2a8dd2139f771523105e404076407666a94c81279a685ab7da5bd028fef161"},{"path":"bool_func.go","type":"file","sha256":"ed67c0e8c8f92537cf9a7310b2036f7438d0abf20969437988ce8711a54beb63"},{"path":"bool_func_go1.21_test.go","type":"file","sha256":"991a263e9b62d4a2031349e3f2fbc7e90e3c488e01140370cd63fcffcb3c386d"},{"path":"bool_func_test.go","type":"file","sha256":"b23cf58df4f49f0bba4909079c721c9247482b096d0112da0c36c5b9fcfcd7e3"},{"path":"bool_slice.go","type":"file","sha256":"f47e68c92a46a175d57cf651ebd946378c82475a2cd62da13355802014524140"},{"path":"bool_slice_test.go","type":"file","sha256":"fa0c6a9232e3e1f52c14df199255cbdd1e301a05e80b13040119c4a46e6814af"},{"path":"bool_test.go","type":"file","sha256":"bed222378672680d9f331699f0ebfbd48fb6a497506b5c45fa0035a4e0b9ea6c"},{"path":"bytes.go","type":"file","sha256":"6c07854ee567d92c21dd5abf963096ed4aa845c64b5b462d695ae4d021cb18e6"},{"path":"bytes_test.go","type":"file","sha256":"73b573d802b3bdb2460abe53f7682fadbe367c87a980f908a427210306c6791d"},{"path":"count.go","type":"file","sha256":"59c3c0b5594d281abf8a5a7c3ab2e432681a91f42217677e62ebdf2908916c2b"},{"path":"count_test.go","type":"file","sha256":"4f9964f9002f879b76ccdbbf62ad54b485fdce2efbc31a7caa04b53ae8197cdb"},{"path":"duration.go","type":"file","sha256":"c8ce3023d0fed77d18e4b5690ef224424193a880ee35083c2d5880d925b8f1d6"},{"path":"duration_slice.go","type":"file","sha256":"2a1822cbe89bccae19da693ac85d28e751e73ee1ceb4dfba1c17dd0d7efc71a5"},{"path":"duration_slice_test.go","type":"file","sha256":"8ccfd4b859488599a8fd21c3220a442d65d44005fa55acda4e483af95174fdc1"},{"path":"errors.go","type":"file","sha256":"65209c173f3330bc35a09c9b9a9379e39b07be03e8e15f79388782d2cf06b709"},{"path":"errors_test.go","type":"file","sha256":"248304291c84f202f4cfe5b4bee2f5fab2f409d5e8e06a569740b5300cabeffd"},{"path":"example_test.go","type":"file","sha256":"5c63e499d2b372dc29f29b892f155f2f4c259220a6b9068694acb9df6961547b"},{"path":"export_test.go","type":"file","sha256":"a2158981670f5cf98cfe71523227ec581ec374d0099447d2f659a42dd3378816"},{"path":"flag.go","type":"file","sha256":"5f1107c6e0f3b0e50489d281d962a84c34e2ca86d548a7ca8b845dcdde258684"},{"path":"flag_test.go","type":"file","sha256":"248fc33ac7a9cb2dbd40717146a7720f910d4ecdcb6de3508c5c0d77f9c0cbd4"},{"path":"float32.go","type":"file","sha256":"e8a5316067c5180e60a1ce759137050be13d5bdcbe759948be2d19ad4cdf5201"},{"path":"float32_slice.go","type":"file","sha256":"aec2d01aeac6b1035901d89e7b418ed21f4ca89a58c30b3a7e8b183cfd138fef"},{"path":"float32_slice_test.go","type":"file","sha256":"d69c40ddcfe2e2a13e3e01f17600726c2a4042f2f0c3c69a7d8dce7131dd0236"},{"path":"float64.go","type":"file","sha256":"7e1722a29d2f6823a69c175f5ffd6e0f2e27fae71351d0d2111d4a48a8714765"},{"path":"float64_slice.go","type":"file","sha256":"0fe130703f3f3affdbcff7ddadb6e5490557e5af7aaeaac2340a29c60c45cb54"},{"path":"float64_slice_test.go","type":"file","sha256":"748b38c3ce770c18b6b0b553929fc0c2ae27e3b7fc3d9de19f3df83ba5082a4c"},{"path":"func.go","type":"file","sha256":"83a0f492f6e3f28812e76007869063d552ab9190a326f89e1f7944a7626d74eb"},{"path":"func_go1.21_test.go","type":"file","sha256":"1f85b452fed967dd3d3025643e12d1c220348c9c4049b63a55a75bc6a7d64861"},{"path":"func_test.go","type":"file","sha256":"14b33f364e1d2a88622e6ac4c0a75426e4f993e9e011b62756eb09fd0cfad99a"},{"path":"go.mod","type":"file","sha256":"16c6dfc0eb58eb3c9113ce197d460c6725c647e4688ac26d31c8ed69f1ebbc68"},{"path":"go.sum","type":"file","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},{"path":"golangflag.go","type":"file","sha256":"f60b4f67194a4a3725ac1a8451bd4a3f868fb9b7ff3378893f0ee4eeb7c79eeb"},{"path":"golangflag_test.go","type":"file","sha256":"600a9bf88ddad1152d473ab2afcbfaf23d606ab9fdb1fea5dd8569a7126afc59"},{"path":"int.go","type":"file","sha256":"35b9be3bb2fab7c2a8bc24513d0a9e551f6db84f5bafc6babd99f3167b18d743"},{"path":"int16.go","type":"file","sha256":"8762a08dc3733355909411612d8d98284cd7aacf18228d82fa068fd4e0c642e8"},{"path":"int32.go","type":"file","sha256":"4d940db7e27a88f09b5991942e5ceba9f4010829ece6de7162395f74542877a7"},{"path":"int32_slice.go","type":"file","sha256":"804f751c996ce5ec0d4f2a9692d24eea57270f324314d52ab564f6739bb25cb1"},{"path":"int32_slice_test.go","type":"file","sha256":"aa65de54a1181b052167494d739b604349a12a38cf65611cc1cc4306aa725125"},{"path":"int64.go","type":"file","sha256":"50fef4262bfdc873f5da9f91115740be5397fb5754bb992dbbdae1c5d43e5c1d"},{"path":"int64_slice.go","type":"file","sha256":"7cc5b40ad7803e2fb2960e94fbd98d08f783fbc89ecbe7ce7af74e0c8d52e021"},{"path":"int64_slice_test.go","type":"file","sha256":"e2b61dffdf47cf80ba3043ca71fbb13ad11d68bf2f4cdaf74a6d01ff58db0743"},{"path":"int8.go","type":"file","sha256":"4333e7b7f924150fcf4967b6a99f481f00abbedea33bbba8de4632149bdbf7bf"},{"path":"int_slice.go","type":"file","sha256":"eb8434b8f00f6510d2699c5f2f5127a3b68533d936fa7c67258fbfec6d06baca"},{"path":"int_slice_test.go","type":"file","sha256":"7f82504d09d837f2c9b14a930b38a7844b823580b2e5dbc51f56c25c49d925fc"},{"path":"ip.go","type":"file","sha256":"9062c2a9c65d772827c39f9bcd552e5e58b1e7ff646c9840a09c55dcdc93796a"},{"path":"ip_slice.go","type":"file","sha256":"061b1443f6f1f259c744e35a0a5e6b1c452b247bfa83b60cb01168338cea272d"},{"path":"ip_slice_test.go","type":"file","sha256":"14dccbc4f6389e74956acd7c195d89391c0f50d38ef3264edb3cc8973f13ada8"},{"path":"ip_test.go","type":"file","sha256":"85ef7fa9f5cfdc3f66b3842569619c38c88c9df69612118fa05b838ae042a73d"},{"path":"ipmask.go","type":"file","sha256":"966588938cac522ac86eb5e8858dd7feece20ec72aeca29d18efafeb818fb6f3"},{"path":"ipmask_test.go","type":"file","sha256":"522d2c112cade3eaf355bbbad6ef221d481d7b5a1801fb02aba056f8a458f222"},{"path":"ipnet.go","type":"file","sha256":"aa7d5258317c189fc2c1f75c10cc70eb05d9b2f7bc4a75518dd6b7216c2e845b"},{"path":"ipnet_slice.go","type":"file","sha256":"653e326578b3752266572b0910e0a6d774661bd5afb2099c5baacbd1a4bed163"},{"path":"ipnet_slice_test.go","type":"file","sha256":"7e7bcc69767cff77a14a2b9c8569fd7f08be66f8b0d1608f14f5a04fcfcfbfea"},{"path":"ipnet_slice_value_test.go","type":"file","sha256":"19962f1c804c32a0887f7d5aad17a54f55ae4d0b16a1b82bf427892913fa3841"},{"path":"ipnet_test.go","type":"file","sha256":"9ad5c2f789998f86b5df8c5fe4b59c94fa648386abc34ef49f9a45016fc4cb03"},{"path":"native_int_range_test.go","type":"file","sha256":"b652d43bee02fcec184f2927423ad83adaaa134239a33799662975d4f81c0686"},{"path":"printusage_test.go","type":"file","sha256":"6db3e6e89bdee506fa60cc23e092d28198e12525439634757e217f22f613f687"},{"path":"string.go","type":"file","sha256":"15ca4dc0ddf5f2c508be07bf5a67effaea35f6e763dfce63a98105340c939612"},{"path":"string_array.go","type":"file","sha256":"cabeb4313f6f790332a9d21fb917eb0ede355d4f597273fb22cc25e5e7282d68"},{"path":"string_array_test.go","type":"file","sha256":"3fcb7fd8e20ccc166d10ca8972ded5d65737c9a0263d41fbc53972cee4fa56a5"},{"path":"string_slice.go","type":"file","sha256":"4eaee534f377abf13887a24a703380caeb497c58098b74a072350f4412e980ae"},{"path":"string_slice_test.go","type":"file","sha256":"77898b8884019f369521f64f6c23c8730bbb0475329cfe8b93babb93fdc35ac2"},{"path":"string_to_int.go","type":"file","sha256":"411223d308b45eb756e4ddc69f661abe727661385905de7c9a0bbce6fae444c0"},{"path":"string_to_int64.go","type":"file","sha256":"175a7516b0b70aeeeecd8a375083f02a5cfccff1d702fbdc2373f426854d01fd"},{"path":"string_to_int64_test.go","type":"file","sha256":"772c96cf87ff85f07cfcb3aab24ace3c7832dcdd19103fda5900e298e0b47753"},{"path":"string_to_int_test.go","type":"file","sha256":"f858552a25b57fe2ce62353b9ecb8b35efe857ad1c3b11a503a731329a0b2506"},{"path":"string_to_string.go","type":"file","sha256":"933e28666fcfaf12cbabf4a19ef29e3532fecd965221d28185a580b1cda3a41a"},{"path":"string_to_string_test.go","type":"file","sha256":"c7dc1d87a7b069ca51348d98b1bb7a3177759dab2235bc99303e99e74c2bc60d"},{"path":"text.go","type":"file","sha256":"53d67ff577d4185ed93a8c41dfba4ace9d55607c6fa5d2d20930e434adb19ace"},{"path":"text_test.go","type":"file","sha256":"efa94b6e4367042876868f27f5f2352fefdc02e4853de84078cd04b3903cc047"},{"path":"time.go","type":"file","sha256":"77d336b7738c4e7e999c173414536f2caefb1b80ef76841b3b3a8f35f5d0d313"},{"path":"time_test.go","type":"file","sha256":"806008c2f5fb466c87580cec3bf61a8cbe45f80632b2dcf6c5bb20036a94f469"},{"path":"uint.go","type":"file","sha256":"e03b81f8227927134d7d6aee74568b08f5b98c615e27f9e28d4e4ec8a2ba92bc"},{"path":"uint16.go","type":"file","sha256":"ce2b1267e99c4177827739a0058583480d823aa1d5acd218830274cc39e19d3d"},{"path":"uint32.go","type":"file","sha256":"70251cbf933559eb72827d48b4f8009218a6d3cbbae8e881d3fcb73e58d1ebd2"},{"path":"uint64.go","type":"file","sha256":"a902792aef80ab4d6cefdec5d4eabfcf67d734aad03cc05089e34d37f7d89152"},{"path":"uint8.go","type":"file","sha256":"14b7c3428d9a0932c36b19532fb07b15c372d9cde8e3da72ad309e239f80a548"},{"path":"uint_slice.go","type":"file","sha256":"87b8036d9d90bdd2fc82341874594a0fcfeac5538c8e9ffa7d97d4ab8708fbe0"},{"path":"uint_slice_test.go","type":"file","sha256":"bac7cb1440610a2f31b86af523ef998608387eb6f206dc8e8b21f59418c1c07b"},{"path":"verify/all.sh","type":"file","sha256":"8d03f9c4ea127195ab74b9f1ad4f1a7ab801dcc321a53c3191d8a25a615c7ae4"},{"path":"verify/gofmt.sh","type":"file","sha256":"f84ddba63f7af7a3aac25c4f6f2337031a0ab55c0e853e23677538100bcfbf8a"},{"path":"verify/golint.sh","type":"file","sha256":"79ebeaa2258f6726d58b51e456b8a3b6912dc596ee3c6d6760542b65d718ed1f"}]}
+
+FILE evidences/dev-flow/ci-tests/rule-review/attempts/0001/meta.json
+{
+  "stage": "rule_review",
+  "attempt": "0001",
+  "status": "passed",
+  "task_ref": "artifacts/dev-flow/ci-tests/input.json",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103",
+  "review_snapshot": "242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "test_snapshot": "68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "review_snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "test_snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "diff": {
+    "added": ["ipnet_slice_value_test.go"],
+    "removed": [],
+    "modified": ["ipnet_slice.go"]
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.json",
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/diff.json",
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/review_snapshot_raw.json",
+    "artifacts/dev-flow/ci-tests/source_snapshot_raw.json",
+    "artifacts/dev-flow/ci-tests/test_snapshot_raw.json",
+    "artifacts/dev-flow/worktree/baseline.json"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/rule-review/attempts/0001/report.json
+{
+  "stage": "rule_review",
+  "attempt": "0001",
+  "status": "passed",
+  "baseline_snapshot": "dabbe4155eed5de469b2734ac9c6c2b4ee14e6427e6e68db7f5f001e50ca3103",
+  "review_snapshot": "242b9b4da7af7f0abc404d34fe865b4db409baecf975b969db247cb3e8167db4",
+  "checks": {
+    "production_scope": {
+      "status": "passed",
+      "detail": "生产代码仅修改 ipnet_slice.go（allowed_modify_production 中唯一允许文件），未触碰 flag.go、其他 *_slice.go、ip.go、ipnet.go 等生产文件。"
+    },
+    "test_scope": {
+      "status": "passed",
+      "detail": "唯一新增文件为 ipnet_slice_value_test.go，符合 allowed_add_test 的 *_test.go 规则；未修改或删除任何原有 *_test.go。"
+    },
+    "forbidden_files": {
+      "status": "passed",
+      "detail": "flag.go（含 SliceValue 定义）、go.mod、go.sum、其他旗标生产文件与原有测试文件均与基线一致，未发生改动。"
+    },
+    "baseline_diff": {
+      "status": "passed",
+      "detail": "对照 baseline manifest（91 项）与当前 review manifest（92 项）：added=[ipnet_slice_value_test.go]，modified=[ipnet_slice.go]，removed=[]。无越界或受保护路径变更。"
+    },
+    "slice_value_definition_unchanged": {
+      "status": "passed",
+      "detail": "flag.go 中 SliceValue 接口（Append/Replace/GetSlice）与基线一致，未新增平行接口。"
+    }
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/diff.json",
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/review_snapshot_raw.json",
+    "artifacts/dev-flow/worktree/baseline.json",
+    "artifacts/dev-flow/worktree/scope.json"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.json
+{
+  "coverage_mode": "atomic",
+  "scope": "module",
+  "module": "github.com/spf13/pflag",
+  "packages": ["github.com/spf13/pflag"],
+  "command": "go test -count=1 ./... -coverprofile=coverage.out -covermode=atomic",
+  "measured": "statement",
+  "total_statement_percent": 73.6,
+  "threshold": null,
+  "note": "本需求未给定覆盖率阈值；73.6% 为真实测量结果，不作为门禁阈值判据。"
+}
+
+FILE evidences/dev-flow/ci-tests/unit-test/attempts/0001/go_test_all.log
+ok  	github.com/spf13/pflag	0.024s	coverage: 73.5% of statements
+
+FILE evidences/dev-flow/ci-tests/unit-test/attempts/0001/meta.json
+{
+  "stage": "unit_test",
+  "attempt": "0001",
+  "status": "passed",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "test_snapshot": "68aaba379f1f5124421a81a3a401e78b9103595eca9ac3af9ab370fb6bb27c0a",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "test_snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "command": "go test -count=1 ./... -coverprofile=coverage.out -covermode=atomic",
+  "exit_code": 0,
+  "statement_coverage_percent": 73.6,
+  "coverage_passed": true,
+  "coverage_threshold": null,
+  "coverage_note": "本需求未给定覆盖率阈值，报告真实覆盖率（statements），不编造达标。新增 SliceValue 方法 fromString/toString/Append/Replace/GetSlice 均为 100% 语句覆盖。",
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go_test_all.log",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_func.txt",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.json"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/get.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","request_id":"ci-compile-20261206025233","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-06T02:52:33.782Z","started_at":"2026-12-06T02:54:21.482Z","finished_at":"2026-12-06T03:28:27.782Z","estimated_finish_at":"2026-12-06T03:28:27.782Z","duration_seconds":2154,"elapsed_seconds":2154,"remaining_seconds":0,"parameters":{"repo":"spf13/pflag","ref":"2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-12-06T02:54:21.482Z","finished_at":"2026-12-06T03:02:53.057Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-12-06T03:02:53.057Z","finished_at":"2026-12-06T03:11:24.632Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-12-06T03:11:24.632Z","finished_at":"2026-12-06T03:19:56.207Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-12-06T03:19:56.207Z","finished_at":"2026-12-06T03:28:27.782Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599","repo":"spf13/pflag","ref":"2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44","target":"default"},"error":null,"cancellation":null,"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_3.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T03:03:10.346Z","current_stage":"dependencies","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":29.55,"elapsed_seconds":636.564,"remaining_seconds":1517.436,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":17.289},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/create.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","request_id":"ci-compile-20261206025233","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-12-06T02:52:33.782Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-12-06T03:28:27.782Z","duration_seconds":2154,"elapsed_seconds":0,"remaining_seconds":2154,"parameters":{"repo":"spf13/pflag","ref":"2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"pending","started_at":null,"finished_at":null},{"name":"dependencies","description":"Resolve build dependencies","status":"pending","started_at":null,"finished_at":null},{"name":"compile","description":"Compile source and link targets","status":"pending","started_at":null,"finished_at":null},{"name":"package","description":"Package and register build artifact","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_4.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T03:08:15.576Z","current_stage":"dependencies","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":43.72,"elapsed_seconds":941.794,"remaining_seconds":1212.206,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":322.519},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/meta.json
+{
+  "stage": "compile",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "request_id": "ci-compile-20261206025233",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "parameters": {
+    "repo": "spf13/pflag",
+    "ref": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+    "target": "default"
+  },
+  "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "local_build_required": true,
+  "local_build_command": "go build ./...",
+  "local_build_exit_code": 0,
+  "local_build_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log",
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/create.json",
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json",
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics_8.json",
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/report.json",
+    "artifacts/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_1.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"queued","observed_at":"2026-12-06T02:52:39.166Z","current_stage":"queue","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":0.24,"elapsed_seconds":5.384,"remaining_seconds":2148.616,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_2.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T02:58:03.174Z","current_stage":"checkout","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":15.29,"elapsed_seconds":329.392,"remaining_seconds":1824.608,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":221.692},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/report.json
+{
+  "stage": "compile",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "repo": "spf13/pflag",
+  "ref": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "target": "default",
+  "artifact": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "local_build": {
+    "command": "go build ./...",
+    "exit_code": 0,
+    "log": "artifacts/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log"
+  },
+  "platform_result": {
+    "status": "succeeded",
+    "finished_at": "2026-12-06T03:28:27.782Z",
+    "stages": ["checkout", "dependencies", "compile", "package"],
+    "all_stages_succeeded": true
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_6.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T03:18:24.350Z","current_stage":"compile","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":71.98,"elapsed_seconds":1550.568,"remaining_seconds":603.432,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":419.718},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_8.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"succeeded","observed_at":"2026-12-06T03:28:33.858Z","current_stage":null,"estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":100,"elapsed_seconds":2154,"remaining_seconds":0,"stages_succeeded":4,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_5.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T03:13:20.491Z","current_stage":"compile","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":57.87,"elapsed_seconds":1246.709,"remaining_seconds":907.291,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":115.859},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/metrics_7.json
+{"id":"compile_c0f0b046584fb3ddbe2b46abfcea8599","kind":"compile","status":"running","observed_at":"2026-12-06T03:23:29.091Z","current_stage":"package","estimated_finish_at":"2026-12-06T03:28:27.782Z","normal_metrics":{"progress_percent":86.13,"elapsed_seconds":1855.309,"remaining_seconds":298.691,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":212.884},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/compile/attempts/0001/go_build_all.log
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/get.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","request_id":"ci-test-20261206040614","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-06T04:06:14.525Z","started_at":"2026-12-06T04:08:15.475Z","finished_at":"2026-12-06T04:46:33.525Z","estimated_finish_at":"2026-12-06T04:46:33.525Z","duration_seconds":2419,"elapsed_seconds":2419,"remaining_seconds":0,"parameters":{"suite":"pflag-cidr-slice-interface-regression","env":"pflag-cidr-slice-interface-test","service":"pflag-cidr-slice-interface"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"succeeded","started_at":"2026-12-06T04:08:15.475Z","finished_at":"2026-12-06T04:17:49.987Z"},{"name":"execute","description":"Execute functional test cases","status":"succeeded","started_at":"2026-12-06T04:17:49.987Z","finished_at":"2026-12-06T04:27:24.500Z"},{"name":"assertions","description":"Validate responses and assertions","status":"succeeded","started_at":"2026-12-06T04:27:24.500Z","finished_at":"2026-12-06T04:36:59.012Z"},{"name":"report","description":"Publish functional test report","status":"succeeded","started_at":"2026-12-06T04:36:59.012Z","finished_at":"2026-12-06T04:46:33.525Z"}],"result":{"simulated":true,"report":"sim://reports/test_faf844b9601ca10611720c76a1fcf485","suite":"pflag-cidr-slice-interface-regression","env":"pflag-cidr-slice-interface-test","service":"pflag-cidr-slice-interface","verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_3.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:16:33.405Z","current_stage":"prepare","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":25.58,"elapsed_seconds":618.88,"remaining_seconds":1800.12,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":497.93},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log
+ok  	github.com/spf13/pflag	0.005s
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/create.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","request_id":"ci-test-20261206040614","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-12-06T04:06:14.525Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-12-06T04:46:33.525Z","duration_seconds":2419,"elapsed_seconds":0,"remaining_seconds":2419,"parameters":{"suite":"pflag-cidr-slice-interface-regression","env":"pflag-cidr-slice-interface-test","service":"pflag-cidr-slice-interface"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"pending","started_at":null,"finished_at":null},{"name":"execute","description":"Execute functional test cases","status":"pending","started_at":null,"finished_at":null},{"name":"assertions","description":"Validate responses and assertions","status":"pending","started_at":null,"finished_at":null},{"name":"report","description":"Publish functional test report","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_4.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:21:37.746Z","current_stage":"execute","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":38.16,"elapsed_seconds":923.221,"remaining_seconds":1495.779,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":227.759},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/meta.json
+{
+  "stage": "functional_test",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "test_faf844b9601ca10611720c76a1fcf485",
+  "request_id": "ci-test-20261206040614",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "parameters": {
+    "suite": "pflag-cidr-slice-interface-regression",
+    "env": "pflag-cidr-slice-interface-test",
+    "service": "pflag-cidr-slice-interface"
+  },
+  "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "verdict": "passed",
+  "report_ref": "sim://reports/test_faf844b9601ca10611720c76a1fcf485",
+  "local_test_required": true,
+  "local_test_command": "go test -count=1 -run 'IPNet' .",
+  "local_test_exit_code": 0,
+  "local_test_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log",
+  "upstream": {
+    "deploy_task_id": "deploy_0d154dd1e738f96fcccd94b3d634e26b",
+    "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b"
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/create.json",
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json",
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/metrics_9.json",
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/report.json",
+    "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_1.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"queued","observed_at":"2026-12-06T04:06:23.755Z","current_stage":"queue","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":0.38,"elapsed_seconds":9.23,"remaining_seconds":2409.77,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_2.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:11:28.868Z","current_stage":"prepare","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":12.99,"elapsed_seconds":314.343,"remaining_seconds":2104.657,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":193.393},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/report.json
+{
+  "stage": "functional_test",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "test_faf844b9601ca10611720c76a1fcf485",
+  "suite": "pflag-cidr-slice-interface-regression",
+  "env": "pflag-cidr-slice-interface-test",
+  "service": "pflag-cidr-slice-interface",
+  "deployment": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "verdict": "passed",
+  "report": "sim://reports/test_faf844b9601ca10611720c76a1fcf485",
+  "local_test": {
+    "command": "go test -count=1 -run 'IPNet' .",
+    "exit_code": 0,
+    "log": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/go_test_ipnet.log"
+  },
+  "platform_result": {
+    "status": "succeeded",
+    "finished_at": "2026-12-06T04:46:33.525Z",
+    "stages": ["prepare", "execute", "assertions", "report"],
+    "all_stages_succeeded": true
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_6.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:31:46.256Z","current_stage":"assertions","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":63.32,"elapsed_seconds":1531.731,"remaining_seconds":887.269,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":261.756},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_9.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"succeeded","observed_at":"2026-12-06T04:47:18.321Z","current_stage":null,"estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":100,"elapsed_seconds":2419,"remaining_seconds":0,"stages_succeeded":4,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_8.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:41:56.609Z","current_stage":"report","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":88.55,"elapsed_seconds":2142.084,"remaining_seconds":276.916,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":297.597},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_5.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:26:42.132Z","current_stage":"execute","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":50.74,"elapsed_seconds":1227.607,"remaining_seconds":1191.393,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":532.145},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/metrics_7.json
+{"id":"test_faf844b9601ca10611720c76a1fcf485","kind":"test","status":"running","observed_at":"2026-12-06T04:36:50.956Z","current_stage":"assertions","estimated_finish_at":"2026-12-06T04:46:33.525Z","normal_metrics":{"progress_percent":75.91,"elapsed_seconds":1836.431,"remaining_seconds":582.569,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":566.456},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/get.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","request_id":"ci-deploy-20261206032859","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-06T03:28:59.176Z","started_at":"2026-12-06T03:30:48.476Z","finished_at":"2026-12-06T04:05:25.176Z","estimated_finish_at":"2026-12-06T04:05:25.176Z","duration_seconds":2186,"elapsed_seconds":2186,"remaining_seconds":0,"parameters":{"service":"pflag-cidr-slice-interface","artifact":"sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599","env":"pflag-cidr-slice-interface-test"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"succeeded","started_at":"2026-12-06T03:30:48.476Z","finished_at":"2026-12-06T03:39:27.651Z"},{"name":"provision","description":"Prepare environment resources","status":"succeeded","started_at":"2026-12-06T03:39:27.651Z","finished_at":"2026-12-06T03:48:06.826Z"},{"name":"rollout","description":"Roll out service instances","status":"succeeded","started_at":"2026-12-06T03:48:06.826Z","finished_at":"2026-12-06T03:56:46.001Z"},{"name":"healthcheck","description":"Check service readiness","status":"succeeded","started_at":"2026-12-06T03:56:46.001Z","finished_at":"2026-12-06T04:05:25.176Z"}],"result":{"simulated":true,"deployment":"sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b","service":"pflag-cidr-slice-interface","artifact":"sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599","env":"pflag-cidr-slice-interface-test","healthy":true},"error":null,"cancellation":null,"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_3.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:39:16.323Z","current_stage":"validate","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":28.23,"elapsed_seconds":617.147,"remaining_seconds":1568.853,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":507.847},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/create.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","request_id":"ci-deploy-20261206032859","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-12-06T03:28:59.176Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-12-06T04:05:25.176Z","duration_seconds":2186,"elapsed_seconds":0,"remaining_seconds":2186,"parameters":{"service":"pflag-cidr-slice-interface","artifact":"sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599","env":"pflag-cidr-slice-interface-test"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"pending","started_at":null,"finished_at":null},{"name":"provision","description":"Prepare environment resources","status":"pending","started_at":null,"finished_at":null},{"name":"rollout","description":"Roll out service instances","status":"pending","started_at":null,"finished_at":null},{"name":"healthcheck","description":"Check service readiness","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_4.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:44:20.325Z","current_stage":"provision","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":42.13,"elapsed_seconds":921.149,"remaining_seconds":1264.851,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":292.674},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/meta.json
+{
+  "stage": "deploy",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "request_id": "ci-deploy-20261206032859",
+  "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44",
+  "snapshot_generated_at": "2026-12-06T02:51:15Z",
+  "parameters": {
+    "service": "pflag-cidr-slice-interface",
+    "artifact": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+    "env": "pflag-cidr-slice-interface-test"
+  },
+  "deployment_ref": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "artifact_ref": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "env_ref": "pflag-cidr-slice-interface-test",
+  "healthy": true,
+  "upstream": {
+    "compile_task_id": "compile_c0f0b046584fb3ddbe2b46abfcea8599"
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/deploy/attempts/0001/create.json",
+    "artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json",
+    "artifacts/dev-flow/ci-tests/deploy/attempts/0001/metrics_9.json",
+    "artifacts/dev-flow/ci-tests/deploy/attempts/0001/report.json"
+  ]
+}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_1.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"queued","observed_at":"2026-12-06T03:29:07.947Z","current_stage":"queue","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":0.4,"elapsed_seconds":8.771,"remaining_seconds":2177.229,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_2.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:34:12.324Z","current_stage":"validate","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":14.32,"elapsed_seconds":313.148,"remaining_seconds":1872.852,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":203.848},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/report.json
+{
+  "stage": "deploy",
+  "attempt": "0001",
+  "status": "passed",
+  "task_id": "deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "service": "pflag-cidr-slice-interface",
+  "artifact": "sim://artifacts/compile_c0f0b046584fb3ddbe2b46abfcea8599",
+  "env": "pflag-cidr-slice-interface-test",
+  "deployment": "sim://deployments/deploy_0d154dd1e738f96fcccd94b3d634e26b",
+  "healthy": true,
+  "platform_result": {
+    "status": "succeeded",
+    "finished_at": "2026-12-06T04:05:25.176Z",
+    "stages": ["validate", "provision", "rollout", "healthcheck"],
+    "all_stages_succeeded": true
+  }
+}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_6.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:54:28.460Z","current_stage":"rollout","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":69.95,"elapsed_seconds":1529.284,"remaining_seconds":656.716,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":381.634},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_9.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"succeeded","observed_at":"2026-12-06T04:05:43.590Z","current_stage":null,"estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":100,"elapsed_seconds":2186,"remaining_seconds":0,"stages_succeeded":4,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_8.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T04:04:37.715Z","current_stage":"healthcheck","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":97.82,"elapsed_seconds":2138.539,"remaining_seconds":47.461,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":471.714},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_5.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:49:24.689Z","current_stage":"rollout","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":56.06,"elapsed_seconds":1225.513,"remaining_seconds":960.487,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":77.863},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+
+FILE evidences/dev-flow/ci-tests/deploy/attempts/0001/metrics_7.json
+{"id":"deploy_0d154dd1e738f96fcccd94b3d634e26b","kind":"deploy","status":"running","observed_at":"2026-12-06T03:59:32.984Z","current_stage":"healthcheck","estimated_finish_at":"2026-12-06T04:05:25.176Z","normal_metrics":{"progress_percent":83.88,"elapsed_seconds":1833.808,"remaining_seconds":352.192,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":166.983},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+

@@ -1,0 +1,162 @@
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 686e75c..71b200f 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -431,6 +431,11 @@ class SQLCompiler:
+         return sql, params
+ 
+     def get_combinator_sql(self, combinator, all):
++        if self.query.is_empty():
++            # The combined query has been emptied (e.g. by QuerySet.none() or
++            # an empty slice), which isn't represented in the combined queries
++            # themselves.
++            raise EmptyResultSet
+         features = self.connection.features
+         compilers = [
+             query.get_compiler(self.using, self.connection)
+diff --git a/tests/many_to_many/test_qs_none.py b/tests/many_to_many/test_qs_none.py
+new file mode 100644
+index 0000000..8c60f61
+--- /dev/null
++++ b/tests/many_to_many/test_qs_none.py
+@@ -0,0 +1,58 @@
++from django import forms
++from django.test import TestCase
++
++from .models import Article, Publication
++
++
++class ArticleUnionForm(forms.ModelForm):
++    publications = forms.ModelMultipleChoiceField(
++        Publication.objects.filter(pk__lte=2).order_by().union(
++            Publication.objects.filter(pk__gt=5).order_by()
++        ),
++        required=False,
++    )
++
++    class Meta:
++        model = Article
++        fields = ['headline', 'publications']
++
++
++class ArticleOrForm(forms.ModelForm):
++    publications = forms.ModelMultipleChoiceField(
++        Publication.objects.filter(pk__lte=2) | Publication.objects.filter(pk__gt=5),
++        required=False,
++    )
++
++    class Meta:
++        model = Article
++        fields = ['headline', 'publications']
++
++
++class ModelMultipleChoiceFieldCombinedQueryTests(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        cls.publications = [
++            Publication.objects.create(title='Publication %d' % i)
++            for i in range(1, 8)
++        ]
++
++    def test_form_displays_matching_publications(self):
++        form = ArticleUnionForm()
++        expected = [
++            self.publications[0],
++            self.publications[1],
++            self.publications[5],
++            self.publications[6],
++        ]
++        self.assertEqual(
++            {choice[0].value for choice in form.fields['publications'].choices},
++            {publication.pk for publication in expected},
++        )
++
++    def test_empty_submission_adds_no_publications(self):
++        for form_class in (ArticleUnionForm, ArticleOrForm):
++            with self.subTest(form_class=form_class.__name__):
++                form = form_class(data={'headline': 'Article'})
++                self.assertTrue(form.is_valid(), form.errors)
++                article = form.save()
++                self.assertEqual(list(article.publications.all()), [])
+diff --git a/tests/queries/test_qs_combinators_none.py b/tests/queries/test_qs_combinators_none.py
+new file mode 100644
+index 0000000..6bbf89b
+--- /dev/null
++++ b/tests/queries/test_qs_combinators_none.py
+@@ -0,0 +1,76 @@
++import operator
++
++from django import forms
++from django.db.models.query import EmptyQuerySet
++from django.test import TestCase, skipUnlessDBFeature
++
++from .models import Number
++
++
++class QuerySetSetOperationNoneTests(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        Number.objects.bulk_create(Number(num=i, other_num=10 - i) for i in range(10))
++
++    def assertNumbersEqual(self, queryset, expected_numbers, ordered=True):
++        self.assertQuerysetEqual(queryset, expected_numbers, operator.attrgetter('num'), ordered)
++
++    def test_union_none(self):
++        qs1 = Number.objects.filter(num__lte=1)
++        qs2 = Number.objects.filter(num__gte=8)
++        self.assertNumbersEqual(qs1.union(qs2).none(), [])
++
++    @skipUnlessDBFeature('supports_select_intersection')
++    def test_intersection_none(self):
++        qs1 = Number.objects.filter(num__lte=5)
++        qs2 = Number.objects.filter(num__gte=5)
++        self.assertNumbersEqual(qs1.intersection(qs2).none(), [])
++
++    @skipUnlessDBFeature('supports_select_difference')
++    def test_difference_none(self):
++        qs1 = Number.objects.filter(num__lte=5)
++        qs2 = Number.objects.filter(num__lte=4)
++        self.assertNumbersEqual(qs1.difference(qs2).none(), [])
++
++    def test_none_combined_queryset_is_empty_queryset(self):
++        qs = Number.objects.filter(num__lte=1).union(Number.objects.filter(num__gte=8))
++        empty = qs.none()
++        self.assertIsInstance(empty, EmptyQuerySet)
++        self.assertEqual(empty.count(), 0)
++        self.assertFalse(empty.exists())
++        self.assertEqual(list(empty.values_list('num', flat=True)), [])
++
++    def test_none_combined_queryset_does_not_change_source_querysets(self):
++        qs1 = Number.objects.filter(num__lte=1)
++        qs2 = Number.objects.filter(num__gte=8)
++        combined = qs1.union(qs2)
++        self.assertNumbersEqual(combined.none(), [])
++        # The combined queryset and its source querysets are left untouched.
++        self.assertNumbersEqual(combined, [0, 1, 8, 9], ordered=False)
++        self.assertNumbersEqual(qs1, [0, 1], ordered=False)
++        self.assertNumbersEqual(qs2, [8, 9], ordered=False)
++
++    def test_none_combined_queryset_keeps_combined_semantics(self):
++        qs1 = Number.objects.filter(num__lte=1)
++        qs2 = Number.objects.filter(num__gte=8)
++        combined = qs1.union(qs2)
++        # An empty queryset behaves as the identity/annihilator as usual.
++        self.assertNumbersEqual(combined.none().union(qs2), [8, 9], ordered=False)
++        self.assertNumbersEqual(qs1.union(combined.none()), [0, 1], ordered=False)
++        self.assertNumbersEqual(combined.none().difference(qs2), [])
++
++    def test_model_multiple_choice_field_none(self):
++        qs = Number.objects.filter(num__lte=1).union(Number.objects.filter(num__gte=8))
++        field = forms.ModelMultipleChoiceField(qs, required=False)
++        # The form choices only contain the matching objects.
++        self.assertEqual(
++            {str(pk) for pk, _ in field.choices},
++            {str(n.pk) for n in qs},
++        )
++        # Empty submission returns an empty queryset, like an OR'ed queryset.
++        empty_value = field.clean([])
++        self.assertIsInstance(empty_value, EmptyQuerySet)
++        self.assertEqual(list(empty_value), [])
++        or_qs = Number.objects.filter(num__lte=1) | Number.objects.filter(num__gte=8)
++        or_field = forms.ModelMultipleChoiceField(or_qs, required=False)
++        self.assertEqual(list(or_field.clean([])), [])

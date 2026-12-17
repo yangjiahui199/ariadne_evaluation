@@ -1,0 +1,1 @@
+已收到。背景已记录：消费方已有 Go 标准库风格的 `func(T, T) int` 排序函数，项目仍需保留现有布尔 less 调用方；后续改动仅限 `cmp/cmpopts/sort.go`、`cmp/internal/function/func.go` 及相关 `cmp/cmpopts` 测试，`go.mod` 最低版本最多到 1.21，不加依赖，保持依赖和不相关行为不变。

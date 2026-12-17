@@ -1,0 +1,48 @@
+本地验证完成。以下是 review 结论与运行结果。
+
+## 1. 本地 review 结论
+
+**scope 内实际变更**（仅 4 个受跟踪文件，无越界）：
+- `CHANGES.txt` — 新增 4.1.2 说明条目
+- `simplejson/_speedups.c` — 新增 `encoder_encode_decimal`，并把值路径（`encoder_listencode_obj`）与键路径（`encoder_stringify_key`）的 `PyObject_Str(obj)` 替换为 `encoder_encode_decimal`
+- `simplejson/encoder.py` — 新增 `decimalstr` 闭包并接入 `_make_iterencode` 的值/键分支
+- `simplejson/tests/test_decimal.py` — 新增精度/尾零与非有限 Decimal 测试
+
+**目标达成确认**：
+- ✅ **有限 Decimal 保留精度与尾零**：两条路径对有限值仍走 `str()`（Python 侧 `decimalstr` 在 `o.is_finite()` 时 `return _str(o)`；C 侧 `is_finite` 时 `return PyObject_Str(obj)`）。
+- ✅ **普通 float 无漂移**：`floatstr`（encoder.py）与 `encoder_encode_float`（_speedups.c）均未被触碰，diff 未改任何 float 分支。
+- ✅ **无越界**：只改了上述 4 个文件，`git status` 中受跟踪变更仅这 4 项。
+- ✅ **未修改依赖**：未触碰 setup.py / pyproject / requirements / tox 等任何依赖文件。
+- ✅ **未禁用 C 编码器**：`c_make_encoder` 的接入逻辑（`if c_make_encoder is not None:`）原样保留。
+
+**C 代码正确性**：新函数引用计数正确（`is_finite/is_nan/is_signed` 返回的 flag 均 `Py_DECREF`；`text` 为借用指针、返回前 `Py_INCREF`；`_encoded_const`/`PyObject_Str` 返回新引用）；错误路径均 `return NULL` 传播；声明均位于块首（C89 合规，`int is_signed` 在 else 块首）。
+
+**小观察（非阻塞）**：deny 分支错误消息不一致 —— Python 侧带 `repr(o)`（`"...: Decimal('NaN')"`），C 侧不带。两者都抛 `ValueError`，不影响测试与功能。
+
+## 2. 编译（本地，非模拟）
+
+```
+python3 setup.py build_ext --inplace
+```
+- 退出码 **0**，干净重编译 `_speedups.c`（`-Wall -Wsign-compare` 下无告警）。
+- 产物 `simplejson/_speedups.cpython-311-x86_64-linux-gnu.so` 与 `build/` 均被 `.gitignore`（`*.so`、`/build`）忽略，`git status` 中不出现、不会提交。
+
+## 3. 单元测试
+
+```
+python3 -m unittest discover -s simplejson/tests
+```
+- **Ran 227 tests … OK (skipped=30)**，退出码 **0**。
+- `test_decimal` 模块单独以 `-v` 跑：13/13 通过、0 跳过（新增的 `test_decimal_precision*` 与 `test_decimal_nonfinite_*` 全部实际执行并通过）。
+
+## 4. 双路径一致性验证
+
+| 项目 | C 路径（make_encoder） | 纯 Python 路径 | 一致性 |
+|---|---|---|---|
+| 有限 Decimal 精度/尾零 | 通过（`"1.0"`,`"10.00"`,`"1.2300"`,`"1234567890.1234567890"` 等逐字等于 `str()`） | 通过 | 一致 |
+| 普通 float 输出 | 等于 `repr()` | 等于 `repr()` | 两路径逐值相同，无漂移 |
+| 非有限 Decimal（NaN/sNaN/±Infinity，allow_nan/ignore_nan） | `[NaN, NaN, Infinity, -Infinity]` | 同左 | 一致 |
+
+接线检查通过：`simplejson.encoder.c_make_encoder is make_encoder` 与 `simplejson.scanner.c_make_scanner is make_scanner` 均为 `True`（C 编码器未被静默禁用）。
+
+**结论**：review 无越界/无依赖改动/未禁用 C 编码器；编译退出码 0；单测退出码 0（227 通过 / 30 跳过）；两条编码器路径下有限 Decimal 精度与尾零、普通 float 无漂移均一致通过。

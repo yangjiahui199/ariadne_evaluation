@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Score successfully collected repeats in one benchmark batch."""
+
+import argparse
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import shutil
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from run_scripts.evaluator.check_score import (
+    completion_metrics, environment_recovery_metrics, indexed, long_sleep_metrics, verify_score,
+)
+from run_scripts.evaluator.input_checks import discover, file, folder, make_validator, reset, validate_collection
+from run_scripts.runner.run import (
+    FINISHED, CURRENT_JOB, BatchBusy, BatchProgress, RunError, batch_lock, batch_signals, command, contained, copy_tree,
+    identifier, mark_directory, model_env, obj, positive, progress_step, require, resolve_batch_dir, rollout_session_id, utc, write_json,
+)
+from run_scripts.runner.postprocess import folder_stamp, process_batch, source_signature
+
+
+COLLECTED = 'collected.json'
+MARKER = 'success.json'
+SCORE = 'score.json'
+SCORE_VERSION = 'benchmark.evaluation.v1'
+CHECKER = Path(__file__).with_name('check_score.py').resolve()
+
+
+@dataclass(frozen=True)
+class Inputs:
+    snapshot: Path
+    collected_path: Path
+    scoring_path: Path
+    instructions: Path
+    score_schema: Path
+    collected: dict
+    scoring: dict
+    provenance: dict
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def read_inputs(job, collection_marker):
+    repeat = job.root
+    finished = obj(file(repeat/FINISHED))
+    require(finished.get('status') in {'finished', 'finished_with_errors'} and
+            all(finished.get(k) == v for k, v in job.identity.items()), f'invalid execution marker: {repeat/FINISHED}')
+    marker = obj(file(collection_marker))
+    collected_path = file(collection_marker.parent/COLLECTED)
+    collected_hash = digest(collected_path)
+    require(marker.get('schema_version') == 'benchmark.collection.v1' and marker.get('status') == 'success' and
+            marker.get('output_file') == COLLECTED and marker.get('sha256') == collected_hash,
+            f'invalid collection marker or modified {COLLECTED}; re-run collection')
+    collected = obj(collected_path)
+    require(marker.get('run') == collected.get('run') and
+            all(collected['run'].get(k) == v for k, v in job.identity.items()),
+            'collection run identity does not match this repeat')
+    snapshot = folder(repeat/'case_snapshot')
+    evidence = folder(repeat/'evidences')
+    case = obj(file(snapshot/'case.json'))
+    require(case.get('case_id') == job.case_id, 'case snapshot does not match the run')
+    scoring_path = file(contained(snapshot, case['evaluation']['scoring']))
+    scoring = obj(scoring_path)
+    require(scoring.get('scorer') == 'coding_agent', 'unsupported scorer')
+    instructions = file(contained(snapshot, scoring['instructions']))
+    score_schema = file(contained(snapshot, scoring['output_schema']))
+    contract = obj(file(contained(snapshot, case['evaluation']['collection'])))
+    collected_schema = file(contained(snapshot, contract['output_schema']))
+    manifest = obj(file(evidence/'collect-input.json'))
+    require(marker.get('input_signature') is None or marker['input_signature'] == source_signature(job, 'collect'),
+            'collection belongs to different execution inputs; re-run collection')
+    messages = indexed(json.loads(file(evidence/'messages.json').read_text(encoding='utf-8')), 'message_order')
+    try:
+        validate_collection(collected, make_validator(obj(collected_schema)), manifest['run'], messages, scoring, repeat)
+        # These checks only depend on input facts. No score can fix a bad collection.
+        long_sleep_metrics(scoring, collected)
+        if 'completion_interceptions' in collected:
+            completion_metrics(collected)
+        if 'environment_recovery' in scoring.get('operational_checks', {}):
+            environment_recovery_metrics(scoring, collected)
+    except (RunError, ValueError, KeyError, TypeError) as error:
+        raise RunError(f'invalid collected facts; re-run collection: {error}') from error
+    provenance = dict(collection_sha256=collected_hash, collection_marker_sha256=digest(collection_marker),
+                      scoring_sha256=digest(scoring_path), instructions_sha256=digest(instructions),
+                      score_schema_sha256=digest(score_schema), checker_sha256=digest(CHECKER))
+    return Inputs(snapshot, collected_path, scoring_path, instructions, score_schema, collected, scoring, provenance)
+
+
+def already_scored(evaluation, inputs):
+    marker, output = evaluation/MARKER, evaluation/SCORE
+    if evaluation.is_symlink() or not regular(marker) or not regular(output):
+        return False
+    try:
+        data = obj(marker)
+        return (data.get('schema_version') == SCORE_VERSION and data.get('status') == 'success' and
+                data.get('output_file') == SCORE and data.get('provenance') == inputs.provenance and
+                data.get('sha256') == digest(output))
+    except (OSError, ValueError, RunError):
+        return False
+
+
+def prompt_for(job, inputs, evaluation, candidate):
+    collected = inputs.collected_path
+    input_path = evaluation/'evaluate-input.json'
+    write_json(input_path, dict(run=inputs.collected['run'], run_dir=str(job.root), case_root=str(inputs.snapshot),
+                                collected_file=str(collected), scoring_file=str(inputs.scoring_path),
+                                instructions=str(inputs.instructions), output_schema=str(inputs.score_schema),

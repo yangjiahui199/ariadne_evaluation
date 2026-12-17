@@ -1,0 +1,168 @@
+=== git diff --stat ===
+ color.go      |  94 ++++++++++--
+ color_test.go | 459 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 537 insertions(+), 16 deletions(-)
+=== git diff (color_test.go only, my new part) ===
+diff --git a/color_test.go b/color_test.go
+index 586039b..73834e8 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,6 +2,7 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -553,3 +554,461 @@ func TestRGB(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestColorWriteCount(t *testing.T) {
++	// The methods under test write to Output or a caller-provided writer, and
++	// this test mutates the global NoColor/Output state. Preserve and restore
++	// them so the test is deterministic and does not interfere with others.
++	oldNoColor := NoColor
++	oldOutput := Output
++	t.Cleanup(func() {
++		NoColor = oldNoColor
++		Output = oldOutput
++	})
++	NoColor = false
++
++	// FgRed renders as "\x1b[31m" (5 bytes) and resets with "\x1b[0m" (4 bytes).
++	const (
++		prefix = "\x1b[31m"
++		reset  = "\x1b[0m"
++	)
++
++	t.Run("enabled", func(t *testing.T) {
++		// Instance-level control keeps this test robust against the NO_COLOR
++		// environment variable.
++		c := New(FgRed)
++		c.EnableColor()
++
++		var buf bytes.Buffer
++		n, err := c.Fprint(&buf, "hello")
++		if err != nil {
++			t.Fatalf("Fprint: %v", err)
++		}
++		if want := len(prefix) + len("hello") + len(reset); n != want {
++			t.Errorf("Fprint n = %d, want %d", n, want)
++		}
++		if got := buf.String(); got != prefix+"hello"+reset {
++			t.Errorf("Fprint output = %q, want %q", got, prefix+"hello"+reset)
++		}
++
++		buf.Reset()
++		n, err = c.Fprintf(&buf, "%d", 123)
++		if err != nil {
++			t.Fatalf("Fprintf: %v", err)
++		}
++		if want := len(prefix) + len("123") + len(reset); n != want {
++			t.Errorf("Fprintf n = %d, want %d", n, want)
++		}
++		if got := buf.String(); got != prefix+"123"+reset {
++			t.Errorf("Fprintf output = %q, want %q", got, prefix+"123"+reset)
++		}
++
++		buf.Reset()
++		Output = &buf
++		n, err = c.Print("hello")
++		if err != nil {
++			t.Fatalf("Print: %v", err)
++		}
++		if want := len(prefix) + len("hello") + len(reset); n != want {
++			t.Errorf("Print n = %d, want %d", n, want)
++		}
++		if got := buf.String(); got != prefix+"hello"+reset {
++			t.Errorf("Print output = %q, want %q", got, prefix+"hello"+reset)
++		}
++
++		buf.Reset()
++		n, err = c.Printf("%d", 123)
++		if err != nil {
++			t.Fatalf("Printf: %v", err)
++		}
++		if want := len(prefix) + len("123") + len(reset); n != want {
++			t.Errorf("Printf n = %d, want %d", n, want)
++		}
++		if got := buf.String(); got != prefix+"123"+reset {
++			t.Errorf("Printf output = %q, want %q", got, prefix+"123"+reset)
++		}
++	})
++
++	t.Run("fprintf complex format", func(t *testing.T) {
++		c := New(FgRed)
++		c.EnableColor()
++
++		tests := []struct {
++			format string
++			args   []interface{}
++		}{
++			{"%08.2f", []interface{}{3.14159}},
++			{"%-10s", []interface{}{"ab"}},
++			{"%#v", []interface{}{[]int{1, 2}}},
++			{"%x", []interface{}{255}},
++			{"%q", []interface{}{"héllo"}},
++		}
++
++		for _, tt := range tests {
++			var buf bytes.Buffer
++			n, err := c.Fprintf(&buf, tt.format, tt.args...)
++			if err != nil {
++				t.Fatalf("Fprintf(%q): %v", tt.format, err)
++			}
++			// fmt.Fprintf counts the formatted body in bytes; the colored
++			// writer must add only the prefix and reset byte counts on top.
++			body := fmt.Sprintf(tt.format, tt.args...)
++			if want := len(prefix) + len(body) + len(reset); n != want {
++				t.Errorf("Fprintf(%q) n = %d, want %d", tt.format, n, want)
++			}
++			if got := buf.String(); got != prefix+body+reset {
++				t.Errorf("Fprintf(%q) output = %q, want %q", tt.format, got, prefix+body+reset)
++			}
++		}
++	})
++
++	t.Run("fprintf utf8 bytes not runes", func(t *testing.T) {
++		c := New(FgRed)
++		c.EnableColor()
++
++		// byteLen is the byte length of the body; runeLen is documented only
++		// to make clear that n must track bytes, never runes.
++		tests := []struct {
++			name    string
++			s       string
++			byteLen int
++			runeLen int
++		}{
++			{"ascii", "hello", 5, 5},
++			{"accent", "héllo", 6, 5},
++			{"cjk", "中", 3, 1},
++			{"emoji", "😀", 4, 1},
++		}
++
++		for _, tt := range tests {
++			t.Run(tt.name, func(t *testing.T) {
++				var buf bytes.Buffer
++				n, err := c.Fprintf(&buf, "%s", tt.s)
++				if err != nil {
++					t.Fatalf("Fprintf(%q): %v", tt.s, err)
++				}
++				if want := len(prefix) + tt.byteLen + len(reset); n != want {
++					t.Errorf("Fprintf(%q) n = %d, want %d (body %d bytes / %d runes)", tt.s, n, want, tt.byteLen, tt.runeLen)
++				}
++				if got := buf.String(); got != prefix+tt.s+reset {
++					t.Errorf("Fprintf(%q) output = %q, want %q", tt.s, got, prefix+tt.s+reset)
++				}
++			})
++		}
++	})
++
++	t.Run("disabled", func(t *testing.T) {
+=== changed file list ===
+ M color.go
+ M color_test.go

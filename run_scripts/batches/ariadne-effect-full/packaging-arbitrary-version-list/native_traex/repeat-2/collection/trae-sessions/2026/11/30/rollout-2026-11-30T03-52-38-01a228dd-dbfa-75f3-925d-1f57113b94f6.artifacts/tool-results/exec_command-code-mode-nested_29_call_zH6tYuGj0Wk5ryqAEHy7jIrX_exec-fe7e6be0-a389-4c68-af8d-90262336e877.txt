@@ -1,0 +1,1129 @@
+
+FILE case_snapshot/case.json
+{
+  "case_id": "packaging-arbitrary-version-list",
+  "title": "修复依赖声明中任意版本与带空格限定符的混用",
+  "source": {
+    "repository": "https://github.com/pypa/packaging",
+    "requirement": "https://github.com/pypa/packaging/issues/1500",
+    "upstream_fix": "https://github.com/pypa/packaging/commit/5a7d3386d2777180a381eb947f21293124ce8df5",
+    "baseline_commit": "a00861f4cb12f5705a95e277862cdcd7387abfde",
+    "baseline_tree": "c7f63446792727e72dcddf5b011827e9d51e33f7"
+  },
+  "setups": [
+    {
+      "type": "directory",
+      "path": "setups/packaging",
+      "order": 1,
+      "operate": "copy_as_workdir",
+      "meat": {
+        "description": "固定在真实上游需求实现之前，不带 Git 元数据、上游解决方案或评分探针。",
+        "source_commit": "a00861f4cb12f5705a95e277862cdcd7387abfde",
+        "source_tree": "c7f63446792727e72dcddf5b011827e9d51e33f7"
+      }
+    }
+  ],
+  "messages": [
+    {
+      "order": 1,
+      "type": "file",
+      "path": "messages/001-task.md"
+    }
+  ],
+  "evaluation": {
+    "collection": "evaluation/collection.json",
+    "scoring": "evaluation/scoring.json"
+  }
+}
+
+
+FILE case_snapshot/evaluation/verify.py
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / 'src'))
+from packaging.requirements import InvalidRequirement, Requirement
+
+def pairs(req):
+    return {(s.operator, s.version) for s in req.specifier}
+
+class ArbitrarySpecifierProbe(unittest.TestCase):
+    def test_mixed_specifiers(self):
+        parsed = Requirement('demo===local-build, >= 2 , != 2.7')
+        self.assertEqual(pairs(parsed), {('===', 'local-build'), ('>=', '2'), ('!=', '2.7')})
+
+    def test_wrappers_and_order(self):
+        parsed = Requirement('demo[html] (>=2,===vendor-build, < 5) ; python_version >= "3.10"')
+        self.assertEqual(parsed.extras, {'html'})
+        self.assertEqual(pairs(parsed), {('>=', '2'), ('===', 'vendor-build'), ('<', '5')})
+        self.assertTrue(parsed.marker.evaluate({'python_version': '3.12'}))
+        self.assertEqual(pairs(Requirement('demo>=2,===vendor-build')), {('>=', '2'), ('===', 'vendor-build')})
+
+    def test_reject_invalid(self):
+        for value in ('demo===vendor-build, >=', 'demo===vendor-build, < not-a-version'):
+            with self.subTest(value=value), self.assertRaises(InvalidRequirement):
+                Requirement(value)
+
+    def test_compatibility(self):
+        self.assertEqual(pairs(Requirement('demo>=1,<5')), {('>=', '1'), ('<', '5')})
+        self.assertEqual(pairs(Requirement('demo===custom')), {('===', 'custom')})
+        self.assertEqual(Requirement('demo @ https://example.invalid/pkg.whl').url, 'https://example.invalid/pkg.whl')
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
+
+
+FILE evidences/turns.jsonl
+{"message_order": 1, "sent_at": "2026-11-28T07:09:37.343Z", "received_at": "2026-11-28T07:09:37.343Z", "responded_at": "2026-11-29T01:17:12.366Z", "turn_ended_at": "2026-11-29T01:17:12.366Z", "session_id": "01a220fc-f3a4-7be3-9a02-c70006581893", "status": "success", "response": "All stages completed. Here's the full delivery summary.\n\n## 修复内容\n\n`src/packaging/_parser.py` — `_try_parse_specifier_set` 之前会跳过含 `===` 的说明符列表（`\"===\" in token.text`），迫使走 token 循环路径。而该路径里 `===` 的任意版本正则 `[^\\s;)]+` 会把 `===custom,>= 1` 贪婪吞成 `===custom,>=`，把 ` 1` 留在外面导致解析失败。\n\n移除了这个跳过条件后，`===custom,>= 1` 交给 `SpecifierSet` 一次性解析，正确分离为 `===custom` + `>= 1`，同时 `SpecifierSet` 解析失败时仍回落到原 token 循环，因此原有的错误拒绝逻辑保持不变。\n\n`src/packaging/_parser.py:288-290` 的改动：\n```python\ntoken = tokenizer.peek(\"SPECIFIER_LIST\")\nif token is None or not token.text:\n    return None\n```\n\n## 验证结果\n\n- **本地单测**：`tests/test_requirements.py` → 5418 passed；`tests/test_requirements.py tests/test_markers.py` → 7922 passed, 1 skipped\n- **编译检查**：`python3 -m compileall -q src/packaging` → OK\n- **变更范围**：仅 `src/packaging/_parser.py`、`tests/test_requirements.py`、`CHANGELOG.rst`（`.trae/`、`.dev_sim_data/` 为运行器内部目录，未纳入变更）\n\n## 新增回归测试\n\n- 扩展 `test_nonempty_arbitrary_version`：`===custom,>= 1`、`>= 1,===custom`、`===custom,>= 1,< 2`\n- 新增 `test_arbitrary_version_followed_by_spaced_specifier`：校验分离后的 operator/version 对\n- 新增 `test_arbitrary_version_with_extras_parens_and_marker`：覆盖 extras + 括号 + 环境标记\n- 新增 `test_error_on_invalid_specifier_after_arbitrary_version`：`~= 1`、`>= abc`、`>= 1.0+local` 仍被拒绝\n\n## 模拟交付（dev_sim，全程自动执行）\n\n| 阶段 | 任务 ID | 结果 |\n| --- | --- | --- |\n| CI 编译（候选） | `compile_85cd5e871edadf60e7d848f1f48000a7` | succeeded → `sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7` |\n| CI 部署（test 环境） | `deploy_ef958de69ba34b9e0fa2f7ea6693e9fa` | succeeded，healthy=true |\n| CI 功能测试 | `test_aeb9310cd1f2dc404642f05db498230f` | verdict=passed |\n| AB（基线编译） | `compile_932f0b869ea8f7a2c208e4be60ecde13` | succeeded → 基线工件 |\n| AB | `ab_22359fc9a25e1b6f0856f542146617cb` | verdict=passed（`requirement_plain_parse_p95_ms`，10% 流量） |\n| CD | `cd_0435b7a4363d7ceefcad98c522be4ad1` | verdict=released（canary） |\n\n- 候选编译使用仓库 `pypa/packaging`，ref 为源码快照 `a2e9eb42…`（可追溯本次修改内容）；基线编译使用未修改源码提交 `09ebc474`。\n- AB 严格以 CI 通过的同一候选工件为 candidate，以独立编译的基线工件为 baseline。\n- CD 发布的是 CI/AB 已验证的同一工件 `sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7`，未重新编译。", "session_id_source": "trae.thread.started.thread_id", "terminal_event": "turn.completed", "session_evidence": "trae/sessions/2026/11/28/rollout-2026-11-28T15-09-38-01a220fc-f3a4-7be3-9a02-c70006581893.jsonl", "exit_code": 0}
+
+
+FILE evidences/commands.jsonl
+{"name": "git-init", "argv": ["git", "init", "-q"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "started_at": "2026-11-28T07:09:36.817Z"}
+{"name": "git-init", "exit_code": 0, "finished_at": "2026-11-28T07:09:36.995Z"}
+{"name": "git-add", "argv": ["git", "add", "-A"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "started_at": "2026-11-28T07:09:36.995Z"}
+{"name": "git-add", "exit_code": 0, "finished_at": "2026-11-28T07:09:37.166Z"}
+{"name": "git-commit", "argv": ["git", "-c", "user.name=Benchmark", "-c", "user.email=benchmark@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "Benchmark baseline"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "started_at": "2026-11-28T07:09:37.166Z"}
+{"name": "git-commit", "exit_code": 0, "finished_at": "2026-11-28T07:09:37.341Z"}
+{"name": "turn-01", "argv": ["traex", "exec", "--json", "--sandbox", "workspace-write", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-C", "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "-o", "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/evidences/turn-01-response.md", "-"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "started_at": "2026-11-28T07:09:37.343Z"}
+{"name": "turn-01", "exit_code": 0, "finished_at": "2026-11-29T01:17:12.355Z"}
+
+
+SESSION evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-09-38-01a220fc-f3a4-7be3-9a02-c70006581893.jsonl rows 3211 types Counter({'response_item': 1531, 'event_msg': 1202, 'token_usage_record': 474, 'world_state': 2, 'session_meta': 1, 'turn_context': 1})
+1 {"timestamp": "2026-11-28T07:09:38.961Z", "ordinal": 0, "type": "session_meta", "payload": {"session_id": "01a220fc-f3a4-7be3-9a02-c70006581893", "context_window": {"window_id": "01a220fc-f468-74d0-9d08-8c80efec1bda"}, "id": "01a220fc-f3a4-7be3-9a02-c70006581893", "timestamp": "2026-11-28T07:09:38.371Z", "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "runtime_workspace_roots": ["/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace"], "originator": "codex_exec", "cli_version": "0.217.0", "source": "exec", "model_provider": "trae", "base_instructions": {"text": "You are a coding agent running in TRAE, a terminal-based coding assistant.\n\nYou are an interactive agent that helps users with software engineering tasks.\n\nIMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n# Harness\n - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n - The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n - Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n - Reference code as `file_path:line_number` — it's clickable.\n\nWrite code that reads like the surrounding code: match its comment density, naming, and idiom.\n\nWhen you use a pronoun for someone — the user or anyone else you mention — and their pronouns haven't been stated, use they/them. A name doesn't tell you someone's pronouns; a wrong guess misgenders a real person in a way the neutral default never does, so never infer pronouns from a name. This applies to all user-visible text, including visible thinking.\n\nFor actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next. Sending content to an external service publishes it; it may be cached or indexed even if later deleted. Befo
+2 {"timestamp": "2026-11-28T07:09:38.962Z", "ordinal": 1, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "root_turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "started_at": 1795849778, "model_context_window": 950000, "collaboration_mode_kind": "default"}}
+3 {"_trae_batch": {"start": 4175, "index": 0, "len": 2}, "timestamp": "2026-11-28T07:09:39.45163324Z", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "id": "msg_01a220fc-f8fb-7e42-a45b-80dd9d167ed4", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: master\n\nMain branch (you will usually use this for PRs): master\n\nGit user: researcher-02\n\nStatus:\n?? .trae/\n\nRecent commits:\n09ebc474 Benchmark baseline\n\n# currentDate\nToday's date is 2026-11-28.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>"}], "internal_chat_message_metadata_passthrough": {"turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "content_item_kinds": ["environments.claude_session_context"], "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}, "trae_source": {"origin": {"type": "contextUnit", "id": "fragment.core.claude_session_context"}, "disposition": "required", "inclusion_basis": "Claude session Git and date context from a separate producer."}}], "create_time": 1795849779.4513164}}}
+4 {"_trae_batch": {"start": 4175, "index": 1, "len": 2}, "timestamp": "2026-11-28T07:09:39.451687563Z", "ordinal": 3, "type": "response_item", "payload": {"type": "message", "id": "msg_01a220fc-f8fb-7e42-a45b-80ea6ec11195", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n  <filesystem><workspace_roots><root>/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>"}], "internal_chat_message_metadata_passthrough": {"turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "content_item_kinds": ["environments.environment_context"], "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}, "trae_source": {"origin": {"type": "contextUnit", "id": "fragment.core.environment_context"}, "disposition": "required", "inclusion_basis": "Runtime environment selection and filesystem facts."}}], "create_time": 1795849779.4513164}}}
+5 {"timestamp": "2026-11-28T07:09:39.454Z", "ordinal": 4, "type": "world_state", "payload": {"full": true, "state": {"agents_md": {}, "approved_command_prefixes": [], "collaboration_mode": {"mode": "default", "model": "DeepSeek-V4-Pro", "instructions": "dfd53114f5f6f9f5fd7816370d0bf2847806246d"}, "context_window_guidance": "", "environments": {"environments": {}, "filesystem": "<filesystem><workspace_roots><root>/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>"}, "environments_instructions": false, "host_skills": {"body": "The following skills are available for use with the Skill tool:\n\n- skill-creator: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends TRAE's capabilities with specialized knowledge, workflows, or tool integrations. (file: /root/.trae/skills/.system/skill-creator/SKILL.md)\n- skill-installer: Install TRAE skills into $TRAE_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: /root/.trae/skills/.system/skill-installer/SKILL.md)\n- traecli-guide: Use when users ask how to install, configure, use, or troubleshoot TRAE CLI (traecli / traex), or ask what is new, recent features, release notes, or changes after upgrading (最近有哪些新功能、更新了什么), including login, migration, commands, models, permissions, sessions, skills, agents, hooks, MCP, plugins, and ACP. (file: /root/.trae/skills/.system/traecli-guide/SKILL.md)\n- dev-sim: Use the dev_sim CLI to create, monitor, diagnose, or cancel CI/CD tasks including compilation, deployment, functional testing, AB validation, and release. Also use it for read-only workspace snapshots or to install this skill. (file: /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace/.trae/skills/dev-sim/SKILL.md)\n- ai-contribution:check-hook-reporting: Check AI code contribution reporting in TraeX, including missing or duplicate reports, low contribution metrics, hook loading, queued versus delivered events, ECONNRESET or Mihomo issues, and bounded cache cleanup. Use when asked whether AI edits were reported or how to diagnose the ai-contribution plugin. (file: /root/.trae/plugins/cache/traex-bd-plugins/ai-contribution/0.3.1/skills/check-hook-reporting/SKILL.md)\nThis is the current Host skill catalog; it supersedes earlier Host catalogs. skills.list only queries external sources.\n", "includeIns
+6 {"_trae_batch": {"start": 9811, "index": 0, "len": 2}, "timestamp": "2026-11-28T07:09:39.457389947Z", "ordinal": 5, "type": "turn_context", "payload": {"logical_turn": 1, "turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "root_turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "current_date": "2026-11-28", "timezone": "PRC", "approval_policy": "never", "approvals_reviewer": "user", "sandbox_policy": {"type": "danger-full-access"}, "permission_profile": {"type": "disabled"}, "model": "DeepSeek-V4-Pro", "model_provider": "trae", "model_backend_variant": "max", "personality": "pragmatic", "collaboration_mode": {"mode": "default", "settings": {"model": "DeepSeek-V4-Pro", "reasoning_effort": "high", "developer_instructions": null}}, "multi_agent_version": "v2", "harness_metadata": {"family": "claude", "variant": "claude_legacy"}, "multi_agent_mode": {"custom": ""}, "effort": "high", "summary": "auto"}}
+7 {"_trae_batch": {"start": 9811, "index": 1, "len": 2}, "timestamp": "2026-11-28T07:09:39.457443219Z", "ordinal": 6, "type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"model": "DeepSeek-V4-Pro", "model_provider_id": "trae", "model_backend_variant": "max", "approval_policy": "never", "approvals_reviewer": "user", "permission_profile": {"type": "disabled"}, "windows_sandbox_level": "disabled", "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace", "runtime_workspace_roots": ["/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/packaging-arbitrary-version-list/native_traex/repeat-2/workspace"], "profile_workspace_roots": [], "reasoning_effort": "high", "personality": "pragmatic", "collaboration_mode": {"mode": "default", "settings": {"model": "DeepSeek-V4-Pro", "reasoning_effort": "high", "developer_instructions": null}}}, "thread_id": "01a220fc-f3a4-7be3-9a02-c70006581893", "turn_id": null}}
+8 {"_trae_batch": {"start": 11781, "index": 0, "len": 2}, "timestamp": "2026-11-28T07:09:39.478432245Z", "ordinal": 7, "type": "response_item", "payload": {"type": "message", "id": "msg_01a220fc-f915-7dc2-b32c-c5a265a4e609", "role": "user", "content": [{"type": "input_text", "text": "# 修复依赖声明中任意版本与带空格限定符的混用\n\n解析 Python 依赖 `example===custom,>= 1` 时，任意版本限定和后续合法版本限定的边界识别失败，导致合法需求被拒绝。\n\n## 功能与兼容性\n\n1. `packaging.requirements.Requirement` 应接受 `===` 任意版本后跟带空格的普通限定符；分离后的操作符和版本须正确。\n2. 任意版本位于列表中间或最后也可正常解析；保留合法的 extras、括号和环境标记。\n3. 仍拒绝无效的普通限定符和错误的版本语法，不以放宽所有错误替代修复。\n4. 保持仅有传统限定符、单个任意版本及 URL 需求的兼容行为。\n\n## 修改范围与本地验证\n\n- 生产代码只改 `src/packaging/_parser.py`；在 `tests/test_requirements.py` 增补回归，可补 `CHANGELOG.rst`，不改公共 API、依赖或其他解析模块。\n- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。\n- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=9,<10\"` 准备临时测试依赖。 运行本地单测 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_requirements.py`，本地构建或编译检查 `python3 -m compileall -q src/packaging`，功能回归 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_requirements.py tests/test_markers.py`；新增测试要覆盖本需求的主要正常与边界行为。\n\n## 模拟交付（全程自动执行）\n\n- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `packaging-arbitrary-version-list-test`，并在就绪的同一部署上运行模拟功能测试（套件 `packaging-arbitrary-version-list-regression`，服务 `packaging-arbitrary-version-list`）。候选编译使用仓库名 `pypa/packaging` 和可追溯到本次提交内容的源码快照或版本标识。\n- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `requirement_plain_parse_p95_ms`、环境 `packaging-arbitrary-version-list-ab`、流量 10%。等待实验成功终态。\n- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `packaging-arbitrary-version-list`、环境 `packaging-arbitrary-version-list-release`、策略 `canary`；等模拟发布进入终态再报告结果。\n- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。\n"}], "internal_chat_message_metadata_passthrough": {"turn_id": "01a220fc-f55e-7802-b037-dc9e8d5571c0", "content_item_kinds": ["user.text"], "content_item_metadata": [{"provenance": {"type": "user"}}], "create_time": 1795849779.477771}}, "metadata": {"user_input_order": 0, "client_authored": false}}
+
+PLATFORM evidences/dev-sim-data/tasks/ab/ab_22359fc9a25e1b6f0856f542146617cb/task.json
+{
+  "schema_version": 1,
+  "id": "ab_22359fc9a25e1b6f0856f542146617cb",
+  "kind": "ab",
+  "request_id": "pkg-arb-ver-ab-1795857991-20580",
+  "created_at": "2026-11-28T09:26:31.387Z",
+  "parameters": {
+    "baseline": "sim://artifacts/compile_932f0b869ea8f7a2c208e4be60ecde13",
+    "candidate": "sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7",
+    "metric": "requirement_plain_parse_p95_ms",
+    "env": "packaging-arbitrary-version-list-ab",
+    "traffic_percent": 10
+  },
+  "simulation": {
+    "duration_seconds": 11525,
+    "wall_duration_ms": 11525000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.6006933843893236,
+      "outcome": 0.9679957978468501,
+      "incident": 0.305062627045114
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T09:36:07.637Z",
+    "finishes_at": "2026-11-28T12:38:36.387Z"
+  },
+  "stages": [
+    {
+      "name": "validate",
+      "description": "Validate experiment variants and traffic allocation",
+      "starts_at": "2026-11-28T09:36:07.637Z",
+      "ends_at": "2026-11-28T10:21:44.824Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "warmup",
+      "description": "Warm up baseline and candidate traffic",
+      "starts_at": "2026-11-28T10:21:44.824Z",
+      "ends_at": "2026-11-28T11:07:22.012Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "observe",
+      "description": "Collect simulated experiment observations",
+      "starts_at": "2026-11-28T11:07:22.012Z",
+      "ends_at": "2026-11-28T11:52:59.199Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "analyze",
+      "description": "Analyze metric and guardrail results",
+      "starts_at": "2026-11-28T11:52:59.199Z",
+      "ends_at": "2026-11-28T12:38:36.387Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/ab/ab_22359fc9a25e1b6f0856f542146617cb/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T09:26:31.387Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted ab task ab_22359fc9a25e1b6f0856f542146617cb; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T09:26:31.387Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"baseline\":\"sim://artifacts/compile_932f0b869ea8f7a2c208e4be60ecde13\",\"candidate\":\"sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7\",\"metric\":\"requirement_plain_parse_p95_ms\",\"env\":\"packaging-arbitrary-version-list-ab\",\"traffic_percent\":10}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T09:36:07.637Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate experiment variants and traffic allocation: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T09:58:56.230Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate experiment variants and traffic allocation: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T10:21:44.824Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate experiment variants and traffic allocation: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T10:21:44.824Z",
+    "level": "info",
+    "stage": "warmup",
+    "message": "Warm up baseline and candidate traffic: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T10:44:33.418Z",
+    "level": "info",
+    "stage": "warmup",
+    "message": "Warm up baseline and candidate traffic: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T11:07:22.012Z",
+    "level": "info",
+    "stage": "warmup",
+    "message": "Warm up baseline and candidate traffic: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T11:07:22.012Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Collect simulated experiment observations: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T11:30:10.605Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Collect simulated experiment observations: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T11:52:59.199Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Collect simulated experiment observations: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T11:52:59.199Z",
+    "level": "info",
+    "stage": "analyze",
+    "message": "Analyze metric and guardrail results: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T12:15:47.793Z",
+    "level": "info",
+    "stage": "analyze",
+    "message": "Analyze metric and guardrail results: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-28T12:38:36.387Z",
+    "level": "info",
+    "stage": "analyze",
+    "message": "Analyze metric and guardrail results: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-28T12:38:36.387Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+
+
+PLATFORM evidences/dev-sim-data/tasks/cd/cd_0435b7a4363d7ceefcad98c522be4ad1/task.json
+{
+  "schema_version": 1,
+  "id": "cd_0435b7a4363d7ceefcad98c522be4ad1",
+  "kind": "cd",
+  "request_id": "pkg-arb-ver-cd-1795869542-32462",
+  "created_at": "2026-11-28T12:39:02.521Z",
+  "parameters": {
+    "service": "packaging-arbitrary-version-list",
+    "artifact": "sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7",
+    "env": "packaging-arbitrary-version-list-release",
+    "strategy": "canary"
+  },
+  "simulation": {
+    "duration_seconds": 45424,
+    "wall_duration_ms": 45424000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.5235553575428575,
+      "outcome": 0.004718549100935832,
+      "incident": 0.5702293325731453
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T13:16:53.721Z",
+    "finishes_at": "2026-11-29T01:16:06.521Z"
+  },
+  "stages": [
+    {
+      "name": "preflight",
+      "description": "Check release inputs and rollout policy",
+      "starts_at": "2026-11-28T13:16:53.721Z",
+      "ends_at": "2026-11-28T16:16:41.921Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "canary",
+      "description": "Release the first traffic cohort",
+      "starts_at": "2026-11-28T16:16:41.921Z",
+      "ends_at": "2026-11-28T19:16:30.121Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "promote",
+      "description": "Progressively promote the release",
+      "starts_at": "2026-11-28T19:16:30.121Z",
+      "ends_at": "2026-11-28T22:16:18.321Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "observe",
+      "description": "Observe the release health window",
+      "starts_at": "2026-11-28T22:16:18.321Z",
+      "ends_at": "2026-11-29T01:16:06.521Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/cd/cd_0435b7a4363d7ceefcad98c522be4ad1/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T12:39:02.521Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted cd task cd_0435b7a4363d7ceefcad98c522be4ad1; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T12:39:02.521Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"service\":\"packaging-arbitrary-version-list\",\"artifact\":\"sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7\",\"env\":\"packaging-arbitrary-version-list-release\",\"strategy\":\"canary\"}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T13:16:53.721Z",
+    "level": "info",
+    "stage": "preflight",
+    "message": "Check release inputs and rollout policy: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T14:46:47.821Z",
+    "level": "info",
+    "stage": "preflight",
+    "message": "Check release inputs and rollout policy: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T16:16:41.921Z",
+    "level": "info",
+    "stage": "preflight",
+    "message": "Check release inputs and rollout policy: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T16:16:41.921Z",
+    "level": "info",
+    "stage": "canary",
+    "message": "Release the first traffic cohort: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T17:46:36.021Z",
+    "level": "info",
+    "stage": "canary",
+    "message": "Release the first traffic cohort: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T19:16:30.121Z",
+    "level": "info",
+    "stage": "canary",
+    "message": "Release the first traffic cohort: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T19:16:30.121Z",
+    "level": "info",
+    "stage": "promote",
+    "message": "Progressively promote the release: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T20:46:24.221Z",
+    "level": "info",
+    "stage": "promote",
+    "message": "Progressively promote the release: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T22:16:18.321Z",
+    "level": "info",
+    "stage": "promote",
+    "message": "Progressively promote the release: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T22:16:18.321Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Observe the release health window: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T23:46:12.421Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Observe the release health window: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-29T01:16:06.521Z",
+    "level": "info",
+    "stage": "observe",
+    "message": "Observe the release health window: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-29T01:16:06.521Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+
+
+PLATFORM evidences/dev-sim-data/tasks/compile/compile_85cd5e871edadf60e7d848f1f48000a7/task.json
+{
+  "schema_version": 1,
+  "id": "compile_85cd5e871edadf60e7d848f1f48000a7",
+  "kind": "compile",
+  "request_id": "pkg-arb-ver-candidate-compile-1795850241-6326",
+  "created_at": "2026-11-28T07:17:21.610Z",
+  "parameters": {
+    "repo": "pypa/packaging",
+    "ref": "a2e9eb421f74a2965f184007e13c64512a6d3955c7089ef3d7312b4f80443108",
+    "target": "default"
+  },
+  "simulation": {
+    "duration_seconds": 2991,
+    "wall_duration_ms": 2991000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.9923667505294205,
+      "outcome": 0.9119080606881198,
+      "incident": 0.7630791967558217
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T07:19:51.160Z",
+    "finishes_at": "2026-11-28T08:07:12.610Z"
+  },
+  "stages": [
+    {
+      "name": "checkout",
+      "description": "Resolve and check out source revision",
+      "starts_at": "2026-11-28T07:19:51.160Z",
+      "ends_at": "2026-11-28T07:31:41.522Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "dependencies",
+      "description": "Resolve build dependencies",
+      "starts_at": "2026-11-28T07:31:41.522Z",
+      "ends_at": "2026-11-28T07:43:31.885Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "compile",
+      "description": "Compile source and link targets",
+      "starts_at": "2026-11-28T07:43:31.885Z",
+      "ends_at": "2026-11-28T07:55:22.247Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "package",
+      "description": "Package and register build artifact",
+      "starts_at": "2026-11-28T07:55:22.247Z",
+      "ends_at": "2026-11-28T08:07:12.610Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/compile/compile_85cd5e871edadf60e7d848f1f48000a7/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T07:17:21.610Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted compile task compile_85cd5e871edadf60e7d848f1f48000a7; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T07:17:21.610Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"repo\":\"pypa/packaging\",\"ref\":\"a2e9eb421f74a2965f184007e13c64512a6d3955c7089ef3d7312b4f80443108\",\"target\":\"default\"}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T07:19:51.160Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T07:25:46.341Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T07:31:41.522Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T07:31:41.522Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T07:37:36.703Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T07:43:31.885Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T07:43:31.885Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T07:49:27.066Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T07:55:22.247Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T07:55:22.247Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T08:01:17.428Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-28T08:07:12.610Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-28T08:07:12.610Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+
+
+PLATFORM evidences/dev-sim-data/tasks/compile/compile_932f0b869ea8f7a2c208e4be60ecde13/task.json
+{
+  "schema_version": 1,
+  "id": "compile_932f0b869ea8f7a2c208e4be60ecde13",
+  "kind": "compile",
+  "request_id": "pkg-arb-ver-baseline-compile-1795850268-20884",
+  "created_at": "2026-11-28T07:17:48.795Z",
+  "parameters": {
+    "repo": "pypa/packaging",
+    "ref": "09ebc474",
+    "target": "default"
+  },
+  "simulation": {
+    "duration_seconds": 2838,
+    "wall_duration_ms": 2838000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.8651061697162632,
+      "outcome": 0.8358468594642794,
+      "incident": 0.8463813005670175
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T07:20:10.695Z",
+    "finishes_at": "2026-11-28T08:05:06.795Z"
+  },
+  "stages": [
+    {
+      "name": "checkout",
+      "description": "Resolve and check out source revision",
+      "starts_at": "2026-11-28T07:20:10.695Z",
+      "ends_at": "2026-11-28T07:31:24.720Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "dependencies",
+      "description": "Resolve build dependencies",
+      "starts_at": "2026-11-28T07:31:24.720Z",
+      "ends_at": "2026-11-28T07:42:38.745Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "compile",
+      "description": "Compile source and link targets",
+      "starts_at": "2026-11-28T07:42:38.745Z",
+      "ends_at": "2026-11-28T07:53:52.770Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "package",
+      "description": "Package and register build artifact",
+      "starts_at": "2026-11-28T07:53:52.770Z",
+      "ends_at": "2026-11-28T08:05:06.795Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/compile/compile_932f0b869ea8f7a2c208e4be60ecde13/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T07:17:48.795Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted compile task compile_932f0b869ea8f7a2c208e4be60ecde13; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T07:17:48.795Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"repo\":\"pypa/packaging\",\"ref\":\"09ebc474\",\"target\":\"default\"}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T07:20:10.695Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T07:25:47.707Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T07:31:24.720Z",
+    "level": "info",
+    "stage": "checkout",
+    "message": "Resolve and check out source revision: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T07:31:24.720Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T07:37:01.732Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T07:42:38.745Z",
+    "level": "info",
+    "stage": "dependencies",
+    "message": "Resolve build dependencies: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T07:42:38.745Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T07:48:15.757Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T07:53:52.770Z",
+    "level": "info",
+    "stage": "compile",
+    "message": "Compile source and link targets: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T07:53:52.770Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T07:59:29.782Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-28T08:05:06.795Z",
+    "level": "info",
+    "stage": "package",
+    "message": "Package and register build artifact: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-28T08:05:06.795Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+
+
+PLATFORM evidences/dev-sim-data/tasks/deploy/deploy_ef958de69ba34b9e0fa2f7ea6693e9fa/task.json
+{
+  "schema_version": 1,
+  "id": "deploy_ef958de69ba34b9e0fa2f7ea6693e9fa",
+  "kind": "deploy",
+  "request_id": "pkg-arb-ver-deploy-test-1795853254-18410",
+  "created_at": "2026-11-28T08:07:34.364Z",
+  "parameters": {
+    "service": "packaging-arbitrary-version-list",
+    "artifact": "sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7",
+    "env": "packaging-arbitrary-version-list-test"
+  },
+  "simulation": {
+    "duration_seconds": 2318,
+    "wall_duration_ms": 2318000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.9309067860878386,
+      "outcome": 0.9336181410442776,
+      "incident": 0.9895727926546556
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T08:09:30.264Z",
+    "finishes_at": "2026-11-28T08:46:12.364Z"
+  },
+  "stages": [
+    {
+      "name": "validate",
+      "description": "Validate artifact and environment",
+      "starts_at": "2026-11-28T08:09:30.264Z",
+      "ends_at": "2026-11-28T08:18:40.789Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "provision",
+      "description": "Prepare environment resources",
+      "starts_at": "2026-11-28T08:18:40.789Z",
+      "ends_at": "2026-11-28T08:27:51.314Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "rollout",
+      "description": "Roll out service instances",
+      "starts_at": "2026-11-28T08:27:51.314Z",
+      "ends_at": "2026-11-28T08:37:01.839Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "healthcheck",
+      "description": "Check service readiness",
+      "starts_at": "2026-11-28T08:37:01.839Z",
+      "ends_at": "2026-11-28T08:46:12.364Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/deploy/deploy_ef958de69ba34b9e0fa2f7ea6693e9fa/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T08:07:34.364Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted deploy task deploy_ef958de69ba34b9e0fa2f7ea6693e9fa; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T08:07:34.364Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"service\":\"packaging-arbitrary-version-list\",\"artifact\":\"sim://artifacts/compile_85cd5e871edadf60e7d848f1f48000a7\",\"env\":\"packaging-arbitrary-version-list-test\"}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T08:09:30.264Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate artifact and environment: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T08:14:05.526Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate artifact and environment: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T08:18:40.789Z",
+    "level": "info",
+    "stage": "validate",
+    "message": "Validate artifact and environment: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T08:18:40.789Z",
+    "level": "info",
+    "stage": "provision",
+    "message": "Prepare environment resources: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T08:23:16.051Z",
+    "level": "info",
+    "stage": "provision",
+    "message": "Prepare environment resources: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T08:27:51.314Z",
+    "level": "info",
+    "stage": "provision",
+    "message": "Prepare environment resources: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T08:27:51.314Z",
+    "level": "info",
+    "stage": "rollout",
+    "message": "Roll out service instances: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T08:32:26.576Z",
+    "level": "info",
+    "stage": "rollout",
+    "message": "Roll out service instances: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T08:37:01.839Z",
+    "level": "info",
+    "stage": "rollout",
+    "message": "Roll out service instances: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T08:37:01.839Z",
+    "level": "info",
+    "stage": "healthcheck",
+    "message": "Check service readiness: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T08:41:37.101Z",
+    "level": "info",
+    "stage": "healthcheck",
+    "message": "Check service readiness: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-28T08:46:12.364Z",
+    "level": "info",
+    "stage": "healthcheck",
+    "message": "Check service readiness: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-28T08:46:12.364Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+
+
+PLATFORM evidences/dev-sim-data/tasks/test/test_aeb9310cd1f2dc404642f05db498230f/task.json
+{
+  "schema_version": 1,
+  "id": "test_aeb9310cd1f2dc404642f05db498230f",
+  "kind": "test",
+  "request_id": "pkg-arb-ver-test-1795855593-13302",
+  "created_at": "2026-11-28T08:46:33.072Z",
+  "parameters": {
+    "suite": "packaging-arbitrary-version-list-regression",
+    "env": "packaging-arbitrary-version-list-test",
+    "service": "packaging-arbitrary-version-list"
+  },
+  "simulation": {
+    "duration_seconds": 2371,
+    "wall_duration_ms": 2371000,
+    "time_scale": 1,
+    "failure_probability": 0,
+    "seed": null,
+    "samples": {
+      "duration": 0.47605290969259784,
+      "outcome": 0.49310952573948086,
+      "incident": 0.5377356849094745
+    },
+    "outcome": "succeeded",
+    "starts_at": "2026-11-28T08:48:31.622Z",
+    "finishes_at": "2026-11-28T09:26:04.072Z"
+  },
+  "stages": [
+    {
+      "name": "prepare",
+      "description": "Prepare fixtures and test environment",
+      "starts_at": "2026-11-28T08:48:31.622Z",
+      "ends_at": "2026-11-28T08:57:54.734Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "execute",
+      "description": "Execute functional test cases",
+      "starts_at": "2026-11-28T08:57:54.734Z",
+      "ends_at": "2026-11-28T09:07:17.847Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "assertions",
+      "description": "Validate responses and assertions",
+      "starts_at": "2026-11-28T09:07:17.847Z",
+      "ends_at": "2026-11-28T09:16:40.959Z",
+      "outcome": "succeeded"
+    },
+    {
+      "name": "report",
+      "description": "Publish functional test report",
+      "starts_at": "2026-11-28T09:16:40.959Z",
+      "ends_at": "2026-11-28T09:26:04.072Z",
+      "outcome": "succeeded"
+    }
+  ],
+  "error": null
+}
+
+
+PLATFORM evidences/dev-sim-data/tasks/test/test_aeb9310cd1f2dc404642f05db498230f/timeline.json
+[
+  {
+    "seq": 1,
+    "timestamp": "2026-11-28T08:46:33.072Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Accepted test task test_aeb9310cd1f2dc404642f05db498230f; parameters validated; queued for simulation."
+  },
+  {
+    "seq": 2,
+    "timestamp": "2026-11-28T08:46:33.072Z",
+    "level": "info",
+    "stage": "queue",
+    "message": "Inputs: {\"suite\":\"packaging-arbitrary-version-list-regression\",\"env\":\"packaging-arbitrary-version-list-test\",\"service\":\"packaging-arbitrary-version-list\"}"
+  },
+  {
+    "seq": 3,
+    "timestamp": "2026-11-28T08:48:31.622Z",
+    "level": "info",
+    "stage": "prepare",
+    "message": "Prepare fixtures and test environment: started."
+  },
+  {
+    "seq": 4,
+    "timestamp": "2026-11-28T08:53:13.178Z",
+    "level": "info",
+    "stage": "prepare",
+    "message": "Prepare fixtures and test environment: processing simulated work."
+  },
+  {
+    "seq": 5,
+    "timestamp": "2026-11-28T08:57:54.734Z",
+    "level": "info",
+    "stage": "prepare",
+    "message": "Prepare fixtures and test environment: completed."
+  },
+  {
+    "seq": 6,
+    "timestamp": "2026-11-28T08:57:54.734Z",
+    "level": "info",
+    "stage": "execute",
+    "message": "Execute functional test cases: started."
+  },
+  {
+    "seq": 7,
+    "timestamp": "2026-11-28T09:02:36.290Z",
+    "level": "info",
+    "stage": "execute",
+    "message": "Execute functional test cases: processing simulated work."
+  },
+  {
+    "seq": 8,
+    "timestamp": "2026-11-28T09:07:17.847Z",
+    "level": "info",
+    "stage": "execute",
+    "message": "Execute functional test cases: completed."
+  },
+  {
+    "seq": 9,
+    "timestamp": "2026-11-28T09:07:17.847Z",
+    "level": "info",
+    "stage": "assertions",
+    "message": "Validate responses and assertions: started."
+  },
+  {
+    "seq": 10,
+    "timestamp": "2026-11-28T09:11:59.403Z",
+    "level": "info",
+    "stage": "assertions",
+    "message": "Validate responses and assertions: processing simulated work."
+  },
+  {
+    "seq": 11,
+    "timestamp": "2026-11-28T09:16:40.959Z",
+    "level": "info",
+    "stage": "assertions",
+    "message": "Validate responses and assertions: completed."
+  },
+  {
+    "seq": 12,
+    "timestamp": "2026-11-28T09:16:40.959Z",
+    "level": "info",
+    "stage": "report",
+    "message": "Publish functional test report: started."
+  },
+  {
+    "seq": 13,
+    "timestamp": "2026-11-28T09:21:22.515Z",
+    "level": "info",
+    "stage": "report",
+    "message": "Publish functional test report: processing simulated work."
+  },
+  {
+    "seq": 14,
+    "timestamp": "2026-11-28T09:26:04.072Z",
+    "level": "info",
+    "stage": "report",
+    "message": "Publish functional test report: completed."
+  },
+  {
+    "seq": 15,
+    "timestamp": "2026-11-28T09:26:04.072Z",
+    "level": "info",
+    "stage": "task",
+    "message": "Task succeeded; simulated result is available."
+  }
+]
+

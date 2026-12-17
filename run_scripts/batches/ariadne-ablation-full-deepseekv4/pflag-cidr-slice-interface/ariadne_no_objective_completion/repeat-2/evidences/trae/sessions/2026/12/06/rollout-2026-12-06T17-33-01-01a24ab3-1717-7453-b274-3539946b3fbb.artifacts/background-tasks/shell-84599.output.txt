@@ -1,0 +1,123 @@
+ls: cannot access '.dev_sim/': No such file or directory
+cat: .dev_sim/config.json: No such file or directory
+=== engine.js ===
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { capability, validateParams } from './capabilities.js';
+import { invalid } from './errors.js';
+
+export const STATUSES = ['queued', 'running', 'succeeded', 'failed', 'canceled'];
+const iso = ms => new Date(ms).toISOString();
+
+export function validateRequestId(value) {
+  if (value !== undefined && (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value))) {
+    invalid('--request-id must contain 1-128 letters, digits, dots, underscores, colons, or hyphens and start with a letter or digit');
+  }
+  return value;
+}
+
+export function taskId(kind, requestId) {
+  capability(kind);
+  validateRequestId(requestId);
+  const suffix = requestId === undefined
+    ? randomUUID().replaceAll('-', '')
+    : createHash('sha256').update(JSON.stringify([kind, requestId])).digest('hex').slice(0, 32);
+  return `${kind}_${suffix}`;
+}
+
+export function samples(seed, kind, key) {
+  // Independent draws avoid coupling failure selection to duration ranges.
+  const source = seed === null ? randomBytes(32).toString('hex') : JSON.stringify([seed, kind, key]);
+  const draw = label => createHash('sha256').update(`${source}:${label}`).digest().readUIntBE(0, 6) / 2 ** 48;
+  return { duration: draw('duration'), outcome: draw('outcome'), incident: draw('incident') };
+}
+
+export function makeTask({ kind, parameters, config, requestId, id = taskId(kind, requestId), now = Date.now() }) {
+  const spec = capability(kind);
+  const params = validateParams(kind, parameters);
+  validateRequestId(requestId);
+  const settings = config.capabilities[kind];
+  const draw = samples(config.seed, kind, requestId ?? id);
+  const range = settings.duration_seconds;
+  const duration = range.min + Math.floor(draw.duration * (range.max - range.min + 1));
+  const wallDuration = config.time_scale === 1
+    ? duration * 1000
+    : Math.max(1, Math.ceil(duration * 1000 / config.time_scale));
+  if (!Number.isSafeInteger(wallDuration) || !Number.isFinite(new Date(now + wallDuration).getTime())) {
+    invalid('Unable to schedule task with the current execution settings');
+  }
+  const outcome = draw.outcome < settings.failure_probability ? 'failed' : 'succeeded';
+  const queueMs = Math.floor(wallDuration * 0.05);
+  const activeCount = outcome === 'failed' ? spec.failureStage + 1 : spec.stages.length;
+  const stages = spec.stages.map(([name, description], index) => ({
+    name,
+    description,
+    starts_at: index < activeCount ? iso(now + queueMs + Math.floor((wallDuration - queueMs) * index / activeCount)) : null,
+    ends_at: index < activeCount ? iso(now + queueMs + Math.floor((wallDuration - queueMs) * (index + 1) / activeCount)) : null,
+    outcome: index >= activeCount ? 'skipped' : outcome === 'failed' && index === activeCount - 1 ? 'failed' : 'succeeded',
+  }));
+  // CD strategy changes the visible normal flow but never schedules other tasks.
+  if (kind === 'cd' && params.strategy !== 'canary') {
+    stages[1].name = params.strategy === 'rolling' ? 'rolling_update' : 'prepare_green';
+    stages[1].description = params.strategy === 'rolling' ? 'Roll out service instances in batches' : 'Prepare the green deployment';
+    stages[2].description = params.strategy === 'rolling' ? 'Complete the rolling update' : 'Switch traffic to the green deployment';
+  }
+  const task = {
+    schema_version: 1,
+    id,
+    kind,
+    request_id: requestId ?? null,
+    created_at: iso(now),
+    parameters: params,
+    simulation: {
+      duration_seconds: duration,
+      wall_duration_ms: wallDuration,
+      time_scale: config.time_scale,
+      failure_probability: settings.failure_probability,
+      seed: config.seed,
+      samples: draw,
+      outcome,
+      starts_at: iso(now + queueMs),
+      finishes_at: iso(now + wallDuration),
+    },
+    stages,
+    error: outcome === 'failed' ? { code: spec.failure[0], message: spec.failure[1], stage: stages[activeCount - 1].name } : null,
+  };
+  if (task.error !== null) {
+    const failureStage = stages[activeCount - 1];
+    const stageStart = Date.parse(failureStage.starts_at);
+    const window = Math.floor((Date.parse(failureStage.ends_at) - stageStart) / 2);
+    // Record the diagnosis early in the failing stage, without moving its end.
+    if (window > 0) {
+      task.runtime_incident = {
+        occurred_at: iso(stageStart + Math.floor(draw.incident * window)),
+        retryable: spec.failureRetryable === true,
+      };
+    }
+  }
+  return { task, timeline: makeTimeline(task) };
+}
+
+function makeTimeline(task) {
+  const events = [];
+  function push(timestamp, level, stage, message) {
+    events.push({ seq: events.length + 1, timestamp, level, stage, message });
+  }
+  push(task.created_at, 'info', 'queue', `Accepted ${task.kind} task ${task.id}; parameters validated; queued for simulation.`);
+  push(task.created_at, 'info', 'queue', `Inputs: ${JSON.stringify(task.parameters)}`);
+  for (const stage of task.stages) {
+    if (stage.outcome === 'skipped') continue;
+    push(stage.starts_at, 'info', stage.name, `${stage.description}: started.`);
+    if (stage.outcome === 'failed' && task.runtime_incident) {
+      push(task.runtime_incident.occurred_at, 'error', stage.name, `Critical runtime incident (${task.error.code}): ${task.error.message}`);
+    }
+    const midpoint = iso(Math.floor((Date.parse(stage.starts_at) + Date.parse(stage.ends_at)) / 2));
+    push(midpoint, 'info', stage.name, `${stage.description}: processing simulated work.`);
+    push(stage.ends_at, stage.outcome === 'failed' ? 'error' : 'info', stage.name,
+      stage.outcome === 'failed' ? task.error.message : `${stage.description}: completed.`);
+  }
+  push(task.simulation.finishes_at, task.error ? 'error' : 'info', 'task',
+    task.error ? `Task failed with ${task.error.code}.` : 'Task succeeded; simulated result is available.');
+  return events;
+}
+
+function taskResult(task) {

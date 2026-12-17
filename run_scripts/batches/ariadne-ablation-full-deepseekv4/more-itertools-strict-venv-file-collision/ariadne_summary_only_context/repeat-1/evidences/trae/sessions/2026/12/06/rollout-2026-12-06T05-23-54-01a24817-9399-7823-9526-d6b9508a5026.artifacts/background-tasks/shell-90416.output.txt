@@ -1,0 +1,195 @@
+=== .venv content ===
+profile=legacy-local
+purpose=preserve-existing-workspace-settings
+=== .venv file type ===
+.venv: ASCII text
+=== git diff full ===
+diff --git a/more_itertools/more.py b/more_itertools/more.py
+index 0f3d107..01fc778 100755
+--- a/more_itertools/more.py
++++ b/more_itertools/more.py
+@@ -1565,7 +1565,7 @@ def split_when(iterable, pred, maxsplit=-1):
+     yield buf
+ 
+ 
+-def split_into(iterable, sizes):
++def split_into(iterable, sizes, *, strict=False):
+     """Yield a list of sequential items from *iterable* of length 'n' for each
+     integer 'n' in *sizes*.
+ 
+@@ -1592,11 +1592,32 @@ def split_into(iterable, sizes):
+         >>> list(split_into([1,2,3,4,5,6,7,8,9,0], [2,3,None]))
+         [[1, 2], [3, 4, 5], [6, 7, 8, 9, 0]]
+ 
++    If *strict* is ``True`` and *iterable* runs out of items before a chunk of
++    length *n* can be filled, a ``ValueError`` is raised instead of returning
++    a short chunk. Chunks yielded before the shortfall are unaffected. A
++    length of ``0`` still yields an empty list, and ``None`` still yields all
++    remaining items and ignores any later sizes:
++
++        >>> it = split_into([1,2,3,4,5], [2,4], strict=True)
++        >>> next(it)
++        [1, 2]
++        >>> next(it)  # doctest: +IGNORE_EXCEPTION_DETAIL
++        Traceback (most recent call last):
++        ...
++        ValueError: iterable did not have enough items to fill a chunk of length 4
++
++        >>> list(split_into([1,2,3], [1,0,1], strict=True))
++        [[1], [], [2]]
++
+     :func:`split_into` can be useful for grouping a series of items where the
+     sizes of the groups are not uniform. An example would be where in a row
+     from a table, multiple columns represent elements of the same feature
+     (e.g. a point represented by x,y,z) but, the format is not the same for
+     all columns.
++
++    :func:`split_into` consumes *iterable* lazily, one chunk at a time. In
++    strict mode, the shortfall check only looks at the current chunk, so items
++    belonging to later chunks are not read ahead.
+     """
+     # convert the iterable argument into an iterator so its contents can
+     # be consumed by islice in case it is a generator
+@@ -1606,8 +1627,13 @@ def split_into(iterable, sizes):
+         if size is None:
+             yield list(it)
+             return
+-        else:
+-            yield list(islice(it, size))
++        chunk = list(islice(it, size))
++        if strict and len(chunk) != size:
++            raise ValueError(
++                f'iterable did not have enough items to fill a chunk of '
++                f'length {size!r}'
++            )
++        yield chunk
+ 
+ 
+ def padded(iterable, fillvalue=None, n=None, next_multiple=False):
+diff --git a/more_itertools/more.pyi b/more_itertools/more.pyi
+index dea9abc..f19cc7e 100644
+--- a/more_itertools/more.pyi
++++ b/more_itertools/more.pyi
+@@ -300,7 +300,7 @@ def split_when(
+     maxsplit: int = ...,
+ ) -> Iterator[list[_T]]: ...
+ def split_into(
+-    iterable: Iterable[_T], sizes: Iterable[int | None]
++    iterable: Iterable[_T], sizes: Iterable[int | None], *, strict: bool = ...
+ ) -> Iterator[list[_T]]: ...
+ @overload
+ def padded(
+diff --git a/tests/test_more.py b/tests/test_more.py
+index f4304eb..33c97e3 100644
+--- a/tests/test_more.py
++++ b/tests/test_more.py
+@@ -1701,6 +1701,109 @@ class SplitIntoTests(TestCase):
+         sizes_actual = list(sizes)
+         self.assertEqual(sizes_actual, sizes_expected)
+ 
++    def test_strict_keyword_only(self):
++        """``strict`` can only be passed as a keyword argument."""
++        iterable = [1, 2, 3]
++        sizes = [1, 2]
++        with self.assertRaises(TypeError):
++            mi.split_into(iterable, sizes, True)
++
++    def test_strict_default_matches_non_strict(self):
++        """Not passing ``strict`` (or passing ``strict=False``) keeps the
++        previous behavior."""
++        iterable = [1, 2, 3, 4, 5, 6, 7]
++        sizes = [2, 3, 4]
++        expected = [[1, 2], [3, 4, 5], [6, 7]]
++        self.assertEqual(list(mi.split_into(iterable, sizes)), expected)
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=False)), expected
++        )
++
++    def test_strict_shortfall(self):
++        """``strict=True`` raises ``ValueError`` for a chunk that runs out of
++        items without yielding it, while complete chunks before it are still
++        yielded."""
++        iterable = [1, 2, 3, 4, 5]
++        sizes = [2, 4]
++        result = mi.split_into(iterable, sizes, strict=True)
++        self.assertEqual(next(result), [1, 2])
++        with self.assertRaises(ValueError):
++            next(result)
++
++    def test_strict_zero_size(self):
++        """``strict=True`` still yields an empty list for a size of 0."""
++        iterable = [1, 2]
++        sizes = [1, 0, 1]
++        expected = [[1], [], [2]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_none_rest(self):
++        """``strict=True`` still yields all remaining items for ``None`` and
++        ignores later sizes."""
++        iterable = [1, 2, 3, 4, 5]
++        sizes = [2, None, 3]
++        expected = [[1, 2], [3, 4, 5]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_no_leftover_check(self):
++        """``strict=True`` does not check for leftover items once ``sizes``
++        has been fully processed."""
++        iterable = [1, 2, 3, 4, 5]
++        sizes = [2, 2]
++        expected = [[1, 2], [3, 4]]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)), expected
++        )
++
++    def test_strict_lazy_consumption(self):
++        """``strict=True`` consumes only the current chunk and does not read
++        ahead; the shortfall error is raised only when that chunk is
++        reached."""
++        consumed = []
++
++        def gen():
++            for i in range(5):
++                consumed.append(i)
++                yield i
++
++        it = gen()
++        result = mi.split_into(it, [2, 4], strict=True)
++
++        # Calling ``split_into`` does not consume the iterator or raise yet.
++        self.assertEqual(consumed, [])
++
++        self.assertEqual(next(result), [0, 1])
++        self.assertEqual(consumed, [0, 1])
++
++        with self.assertRaises(ValueError):
++            next(result)
++
++        # The shortfall chunk consumed the remaining items; nothing beyond
++        # the end of the input was consumed.
++        self.assertEqual(consumed, [0, 1, 2, 3, 4])
++
++    def test_strict_no_prefetch_subsequent_chunks(self):
++        """``strict=True`` does not read ahead into later chunks."""
++        consumed = []
++
++        def gen():
++            for i in range(6):
++                consumed.append(i)
++                yield i
++
++        it = gen()
++        result = mi.split_into(it, [2, 2, 2], strict=True)
++
++        self.assertEqual(next(result), [0, 1])
++        self.assertEqual(consumed, [0, 1])
++
++        self.assertEqual(next(result), [2, 3])
++        self.assertEqual(consumed, [0, 1, 2, 3])
++
+ 
+ class PaddedTest(TestCase):
+     """Tests for ``padded()``"""

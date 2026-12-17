@@ -1,0 +1,202 @@
+=====INDEX=====
+schema_version: ariadne.node/v2
+space: dev_flow
+name: ci_test
+description: 根据有效需求与当前实现，依次执行规则 review、本地 UT/覆盖率、编译、部署和功能测试；按任务要求执行本地验证，在 Node 内持续自愈并复用有效子阶段。
+handler:
+  ref: agent.default
+  input_config:
+    task:
+      template: |
+        用户当前请求：{{ input.task }}
+        项目根目录：{{ runtime.project_root }}
+        阅读并遵守 {{ node.dir }}/prompts/main.md。
+    agent_context:
+      fixed: new:traex
+=====INPUT SCHEMA=====
+{
+  "type": "object",
+  "properties": {
+    "task": {
+      "type": "string",
+      "minLength": 1,
+      "description": "本次 CI 的执行目标和调整请求，例如验证当前实现、继续未完成任务、重跑功能测试或应用已更新的覆盖率要求。固定流程与产物目录由 Node 说明提供。"
+    }
+  },
+  "required": [
+    "task"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dev_flow/ci_test input: task only"
+}
+=====PROMPTS=====
+total 32
+drwxr-xr-x 2 root root 4096 Nov 24 01:13 .
+drwxr-xr-x 3 root root 4096 Nov 24 01:13 ..
+-rw-r--r-- 1 root root 5132 Nov 24 01:13 artifacts.md
+-rw-r--r-- 1 root root 7668 Nov 24 04:15 main.md
+-rw-r--r-- 1 root root 4776 Nov 24 04:16 stages.md
+----- prompts/artifacts.md -----
+# CI 产物与尝试记录
+
+## 产物目录与职责
+
+```text
+artifacts/dev-flow/ci-tests/
+  ci.json                          # 当前五阶段选择、任务身份、代码/参数、状态和日志游标
+  input.json                       # 本次 task
+  gate.json                        # 整体门禁和产物绑定核验
+  result.json                      # 当前完整结果与成功入口
+  results.jsonl                    # 已完成 CI 摘要，追加保存
+  rule-review/attempts/0001/        # 差异与规则报告
+  unit-test/attempts/0001/          # 第一次 UT 的 meta、真实报告、覆盖率和日志
+  unit-test/attempts/0002/          # 第二次 UT，独立保存
+  compile/attempts/0001/            # CLI 编译响应及要求的本地构建报告
+  deploy/attempts/0001/             # CLI 部署响应与参数
+  functional-test/attempts/0001/    # CLI 测试响应及要求的本地功能报告
+  logs/                           # 查询、诊断和自愈过程
+  recovery.jsonl                  # 追加失败、自愈与重试
+  failure.json                    # 前置缺失或无法继续时的诊断
+```
+
+## 保留原始证据
+
+- ci.json、input.json、gate.json、result.json 是固定的当前入口，随本次执行更新；stages 中的报告引用指向当前选中的有效子阶段执行。
+- 每次实际执行一个子阶段，创建该阶段自己的业务测试序号目录，如 unit-test/attempts/0001/、0002/。它不是 Ariadne 的 Attempt ID，也不新增用户 input。
+- 每次目录保存 meta.json、真实报告、覆盖率原始文件（UT）、命令/任务响应和日志。meta.json 记录该次实际 task、代码快照、相关约束/参数、依赖产物、真实任务 ID 与最终状态，并按共享约定记录实际使用的快照 ID 和生成时间。
+- 同一CLI 任务的多次查询仍属于同一次执行，只更新运行状态、保存观察响应并追加日志；任务结束后该执行的报告与结果不再改写。重跑命令或新建CLI 任务才使用新的序号。
+- 已完成的整次 CI 摘要追加到 results.jsonl；当前入口 result.json 发布最新完整结果。历史摘要引用各自的历史报告，不把全部日志复制进摘要。
+
+## 更新当前结果
+
+1. 真正开始重验某个子阶段前，记录新执行身份与输入，把当前阶段指向新目录并标记 running/pending，整体门禁改为未通过；旧成功的 current result 不再有效，撤下成功入口。旧执行报告和已追加摘要保留。
+2. 执行期间更新新目录的状态和观察记录。新执行失败时，当前阶段保持 failed，整体门禁不能由旧成功记录兜底；在 Node 内自愈后创建下一次执行。
+3. 新执行成功且输入/版本/依赖仍符合当前请求时，把当前阶段引用更新为这次成功报告。其他可复用阶段保持原引用，不强行重跑或改写其报告。
+4. 五项当前引用都通过，并且版本/产物/环境对齐后，按同一次逻辑执行身份去重追加最终摘要，再原子发布最新 result.json。
+
+例如版本 A 的 UT 在 0001 通过；代码修改后版本 B 的 UT 在 0002 失败，此时当前 UT 和整体 gate 都不能继续显示成功。修复后的版本 C 在 0003 通过后，当前引用指向 0003，0001/0002 留作历史；其他受代码变更影响的阶段也要重验。
+
+每个阶段可以引用不同的执行序号，只要它们都符合当前代码与相关规则/参数、依赖关系。不能简单挑最大序号或最后返回的 succeeded 拼成完整 CI；旧版本异步任务晚到的成功只落其历史目录，不替换当前阶段。显式要求重新测试时，旧成功报告不能让该新测试直接跳过或掩盖新失败。
+
+主 ci.json 在原位置持续更新；子阶段报告按 attempts/序号保留，已完成 CI 摘要追加 results.jsonl。当前引用更新不改写历史报告。开始修改/重验时使旧成功结果失效，五项通过并保存完整证据后最后原子发布成功 result.json。
+
+## 输出前校验
+
+- 从当前尝试和仍有效的复用记录得到完整的五阶段 `stages`；从这些 `stages.<阶段>.status` 逐项生成 `gate.checks.<阶段>`，不能独立推断或从旧门禁复制。`artifact_alignment` 单独依据当前产物绑定核验；未核验则为 `not_run`，不能用它覆盖任一阶段状态。成功、失败和前置缺失的输出都包含五阶段；未执行且无可复用证据的阶段为 `not_run`，不造任务 ID 或平台报告。
+- 先核对五项一致并保存当前 `gate.json`；确实失败或前置缺失时另写 `failure.json`，记录最早阻塞、实际状态及已有证据，不发布成功入口。返回输出前复查其状态与已写入的门禁一致。
+- 所有本地 `*_ref`、`evidence_refs`、`recovery_refs` 在返回前核验存在、可读取且对应当前尝试；平台标识来自已保存的 CLI 原始响应。
+- 分开呈现本地命令与平台阶段；按原始覆盖率报告口径填对应字段。Schema 不能证明文件存在或版本绑定，Node 必须核查。
+----- prompts/main.md -----
+# ci_test：当前候选的分阶段验证
+
+## 职责与输入
+
+执行当前 task 对应的 CI。必须读取上游需求与当前实现，并遵守下列阶段、门禁、复用和持续自愈约定。
+
+本 Node 通过 agent.default 按本 prompt 执行：Agent 直接调用 dev_sim、运行真实 review/UT，并按约定读写产物。复用判断、失败自愈、任务 ID 对账和多次测试记录均由 Agent 完成，不额外建立 JS 编排器或后台 worker。
+
+input 只有非空字符串 task，表达本次 CI 验证、重验或继续请求。不需要 task_ref、implementation_ref 或 checkpoint_ref input。
+
+task 表达本次 CI 的执行目标与调整意图，例如“验证当前实现，按现有约束完成 CI”“继续未完成 CI”“重新执行功能测试”。固定五阶段流程、产物目录和自愈规则已在 Node 说明中提供。当前有效需求/约束从计划读取；新 task 明确调整需求时先同步计划。任务 ID、报告和测试结论由执行产生，不由用户填写。
+
+## 前置与证据来源
+
+主线前置：先确认完整安装成功产物（含 cli.snapshot_supported=true）、有效需求计划与所有更早必需阶段已通过；缺安装前置返回 prepare_required，需求/实现前置缺口按现有对应结论交给 Router。复用成功证据算通过，不能越过未通过阶段。
+
+- `artifacts/dev-flow/requirement-plans/`：累计有效需求、验收点、CI TODO、修改范围、覆盖率口径、测试/构建命令和环境要求。
+- `artifacts/dev-flow/implementations/`：当前实现、TODO→代码映射、业务代码位置、实际代码快照与变更依据。
+- `artifacts/dev-flow/ci-tests/`：已有 CI 结果、子阶段状态、任务 ID、输入与报告，用于复用和继续观察。
+
+Node 自行按目录内结果入口与引用读取当前主产物，不要求用户提供具体文件名。task 变更需求而计划尚未更新时先 requirement_plan；实现缺失或未完成时先 implement。返回 requirement_plan_required/implement_required 的业务诊断，不能伪造前置产物。
+
+## 执行顺序与复用
+
+按 rule_review → unit_test → compile → deploy → functional_test 执行。每个子阶段通过后才能进入下一阶段；已有仍有效的子阶段可以复用。CI 整体成功要求五项都通过，并且对应同一最终有效代码与正确产物/环境。
+
+读取本目录的 [子阶段契约](stages.md)、[产物约定](artifacts.md)、`.ariadne/routers/dev_flow/default/prompts/worktree_snapshot.md`、`.ariadne/routers/dev_flow/default/prompts/cli_tasks.md` 的共用部分，以及 dev-sim skill 的 `references/snapshot.md`。 快照按共享范围调用 `dev_sim snapshot`。
+
+1. 进 CI 时核对当前源码、测试及 review 快照，逐阶段匹配其自己的成功记录和证据；上游实现通过不等于已跑过 CI。review 对照原始基线；UT 看源码和测试 ID；compile 看源码 ID；deploy 和功能测试还要核对上游工件/部署以及环境和本地输入。
+2. 对不能复用的最早子阶段操作、检查；失败即诊断并自愈，成功后推进。
+3. 创建 CLI 任务前保存稳定 request-id；收到响应后保存 task ID 与输入。按共享 CLI 约定由 Agent 立即查 `metrics`，并每 5 分钟查询仍需监听的原 ID，保存每轮原始响应、判断和日志游标。
+
+Router 结合最新 task、有效需求/约束、当前代码、实现产物和 CI 原始结果判断语义。
+
+- 五项全部成功，当前代码及编译产物一致，报告仍满足当前规则/覆盖率/测试要求，部署与环境正确：直接跳过 ci_test。
+- 仅部分条件变化：进入 ci_test，复用仍有效子阶段，从最早失效处继续。
+- 门禁失败、半成品或任务仍运行：进入 Node 修复或观察同一任务；不重新建立整套 CI 或重复提交。
+- 无法确认报告对应当前版本/参数：不能盲目复用，进入 Node 核验或重验。
+
+task 文本不同不一定重跑。“继续”可以复用；覆盖率目标升高但原真实覆盖率已满足新目标，也可能复用。源码或构建输入变化从 review 重验；只改不参与构建的测试时重验 review/UT，允许复用工件和依赖仍匹配的下游子阶段。部署环境改变只重跑 deploy/function；功能 suite 变化至少重跑功能阶段。不能只看历史 succeeded 或 progress=100 判断复用。
+
+不向用户索要 checkpoint input，也不通过输出 pending 结束正常监控。当前子阶段、task ID、request-id、日志游标和实际参数持久化到 ci.json；每次进入 Node 先对账再提交。有 task ID 就查原任务；只有 request-id 时用同一请求身份对账，不把响应丢失视为未提交，有效的已通过阶段不重跑。Runtime 进程中断后的自动重新启动仍需 runner，不由 Node YAML 自动提供。
+
+## 失败与自愈
+
+任何子阶段的可恢复错误都在 ci_test 内持续执行“读取完整问题→诊断→修复代码/测试/配置或调用→重验”，直到过门禁。不能因首次失败、自定固定重试次数或“暂无安全修复”提前返回 failed，也不能降低覆盖率、放宽目录规则或在无证据时标为通过。
+
+CI 自愈修改代码后更新同一实现记录里的当前快照/修复依据及相关 TODO 状态，不重写需求和验收点。不因先前 implement 快照早于 CI 修复而反复进入 implement；只有真正缺少实现才回实现阶段。代码调整使受影响的 AB/CD 旧证据失效，安装准备与未变化的需求计划保留。
+
+开始新版本/新参数验证前使旧成功结果失效，主 ci.json 原位置更新。平台重试保留有效上游；源码、测试或构建配置变更后按共享约定刷新快照，从最早失效阶段重验，不把旧任务的 succeeded 归给新代码。外部强制中断后再次执行时，从 ci.json 对账真实 ID 和请求身份，不重复提交。
+
+## 总门禁与交接
+
+6. 五项都通过后核验版本、artifact、deployment、service/env/suite 的绑定，再保存成功产物。用户任务要求 AB 才进入 ab_validate，要求发布才进入 cd_release；未要求的阶段分别跳过，继续用户要求的后续工作。
+
+成功输出包含 source_snapshot、snapshot_generated_at、test_snapshot、test_snapshot_generated_at、各阶段实际快照和生成时间、工件与门禁；review 还记录 baseline_snapshot、review_snapshot、review_snapshot_generated_at。原有 conclusion、ci_action 和证据引用保留。
+
+- conclusion：succeeded / prepare_required / requirement_plan_required / implement_required / failed。
+- ci_action：tested / updated / reused。
+- stages：五个子阶段的实际状态与证据。未提交平台任务是 not_run，不是 failed；本地命令通过不代替平台阶段通过。成功时五项全部 passed。
+- gate：五项子阶段检查和 artifact_alignment 全部 passed 才能 succeeded。
+- reused 的 invalidated_nodes 为空；代码/产物变更时列出需重验的 AB/CD Node。
+
+发布成功前重新核对当前快照；只有全部阶段与产物绑定门禁通过并保存证据后，才输出同目录 output.schema.json 定义的 succeeded。正常 queued/running 与可恢复失败继续在 Node 内处理，不输出 pending 提前结束，也不要求用户提供 checkpoint。
+
+最终输出遵循本 Node 的 `output.schema.json`。先写门禁、诊断与原始证据，再逐条核验引用，最后返回；目录模板中的未来文件不是证据。目录和发布顺序见 [产物约定](artifacts.md)。
+----- prompts/stages.md -----
+# CI 子阶段的执行契约
+
+## 五个子阶段与通过条件
+
+| 子阶段 | 操作与门禁 |
+| --- | --- |
+| rule_review | 对当前候选的完整业务代码/测试变更检查允许目录、禁止文件及任务规则，真实差异检查无违规 |
+| unit_test | 编写/补齐并运行真实 UT，退出码为 0，真实覆盖率按任务要求的 scope 和实际测量口径达标 |
+| compile | 完成 dev_sim compile，取得成功 get 和CLI 返回的 artifact；任务明确要求本地构建时，本地命令也必须成功 |
+| deploy | 用本轮有效 artifact 完成 dev_sim deploy，service/env 正确、任务 succeeded、healthy=true |
+| functional_test | 对本轮部署完成 dev_sim test，suite/service/env 正确且 verdict=passed；任务明确要求真实功能命令时也必须成功 |
+
+平台任务和本地命令是独立证据。规则 review、UT 与覆盖率使用本地工具；平台测试结果不替代 UT，平台编译结果不证明本地构建命令执行。任务要求的本地命令不得省略；未要求时不增加隐藏的必需命令。
+
+覆盖率阈值和 scope 来自最新有效 task/计划或任务明确采用的项目配置，不由 Node 降低。没有给定阈值时报告真实覆盖率，不编造“达到某个要求”。平台任务参数按任务/计划或项目惯例稳定解析；缺省可用 repo/项目名、default target、ci 环境与 functional suite，必须保存实际参数。
+
+## 本地验证与平台参数
+
+首次调用时查阅 CLI 的 tasks、compile、deploy、test 操作说明。工具缺失时按已有安装说明自行修复，不下载未知包。
+
+所有 dev_sim 调用使用 --json 和同一 Runtime project_root；动态参数用 argv 或正确 shell 引用传递。只通过 CLI 公开操作提交任务、查询状态、读取日志与结果。
+
+- compile create 的 repo/ref/target 对应当前代码；ref 必须用实际 source_snapshot。成功 get 返回的 artifact 才能用于后续部署。
+- deploy create 必须使用该有效 artifact，记录 service/env；成功 get 的 artifact/service/env 与提交一致、healthy=true。
+- test create 必须在本轮部署已成功后，使用其 service/env 与正确 suite。保存该测试与部署 ID 的依赖关系；成功 get 必须 verdict=passed。
+- 保存每次 create/metrics/status/get/progress/logs 的原始输出与实际退出码；每轮监控另存判断和下次检查时间。logs 的 next_after 只用于同一任务。
+
+终态 succeeded 之后还需核验 source_snapshot、artifact、deployment 与参数关系；五个子阶段应覆盖最终有效代码。平台标识不代替本地报告，按实际响应保存原始证据。
+
+UT 必须真实执行，原始覆盖率报告可核验。不得删除失败用例、降低断言、缩小统计 scope 或排除应测代码以假装达标；修复应符合原需求。按实测口径分别记录 statement、line 或 branch，不互相替代；已规定的阈值和分母范围保持一致。
+
+本地构建/功能命令是否必需取自当前 task/计划；对应 local_build_required/local_test_required 不得随意改为 false。要求执行时，成功阶段必须记录真实命令证据和退出码 0。
+
+编译、部署、功能测试及重试，提交或接手后立即由 Agent 单次查 `metrics`；继续监听时每 5 分钟查询原 ID 的状态和指标，再按共享 CLI 任务约定决定继续、核验终态或自愈。不按预计完工时间等待，不用脚本后台轮询。
+
+## 按原因自愈和失效
+
+- 规则违规：在允许范围内撤回/移动/修正变更，重新 review。
+- UT 失败或覆盖率不足：修正代码/测试并补用例；修改文件后重新 review 和 UT。
+- 本地真实编译/功能失败：根据真实日志修复；刷新受影响快照，从最早失效阶段重验。源码或构建输入改变时使旧构建及其下游失效；只改不参与构建的 UT 时，核验新 review/UT，仍可保留输入匹配的原工件。
+- 平台任务失败：依据状态、错误与完整日志定位；调用或平台问题按允许策略重试，只有存在代码缺陷证据才修改源码。
+- 部署参数或环境变化：保留仍有效的 review/UT/compile，重新 deploy 和 functional_test。
+- 运行中任务对应旧版本：保留审计，按策略取消旧任务，不拿旧任务结果证明新版本；新版本使用新提交身份。
+
+UT 阶段正常新增测试也会修改文件；必须回到 review 检查新测试，再执行 UT。继续 UT 时复用已写好的用例，不重复生成导致循环。快照只覆盖真实业务源码、测试和必要配置，排除 coverage/build 输出、运行日志和框架产物，避免工具生成文件造成无意义重跑。

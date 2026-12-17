@@ -1,0 +1,86 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..d0690c1 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,18 @@
++Unreleased
++==========
++
++* Change the parse cache eviction to FIFO. The cache keeps at most 512
++  entries; when it is full, the oldest entry is removed before the new result
++  is added. Cache hits return the previously parsed object and do not raise
++  its eviction priority.
++
++  If eviction races with another parse (the oldest key was already removed,
++  the cache changed during iteration, or the cache became empty), the parsed
++  result is returned without being cached and the race is not propagated to
++  the caller. For example, ``parser.parse('foo')`` returns the same object on
++  a cache hit and an equivalent result when the cache cannot be updated.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..b955ccb 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -70,8 +70,8 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
++    # The _MAX_SIZE most recently parsed expressions are cached in
++    # _CACHE dict and evicted in FIFO order once it is full.
+     _CACHE = {}
+     _MAX_SIZE = 512
+ 
+@@ -82,13 +82,35 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse *expression*, caching the compiled result.
++
++        The cache is bounded by ``_MAX_SIZE`` entries (512 by default) and
++        evicts in FIFO order: when it is full, the oldest entry is removed
++        before the new result is added. A cache hit returns the previously
++        parsed object and does not raise its eviction priority.
++
++        If eviction races with another parse (the oldest key was already
++        removed, the cache changed during iteration, or the cache became
++        empty), the parsed result is returned without being cached and the
++        race is not propagated to the caller. The cache is an optimization,
++        so results and error behavior are unchanged either way::
++
++            parsed = parser.parse('foo')
++            assert parsed is parser.parse('foo')  # cache hit reuses object
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++        try:
++            if len(self._CACHE) >= self._MAX_SIZE:
++                self._free_cache_entries()
++            self._CACHE[expression] = parsed_result
++        except (KeyError, RuntimeError, StopIteration):
++            # A concurrent parse mutated the cache while evicting the oldest
++            # entry. The cache is only an optimization, so skip caching this
++            # result and return it without propagating the race.
++            pass
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -490,7 +512,7 @@ class Parser(object):
+ 
+     def _free_cache_entries(self):
+         oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        self._CACHE.pop(oldest_key)
+ 
+     @classmethod
+     def purge(cls):

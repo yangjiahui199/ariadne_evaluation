@@ -1,0 +1,215 @@
+=== config.js ===
+import { readFile, stat, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { CAPABILITIES, KINDS } from './capabilities.js';
+import { checkKeys, invalid, SimError } from './errors.js';
+
+// Keep legacy settings readable, but schedule new CLI tasks at default timings.
+// Only a source change can re-enable project timing overrides.
+const ENABLE_TIMING_OVERRIDES = false;
+
+export function defaultConfig() {
+  return {
+    version: 1,
+    time_scale: 1,
+    seed: null,
+    capabilities: Object.fromEntries(KINDS.map(kind => [kind, {
+      duration_seconds: { min: CAPABILITIES[kind].duration[0], max: CAPABILITIES[kind].duration[1] },
+      failure_probability: 0,
+    }])),
+  };
+}
+
+export function validateConfig(input) {
+  checkKeys(input, ['version', 'time_scale', 'seed', 'capabilities'], 'config');
+  const config = defaultConfig();
+  if (input.version !== undefined && input.version !== 1) invalid('config.version must be 1');
+  if (ENABLE_TIMING_OVERRIDES && input.time_scale !== undefined) {
+    if (typeof input.time_scale !== 'number' || !Number.isFinite(input.time_scale) || input.time_scale <= 0 || input.time_scale > 1_000_000) {
+      invalid('config.time_scale must be greater than 0 and at most 1000000');
+    }
+    config.time_scale = input.time_scale;
+  }
+  if (input.seed !== undefined) {
+    if (input.seed !== null && !(typeof input.seed === 'string' && input.seed.length <= 1024) && !Number.isSafeInteger(input.seed)) {
+      invalid('config.seed must be null, a string (max 1024 characters), or a safe integer');
+    }
+    config.seed = input.seed;
+  }
+  if (input.capabilities !== undefined) {
+    checkKeys(input.capabilities, KINDS, 'config.capabilities');
+    for (const [kind, value] of Object.entries(input.capabilities)) {
+      const prefix = `config.capabilities.${kind}`;
+      checkKeys(value, ['duration_seconds', 'failure_probability'], prefix);
+      if (value.failure_probability !== undefined) {
+        const p = value.failure_probability;
+        if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) invalid(`${prefix}.failure_probability must be a number between 0 and 1`);
+        config.capabilities[kind].failure_probability = p;
+      }
+      if (ENABLE_TIMING_OVERRIDES && value.duration_seconds !== undefined) {
+        checkKeys(value.duration_seconds, ['min', 'max'], `${prefix}.duration_seconds`);
+        const { min, max } = value.duration_seconds;
+        if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || max < min || max > 31_536_000) {
+          invalid(`${prefix}.duration_seconds requires integer min/max: 1 <= min <= max <= 31536000`);
+        }
+        config.capabilities[kind].duration_seconds = { min, max };
+      }
+    }
+  }
+  return config;
+}
+
+async function exists(file) {
+  try { await stat(file); return true; } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function discoverRoot(current) {
+  let dir = current;
+  while (true) {
+    if (await exists(path.join(dir, '.git'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return current;
+    dir = parent;
+  }
+}
+
+async function loadProjectConfig(root) {
+  let content;
+  try { content = await readFile(path.join(root, '.dev_sim', 'config.json'), 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return defaultConfig();
+    throw new SimError('CONFIG_ERROR', 'Unable to load project execution settings');
+  }
+  try { return validateConfig(JSON.parse(content)); } catch (error) {
+    if (error instanceof SyntaxError || error instanceof SimError) {
+      throw new SimError('CONFIG_ERROR', 'Invalid project execution settings');
+    }
+    throw error;
+  }
+}
+
+export async function resolveContext({ cwd = process.cwd(), projectRoot, loadConfig = true } = {}) {
+  const current = await realpath(cwd);
+  const root = projectRoot === undefined ? await discoverRoot(current) : await realpath(path.resolve(current, projectRoot));
+  if (projectRoot !== undefined && !(await stat(root)).isDirectory()) invalid('--project-root must refer to a directory');
+  return { project_root: root, data_dir: path.join(root, '.dev_sim_data'), config: loadConfig ? await loadProjectConfig(root) : defaultConfig() };
+}
+=== engine.js rest ===
+function taskResult(task) {
+  const p = task.parameters;
+  if (task.kind === 'compile') return { artifact: `sim://artifacts/${task.id}`, repo: p.repo, ref: p.ref, target: p.target };
+  if (task.kind === 'deploy') return { deployment: `sim://deployments/${task.id}`, ...p, healthy: true };
+  if (task.kind === 'test') return { report: `sim://reports/${task.id}`, ...p, verdict: 'passed' };
+  if (task.kind === 'ab') return { report: `sim://experiments/${task.id}`, ...p, verdict: 'passed' };
+  return { release: `sim://releases/${task.id}`, ...p, verdict: 'released' };
+}
+
+export function projectTask(task, cancellation = null, now = Date.now()) {
+  const created = Date.parse(task.created_at);
+  const started = Date.parse(task.simulation.starts_at);
+  const end = Date.parse(task.simulation.finishes_at);
+  const canceledAt = cancellation === null ? null : Date.parse(cancellation.canceled_at);
+  const observed = Math.max(created, now);
+  const effective = canceledAt ?? Math.min(observed, end);
+  const status = cancellation !== null ? 'canceled' : observed >= end ? task.simulation.outcome : observed < started ? 'queued' : 'running';
+  const terminal = !['queued', 'running'].includes(status);
+  const elapsed = Math.max(0, effective - created);
+  const percent = Math.min(100, Math.floor(elapsed / task.simulation.wall_duration_ms * 10000) / 100);
+  const stages = task.stages.map(stage => {
+    let state = 'pending';
+    const startMs = stage.starts_at === null ? null : Date.parse(stage.starts_at);
+    const endMs = stage.ends_at === null ? null : Date.parse(stage.ends_at);
+    if (startMs !== null && effective >= endMs) state = stage.outcome;
+    else if (startMs !== null && effective >= startMs) state = status === 'canceled' ? 'canceled' : 'running';
+    else if (terminal) state = 'skipped';
+    return {
+      name: stage.name,
+      description: stage.description,
+      status: state,
+      started_at: ['pending', 'skipped'].includes(state) ? null : stage.starts_at,
+      finished_at: ['succeeded', 'failed'].includes(state) ? stage.ends_at : state === 'canceled' ? cancellation.canceled_at : null,
+    };
+  });
+  const current = status === 'queued' ? 'queue' : stages.find(s => ['running', 'failed', 'canceled'].includes(s.status))?.name ?? (terminal ? null : 'queue');
+  return {
+    id: task.id,
+    kind: task.kind,
+    request_id: task.request_id,
+    status,
+    progress_percent: percent,
+    current_stage: current,
+    created_at: task.created_at,
+    started_at: effective >= started ? task.simulation.starts_at : null,
+    finished_at: status === 'canceled' ? cancellation.canceled_at : terminal ? task.simulation.finishes_at : null,
+    estimated_finish_at: task.simulation.finishes_at,
+    duration_seconds: task.simulation.duration_seconds,
+    elapsed_seconds: elapsed / 1000,
+    remaining_seconds: terminal ? 0 : Math.max(0, (end - observed) / 1000),
+    parameters: task.parameters,
+    stages,
+    result: status === 'succeeded' ? { simulated: true, ...taskResult(task) } : null,
+    error: status === 'failed' ? task.error : null,
+    cancellation: cancellation === null ? null : { canceled_at: cancellation.canceled_at, reason: cancellation.reason },
+    simulated: true,
+  };
+}
+
+export function projectMetrics(task, cancellation, now = Date.now()) {
+  const observed = projectTask(task, cancellation, now);
+  const activeStage = observed.stages.find(stage => stage.status === 'running');
+  const cutoff = cancellation === null ? now : Math.min(now, Date.parse(cancellation.canceled_at));
+  const incident = task.runtime_incident && Date.parse(task.runtime_incident.occurred_at) <= cutoff
+    ? {
+        ...task.error,
+        occurred_at: task.runtime_incident.occurred_at,
+        severity: 'critical',
+        requires_stop: observed.status === 'running',
+        retryable: task.runtime_incident.retryable,
+      }
+    : null;
+  const latestError = incident === null ? observed.error : task.error;
+  return {
+    id: observed.id,
+    kind: observed.kind,
+    status: observed.status,
+    observed_at: iso(now),
+    current_stage: observed.current_stage,
+    estimated_finish_at: observed.estimated_finish_at,
+    normal_metrics: {
+      progress_percent: observed.progress_percent,
+      elapsed_seconds: observed.elapsed_seconds,
+      remaining_seconds: observed.remaining_seconds,
+      stages_succeeded: observed.stages.filter(stage => stage.status === 'succeeded').length,
+      stages_total: observed.stages.length,
+      current_stage_elapsed_seconds: activeStage ? (now - Date.parse(activeStage.started_at)) / 1000 : null,
+    },
+    error_metrics: {
+      error_count: latestError === null ? 0 : 1,
+      failed_stage_count: observed.stages.filter(stage => stage.status === 'failed').length,
+      latest_error: latestError,
+      incident,
+    },
+    simulated: true,
+  };
+}
+
+export function projectLogs(task, timeline, cancellation, now = Date.now(), { after = 0, limit = 100 } = {}) {
+  const end = cancellation === null ? now : Date.parse(cancellation.canceled_at);
+  const visible = timeline.filter(event => Date.parse(event.timestamp) <= end);
+  if (cancellation !== null) {
+    visible.push({ seq: (visible.at(-1)?.seq ?? 0) + 1, timestamp: cancellation.canceled_at, level: 'warn', stage: 'task', message: `Task canceled: ${cancellation.reason}` });
+  }
+  const remaining = visible.filter(event => event.seq > after);
+  const entries = remaining.slice(0, limit);
+  return {
+    id: task.id,
+    kind: task.kind,
+    status: projectTask(task, cancellation, now).status,
+    entries,
+    next_after: entries.at(-1)?.seq ?? after,
+    has_more: remaining.length > entries.length,
+    total_available: visible.length,
+  };
+}

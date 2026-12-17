@@ -1,0 +1,43 @@
+修复完成。以下是分析与证据记录。
+
+## 根因
+
+`TruncDate`/`TruncTime` 继承自 `TruncBase`（含 `TimezoneMixin`），`TruncBase.__init__` 已接收并保存 `tzinfo`，但两者的 `as_sql()` 都直接调用 `timezone.get_current_timezone_name()`，完全绕过了 `TimezoneMixin.get_tzname()`（该方法在 `self.tzinfo` 非空时使用 `timezone._get_timezone_name(self.tzinfo)`），因此传入的 tzinfo 被丢弃。
+
+## 源码修复
+
+`django/db/models/functions/datetime.py:295`（TruncDate）与 `:308`（TruncTime）：
+
+```diff
+-        tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
++        tzname = self.get_tzname()
+```
+
+- 传入 tzinfo 时：生成 `django_datetime_cast_date(..., 'America/New_York', 'UTC')`，真正按指定时区转换后再取日期/时间。
+- 未传 tzinfo 时：`get_tzname()` 返回 `timezone.get_current_timezone_name()`（`USE_TZ=True`）或 `None`（`USE_TZ=False`），与旧逻辑完全一致，默认行为不变。
+- 文档同步：`docs/ref/models/database-functions.txt` 中 `TruncDate`/`TruncTime` 签名补上 `tzinfo=None`。
+
+## 回归测试
+
+在 `tests/db_functions/datetime/test_extract_trunc.py` 的 `DateFunctionWithTimeZoneTests`（`USE_TZ=True, TIME_ZONE='UTC'`）末尾新增：
+- `test_trunc_date_func_with_timezone`
+- `test_trunc_time_func_with_timezone`
+
+覆盖三点：显式 tzinfo（Melbourne）生效；显式 tzinfo 优先于 `timezone.override(pacific)`；未传 tzinfo 时仍使用当前活动时区。
+
+## 验证结果
+
+| 命令 | 结果 |
+|---|---|
+| `.swe-bench/run-tests` | Ran 81 tests, **OK** (skipped=2) |
+| `.swe-bench/run-tests db_functions model_fields.test_datetimefield timezones` | Ran 394 tests, **OK** (skipped=20) |
+| 临时还原源码修复后运行 `.swe-bench/run-tests` | 2 个新测试 **FAIL**（证明测试确实捕获该 bug），随后已恢复修复 |
+| `git diff --check` | clean |
+
+直接 SQL 验证（`USE_TZ=True, TIME_ZONE='UTC'`）：
+```
+TruncDate(..., tzinfo=America/New_York) -> django_datetime_cast_date(..., 'America/New_York', 'UTC')
+TruncDate(...)                          -> django_datetime_cast_date(..., 'UTC', 'UTC')
+```
+
+最终改动保留在工作区，共 3 个文件：源码 2 行、文档 2 行、回归测试 55 行。

@@ -1,0 +1,304 @@
+# turn6 增量真实差异（turn5 → turn6）
+# turn5 的 jp.go/jp_test.go/README.md 由当前版本减去本轮（turn6）改动重构得到：
+#   jp.go    = 当前 jp.go 删除 runMain 顶部 --jsonl 用法守卫块（87..101 行）
+#   jp_test.go = 当前 jp_test.go 删除 runJPEnv、writeTempExprFile 与 req-19/req-20 表达式入口/守卫测试段，并将 runJP 还原为直接实现
+#   README.md = git HEAD:README.md（turn6 之前未改动，本轮新增 JSON Lines 章节）
+
+=============================== jp.go ===============================
+--- /tmp/turn5_jp.go	2026-12-05 23:13:31.306861196 +0800
++++ jp.go	2026-12-05 22:55:15.787164665 +0800
+@@ -84,6 +84,21 @@
+ }
+ 
+ func runMain(c *cli.Context) int {
++	// --jsonl rejects these flag combinations and the ambiguous "two expression
++	// entries" case as usage errors before any input is read or the expression
++	// is compiled. --unquoted=false is not "actually enabled", so it does not
++	// trip the guard; the old single-document mode keeps its existing behavior.
++	if c.Bool("jsonl") {
++		if c.Bool("ast") {
++			return errMsg("--ast cannot be used with --jsonl")
++		}
++		if c.Bool("unquoted") {
++			return errMsg("--unquoted cannot be used with --jsonl")
++		}
++		if c.String("expr-file") != "" && len(c.Args()) > 0 {
++			return errMsg("cannot specify both an expression argument and --expr-file with --jsonl")
++		}
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+
+=============================== README.md ===============================
+--- /tmp/turn5_README.md	2026-12-05 23:13:31.313861201 +0800
++++ README.md	2026-12-05 22:56:19.387207756 +0800
+@@ -249,6 +249,53 @@
+ Ensure that if your expression has spaces you surround the expression
+ in quotes, as shown in the example above.
+ 
++## JSON Lines (--jsonl) Mode
++
++The ``--jsonl`` flag switches ``jp`` into a line-oriented mode for processing
++newline-delimited JSON (JSONL), one complete JSON document per line:
++
++```sh
++$ printf '{"foo": "bar"}\n{"foo": "baz"}\n' | jp --jsonl foo
++"bar"
++"baz"
++```
++
++* **Input** — Records are read one line at a time from stdin by default, or from
++  a file given with ``-f/--filename``. Each non-blank line must be exactly one
++  complete JSON document.
++* **Expression entry** — The JMESPath expression is provided as a positional
++  argument (``jp --jsonl foo``) or with ``-e/--expr-file`` (``jp --jsonl -e
++  expr.jmespath``). Providing both at the same time is a usage error.
++* **Streaming output** — Each record's result is written as one line of compact
++  JSON in input order, immediately after the record is processed (without
++  waiting for end-of-input). A ``null`` result is printed as the literal
++  ``null``.
++* **Blank lines** — Lines that are empty or contain only whitespace are skipped
++  (no output), but still count toward the physical line number reported on
++  errors.
++* **Byte length limit** — ``--max-record-bytes=N`` (default ``1048576``, allowed
++  ``1..67108864``) limits a record's length, measured in raw bytes excluding the
++  trailing LF/CRLF. A record longer than ``N`` is treated as a record error.
++* **Error policy** — ``--on-error=stop|skip`` (default ``stop``) controls what
++  happens on a record error (invalid JSON, multiple JSON values on one line,
++  trailing garbage, an evaluation error, or an over-long record): ``stop``
++  halts at the first error, while ``skip`` drops the bad record and continues
++  reading. Either way, a record error makes the process exit with status 2
++  after reporting the record's physical line number.
++
++``--ast`` and ``--unquoted`` (when actually enabled) cannot be combined with
++``--jsonl`` and are reported as usage errors. ``--unquoted=false`` is not
++treated as enabled.
++
++### Exit codes
++
++| Code | Meaning |
++| ---- | ------- |
++| ``0`` | success (no errors) |
++| ``1`` | usage or expression error (bad option value, invalid flag combination, or expression syntax error) |
++| ``2`` | record error (invalid JSON, multiple values, trailing garbage, evaluation error, or over-long record) |
++| ``3`` | stream read/write error |
++
+ ## Testing
+ 
+ The parsing and evaluation of JMESPath expression is done in the
+
+=============================== jp_test.go ===============================
+--- /tmp/turn5_jp_test.go	2026-12-05 23:13:31.317861204 +0800
++++ jp_test.go	2026-12-05 22:57:31.653256766 +0800
+@@ -527,9 +527,16 @@
+ }
+ 
+ func runJP(t *testing.T, stdin string, args ...string) (int, string, string) {
++	return runJPEnv(t, stdin, nil, args...)
++}
++
++func runJPEnv(t *testing.T, stdin string, env []string, args ...string) (int, string, string) {
+ 	t.Helper()
+ 	cmd := exec.Command(jpBinary(t), args...)
+ 	cmd.Stdin = strings.NewReader(stdin)
++	if len(env) > 0 {
++		cmd.Env = append(os.Environ(), env...)
++	}
+ 	var stdout, stderr bytes.Buffer
+ 	cmd.Stdout = &stdout
+ 	cmd.Stderr = &stderr
+@@ -545,6 +552,24 @@
+ 	return code, stdout.String(), stderr.String()
+ }
+ 
++// writeTempExprFile writes content to a temporary expression file, returning
++// its path. The file is removed when the test finishes.
++func writeTempExprFile(t *testing.T, content string) string {
++	t.Helper()
++	f, err := os.CreateTemp("", "jp-expr-*.jmespath")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.WriteString(content); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Close(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.Remove(f.Name()) })
++	return f.Name()
++}
++
+ func TestCLIJSONLStdin(t *testing.T) {
+ 	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n"+`{"foo":"baz"}`+"\n", "--jsonl", "foo")
+ 	if code != 0 {
+@@ -740,6 +765,168 @@
+ 	}
+ }
+ 
++// Expression-entry and usage-guard regression tests (req-19/req-20). These
++// exercise the real jp binary so they also cover CLI flag parsing (including
++// the JP_UNQUOTED environment variable), not just the in-process runJSONL path.
++
++func TestCLIJSONLExprFile(t *testing.T) {
++	exprFile := writeTempExprFile(t, "foo")
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n"+`{"foo":"baz"}`+"\n", "--jsonl", "-e", exprFile)
++	if code != 0 {
++		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
++	}
++	if out != "\"bar\"\n\"baz\"\n" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++}
++
++func TestCLIJSONLExprFileLongFlag(t *testing.T) {
++	exprFile := writeTempExprFile(t, "foo")
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "--expr-file", exprFile)
++	if code != 0 {
++		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
++	}
++	if out != "\"bar\"\n" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++}
++
++func TestCLIJSONLExprBothEntriesRejected(t *testing.T) {
++	exprFile := writeTempExprFile(t, "foo")
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "-e", exprFile, "foo")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "expr-file") {
++		t.Fatalf("stderr missing option name: %q", stderr)
++	}
++}
++
++func TestCLIJSONLExprFileMissing(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "-e", "/nonexistent/nope.jmespath")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "expression file") {
++		t.Fatalf("stderr missing expression-file error: %q", stderr)
++	}
++}
++
++func TestCLIJSONLExprNoEntry(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "argument") {
++		t.Fatalf("stderr missing argument error: %q", stderr)
++	}
++}
++
++func TestCLIJSONLExprSyntaxError(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "bax[expre]ssion")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "SyntaxError") {
++		t.Fatalf("stderr missing syntax error: %q", stderr)
++	}
++}
++
++func TestCLIJSONLAstRejected(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "--ast", "foo")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "ast") {
++		t.Fatalf("stderr missing option name: %q", stderr)
++	}
++}
++
++func TestCLIJSONLUnquotedRejected(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "--unquoted", "foo")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "unquoted") {
++		t.Fatalf("stderr missing option name: %q", stderr)
++	}
++}
++
++func TestCLIJSONLUnquotedFalseAllowed(t *testing.T) {
++	code, out, stderr := runJP(t, `{"foo":"bar"}`+"\n", "--jsonl", "--unquoted=false", "foo")
++	if code != 0 {
++		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
++	}
++	if out != "\"bar\"\n" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++}
++
++func TestCLIJSONLUnquotedEnvRejected(t *testing.T) {
++	code, out, stderr := runJPEnv(t, `{"foo":"bar"}`+"\n", []string{"JP_UNQUOTED=true"}, "--jsonl", "foo")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1; stderr = %q", code, stderr)
++	}
++	if out != "" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++	if !strings.Contains(stderr, "unquoted") {
++		t.Fatalf("stderr missing option name: %q", stderr)
++	}
++}
++
++func TestCLIJSONLUnquotedFalseOverridesEnv(t *testing.T) {
++	// An explicit --unquoted=false overrides JP_UNQUOTED=true, so --unquoted is
++	// not "actually enabled" and must not trip the guard.
++	code, out, stderr := runJPEnv(t, `{"foo":"bar"}`+"\n", []string{"JP_UNQUOTED=true"}, "--jsonl", "--unquoted=false", "foo")
++	if code != 0 {
++		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
++	}
++	if out != "\"bar\"\n" {
++		t.Fatalf("unexpected output: %q", out)
++	}
++}
++
++// Old mode is unaffected by the --jsonl-only guards and expression-entry rule.
++func TestCLIOldModeASTAndExprFilePriority(t *testing.T) {
++	// --ast still prints the AST and exits 0.
++	code, out, stderr := runJP(t, `{"foo":"bar"}`, "--ast", "foo")
++	if code != 0 {
++		t.Fatalf("--ast: exit code = %d, stderr = %q", code, stderr)
++	}
++	if !strings.Contains(out, "ASTField") {
++		t.Fatalf("--ast output missing AST: %q", out)
++	}
++
++	// -e still takes priority over a positional expression in old mode.
++	exprFile := writeTempExprFile(t, "foo")
++	code, out, stderr = runJP(t, `{"foo":"bar"}`, "-e", exprFile, "bar")
++	if code != 0 {
++		t.Fatalf("-e priority: exit code = %d, stderr = %q", code, stderr)
++	}
++	if out != "\"bar\"\n" {
++		t.Fatalf("-e priority: unexpected output: %q", out)
++	}
++}
++
+ // The two tests below exercise the real jp subprocess rather than the in-process
+ // runJSONL helper, proving the streaming and skip-recovery behaviour across a
+ // true process boundary. Each manages its own stdin/stdout pipes, waits for the

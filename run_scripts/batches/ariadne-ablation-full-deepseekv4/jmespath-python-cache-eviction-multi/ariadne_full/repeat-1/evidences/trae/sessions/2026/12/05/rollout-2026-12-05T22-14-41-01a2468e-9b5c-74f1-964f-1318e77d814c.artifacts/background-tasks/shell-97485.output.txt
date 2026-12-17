@@ -1,0 +1,87 @@
+ CHANGELOG.rst        |  21 ++++++
+ jmespath/parser.py   |  57 ++++++++++++++--
+ tests/test_parser.py | 186 ++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 257 insertions(+), 7 deletions(-)
+=====DIFF parser.py=====
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..e150789 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -82,6 +80,39 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse an expression, returning a cached result when possible.
++
++        ``parse`` uses a class-level bounded cache (``_CACHE``) with a
++        default maximum of 512 entries (``_MAX_SIZE``).  When the cache is
++        full, only the oldest inserted entry is evicted (single-entry FIFO);
++        it never does a bulk clear.
++
++        Cache hits are pure FIFO, not LRU: a hit returns the already cached
++        ``ParsedResult`` directly without re-parsing, reordering, or
++        promoting the entry, so a hit never changes the entry's priority and
++        insertion order is decided solely by each expression's first parse.
++
++        Eviction is race-safe.  If the oldest entry was already removed by
++        another thread, the cache changed during iteration, or the cache is
++        already empty, eviction skips gracefully: it returns the freshly
++        parsed result directly, never writes that result back into the cache,
++        and never propagates the race to the caller.  The cache therefore
++        cannot grow past its bound because of eviction contention, and the
++        returned result is always equal to a brand-new parse.  The cache is
++        only an optimization; eviction contention never changes the parsed
++        result.
++
++        Examples::
++
++            p = Parser()
++            first = p.parse('foo.bar')
++            # A cache hit returns the identical cached object (no re-parse).
++            p.parse('foo.bar') is first
++
++            # Concurrent parsers share the class-level cache; even when an
++            # eviction race occurs, each returned result equals a fresh parse
++            # of the same expression.
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+@@ -489,8 +520,26 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict a single entry on a FIFO basis.  ``dict`` preserves
++        # insertion order (Python >= 3.7), so ``next(iter(self._CACHE))``
++        # is the oldest inserted entry.  Each overflow removes at most one
++        # entry; it never does a bulk clear.  Cache hits do not touch this
++        # method, so a hit never reorders the cache.
++        #
++        # Eviction only removes an entry; it never writes the freshly parsed
++        # result back into the cache.  Concurrent parsers share this
++        # class-level cache, so eviction races are absorbed here instead of
++        # propagating to the caller:
++        #   * the cache is already empty (StopIteration), or
++        #   * the cache changed size while the oldest key was being read
++        #     (RuntimeError), or
++        #   * the oldest key was already removed by another executor
++        #     (``pop`` with a default never raises KeyError).
++        try:
++            oldest = next(iter(self._CACHE))
++        except (StopIteration, RuntimeError):
++            return
++        self._CACHE.pop(oldest, None)
+ 
+     @classmethod
+     def purge(cls):

@@ -1,0 +1,76 @@
+=====plan.md=====
+# requirement_plan：mapstructure tagged pointer → map
+
+- plan_id: `rp-mapstructure-tagged-pointer-map`
+- plan_action: `updated`
+- ab_required: `false`
+- cd_required: `false`
+- invalidated_nodes: `["implement"]`
+
+## 背景
+
+结构体到 map 的转换用于导出嵌套配置；参与映射的指针字段不能只留下原指针而丢失内部键名。
+当前代码是未修复的原版基线。本轮为后续实现制定完整计划，明确验证方式为本地 review + `go test -count=1 ./...` 并保存命令/退出码/结果，不做 AB/CD。
+
+## 需求
+
+1. **REQ-1** struct→map 时递归展开非 nil 的标签结构体指针字段：在 `decodeMapFromStruct`（`mapstructure.go`）中，`reflect.Ptr` 且 `Elem` 为 `reflect.Struct` 的非 nil 字段，递归解码为嵌套 map，内部字段的标签决定键（无标签回退字段名），不写入原始指针。
+2. **REQ-2** 保持既有行为与反向解码规则不变（普通结构体、squash、nil 指针、标量指针、map→struct 均不变）。
+3. **REQ-3** 改动仅限 `mapstructure.go`（struct→map 路径）、`mapstructure_test.go`、`README.md`；不引入依赖。
+4. **REQ-4** 补充单元测试覆盖该场景（多层嵌套，内部键名由内部标签决定）。
+5. **REQ-5** README 说明该行为。
+6. **REQ-6** 本地 review 变更并执行 `go test -count=1 ./...`，保存命令/退出码/结果；仅 review + UT，不做 AB/CD。
+
+## 验收
+
+- **ACC-1** `Decode(NestedPointer{...}, &map[string]interface{})` 得到嵌套 map（内部含内部标签/字段名决定的键），而非 `*Basic` 指针；nil 指针不展开。
+- **ACC-2** 既有测试全部通过，`go.mod` 无变化、无新增依赖、反向解码不变。
+- **ACC-3** git diff 仅涉及三个允许文件。
+- **ACC-4** 新增测试可运行且通过。
+- **ACC-5** README 与实现一致。
+- **ACC-6** 存在 review 记录；`go test -count=1 ./...` 命令/退出码（0）/结果已保存。
+
+## TODO
+
+- TODO-1 修改 `decodeMapFromStruct` 处理非 nil 的 Ptr→Struct 展开（依赖：无）
+- TODO-2 新增 struct→map 带标签指针字段测试（依赖：TODO-1）
+- TODO-3 更新 README（依赖：无）
+- TODO-4 运行 `go test -count=1 ./...` 验证无回归（依赖：TODO-1、TODO-2）
+- TODO-5 本地 review 变更并保存测试命令/退出码/结果（依赖：TODO-1、TODO-2、TODO-3）
+
+## 约束
+
+- 受保护路径：`go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go`。
+- 允许编辑：`mapstructure.go`（仅 struct→map 路径）、`mapstructure_test.go`、`README.md`。
+- 不引入新依赖；不改变反向解码规则；仅 review + UT，不执行模拟编译/部署/功能测试/AB/CD。
+
+=====analysis.md=====
+# requirement_plan 分析与自检记录
+
+## 输入与前置
+
+- 本轮 task：完整需求 —— 结构体→map 时把非 nil 且类型内有配置标签的结构体指针递归转成映射，内部标签决定键；允许范围仅 `mapstructure.go` struct→map 路径、`mapstructure_test.go`、`README.md`；不得引入依赖或改变反向解码规则；完成后本地 review + `go test -count=1 ./...` 并保存命令/退出码/结果；仅 review+UT，不做 AB/CD。
+- 未提供 task_ref/prepared_ref/checkpoint_ref。
+- 前置 prepare：`artifacts/dev-flow/prepare/installation.json` conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true。满足主线前置，无需 prepare_required。
+
+## 计划判定
+
+- 已有 plan.json/plan.md（上一轮依据「背景说明」首次创建）。本轮 task 相比背景进一步明确了指针字段展开的精确语义（非 nil、内部标签决定键）并新增「本地 review + go test -count=1 ./... 保存证据」的验证要求，属于需求/约束调整 → 选择「修改」，plan_action=updated。
+- 受影响项：REQ-1（细化）、REQ-4（测试范围细化）、TODO-1/TODO-2/TODO-4（细化验证命令为 -count=1）；新增 REQ-6/ACC-6/TODO-5。未受影响项（REQ-3、REQ-5 主体、约束、稳定 ID、create 记录）保留。
+- invalidated_nodes=["implement"]：REQ-1 细化与新增 REQ-6 后，实现及其验证证据需按更新后的计划重做。
+
+## 需求分析
+
+- 定位到 `mapstructure.go` 的 `decodeMapFromStruct`（889-989 行）：字段 `v.Kind()` 的 switch 仅 `reflect.Struct` 分支递归展开为嵌套 map；指向结构体的指针字段（如 `NestedPointer.Vbar *Basic`）落入 `default` 分支，直接 `SetMapIndex(keyName, v)` 写入原始指针，导致导出嵌套配置时丢失内部键名。
+- squash 分支（910-941 行）已具备 Ptr→Struct 解引用处理，但仅限匿名嵌入 squash 场景，不覆盖普通带名指针结构体字段。
+- 该场景现有测试未覆盖：`mapstructure_test.go` 中 `NestedPointer` 仅用于 map→struct 解码测试（1404、1448 行），无 struct→map 且非 nil 标签指针字段的测试。
+- 修复方向：在 `decodeMapFromStruct` 的 switch 中，当 `v.Kind()==reflect.Ptr` 且 `v.Elem().Kind()==reflect.Struct` 时，非 nil 解引用后复用嵌套结构体递归解码逻辑生成嵌套 map（内部标签/字段名决定键）；nil 保持既有语义。保持既有 squash/nil/标量指针/反向解码语义不变。
+
+## 调度决定
+
+- AB 实验：任务明确「不执行 AB」→ ab_required=false。
+- CD 发布：任务明确「不执行 CD」→ cd_required=false。
+
+## 五项门禁
+
+全部通过（详见 gate.json）：requirements_complete、acceptance_traceable、todos_traceable、dependencies_valid、policy_preserved 均为 passed。

@@ -1,0 +1,87 @@
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..5a2f96d 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -273,6 +273,12 @@ type DecoderConfig struct {
+ // up the most basic Decoder.
+ type Decoder struct {
+ 	config *DecoderConfig
++
++	// structToMap is true when the top-level decode target is a map, which
++	// enables the struct→map path's tag-driven pointer expansion and leaf
++	// value preservation. It stays false during struct→struct decoding so
++	// the intermediate-map behavior is unchanged.
++	structToMap bool
+ }
+ 
+ // Metadata contains information about decoding a structure that
+@@ -395,6 +401,7 @@ func NewDecoder(config *DecoderConfig) (*Decoder, error) {
+ // Decode decodes the given raw interface to the target pointer specified
+ // by the configuration.
+ func (d *Decoder) Decode(input interface{}) error {
++	d.structToMap = getKind(reflect.ValueOf(d.config.Result).Elem()) == reflect.Map
+ 	return d.decode("", input, reflect.ValueOf(d.config.Result).Elem())
+ }
+ 
+@@ -940,9 +947,30 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// In the direct struct→map path, if the field is a non-nil pointer to
++		// a struct whose type has at least one exported field carrying a
++		// config tag, dereference it so the struct→map path recursively
++		// encodes its fields into a nested map keyed by the inner config
++		// tags, instead of leaving the raw pointer in the map. nil pointers,
++		// untagged leaf structs, and scalar/time pointers keep their original
++		// behavior. This is skipped during struct→struct decoding so its
++		// intermediate-map behavior is unchanged.
++		if d.structToMap && v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct && d.structHasConfigTags(v.Elem().Type()) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
++			// time.Time (value form; the pointer form is already left as-is
++			// by the dereference guard above) is a leaf value whose fields are
++			// all unexported. In the direct struct→map path, keep it as-is
++			// rather than recursively encoding it into an empty map.
++			if d.structToMap && v.Type().PkgPath() == "time" && v.Type().Name() == "Time" {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				break
++			}
++
+ 			x := reflect.New(v.Type())
+ 			x.Elem().Set(v)
+ 
+@@ -988,6 +1016,30 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// structHasConfigTags reports whether the given struct type has at least
++// one exported field carrying a non-empty tag for the decoder's configured
++// tag name. It is used by the struct→map path to decide whether a struct
++// pointer should be dereferenced and encoded as a nested map rather than
++// left as a raw pointer value.
++func (d *Decoder) structHasConfigTags(t reflect.Type) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++
++		if f.Tag.Get(d.config.TagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.

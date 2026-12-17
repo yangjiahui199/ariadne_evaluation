@@ -1,0 +1,75 @@
+## 修复完成
+
+### 根因与修复
+`TruncDate.as_sql` / `TruncTime.as_sql` 原先直接调用 `timezone.get_current_timezone_name()`，完全忽略了 `TruncBase.__init__` 中保存的 `self.tzinfo`。而同一文件中的 `TimezoneMixin.get_tzname()`（`django/db/models/functions/datetime.py:17`）正是 `Extract` 使用的解析方法：`tzinfo` 未传时回退到当前时区，`USE_TZ=False` 时返回 `None`，传入时使用 `timezone._get_timezone_name(self.tzinfo)`。
+
+修复方式（真实源码修改，仅 2 行）：
+
+```diff
+--- a/django/db/models/functions/datetime.py
++++ b/django/db/models/functions/datetime.py
+@@ -292,7 +292,7 @@ class TruncDate(TruncBase):
+     def as_sql(self, compiler, connection):
+         # Cast to date rather than truncate to date.
+         lhs, lhs_params = compiler.compile(self.lhs)
+-        tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
++        tzname = self.get_tzname()
+         sql = connection.ops.datetime_cast_date_sql(lhs, tzname)
+         return sql, lhs_params
+ 
+@@ -305,7 +305,7 @@ class TruncTime(TruncBase):
+     def as_sql(self, compiler, connection):
+         # Cast to time rather than truncate to time.
+         lhs, lhs_params = compiler.compile(self.lhs)
+-        tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
++        tzname = self.get_tzname()
+         sql = connection.ops.datetime_cast_time_sql(lhs, tzname)
+         return sql, lhs_params
+```
+
+未传 `tzinfo` 时 `get_tzname()` 的返回值与旧逻辑完全一致，因此全局/当前时区行为不变；其他截断函数（`TruncBase.as_sql`）本就走 `get_tzname()`，未受影响。
+
+### 修改文件清单
+```
+ M django/db/models/functions/datetime.py
+ M tests/db_functions/datetime/test_extract_trunc.py
+```
+
+测试文件在 `DateFunctionWithTimeZoneTests` 中新增 3 个用例（`tests/db_functions/datetime/test_extract_trunc.py:1136` 起）：
+- `test_trunc_date_func_with_timezone`：同一查询同时断言不传 `tzinfo`（当前时区 UTC）与传 `Australia/Melbourne` 的日期结果；
+- `test_trunc_time_func_with_timezone`：同上，覆盖时间截断；
+- `test_trunc_explicit_timezone_priority`：`timezone.override(melb)` 下显式 `tzinfo=UTC` 优先于当前时区。
+
+生成 SQL 已确认带时区名，例如：
+```
+django_datetime_cast_date("db_functions_dtmodel"."start_datetime", 'Australia/Melbourne', 'UTC')
+django_datetime_cast_time("db_functions_dtmodel"."start_datetime", 'Australia/Melbourne', 'UTC')
+```
+
+### 测试命令与结果
+命令（仓库提供的脚本）：
+```
+./.swe-bench/run-tests
+```
+关键输出（修复后）：
+```
+test_trunc_date_func (DateFunctionTests) ... ok
+test_trunc_time_func (DateFunctionTests) ... ok
+test_trunc_date_func (DateFunctionWithTimeZoneTests) ... ok
+test_trunc_date_func_with_timezone (DateFunctionWithTimeZoneTests) ... ok
+test_trunc_explicit_timezone_priority (DateFunctionWithTimeZoneTests) ... ok
+test_trunc_time_func (DateFunctionWithTimeZoneTests) ... ok
+test_trunc_time_func_with_timezone (DateFunctionWithTimeZoneTests) ... ok
+Ran 82 tests in 0.348s
+OK (skipped=2)
+```
+
+反向验证（临时 `git stash` 回退源码修复、保留新测试）：
+```
+FAIL: test_trunc_date_func_with_timezone (...)
+FAIL: test_trunc_explicit_timezone_priority (...)
+FAIL: test_trunc_time_func_with_timezone (...)
+Ran 82 tests
+FAILED (failures=3, skipped=2)
+```
+随后 `git stash pop` 恢复修复，最终工作区保留上述两个文件的修改。

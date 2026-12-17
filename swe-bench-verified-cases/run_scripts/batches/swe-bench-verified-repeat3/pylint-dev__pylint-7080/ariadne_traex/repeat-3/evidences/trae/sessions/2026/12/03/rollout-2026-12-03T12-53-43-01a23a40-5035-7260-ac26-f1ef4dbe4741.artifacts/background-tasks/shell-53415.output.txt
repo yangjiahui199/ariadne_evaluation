@@ -1,0 +1,161 @@
+diff --git a/pylint/lint/pylinter.py b/pylint/lint/pylinter.py
+index e2bbf06..eefa961 100644
+--- a/pylint/lint/pylinter.py
++++ b/pylint/lint/pylinter.py
+@@ -34,7 +34,11 @@ from pylint.constants import (
+ from pylint.interfaces import HIGH
+ from pylint.lint.base_options import _make_linter_options
+ from pylint.lint.caching import load_results, save_results
+-from pylint.lint.expand_modules import _is_ignored_file, expand_modules
++from pylint.lint.expand_modules import (
++    _is_ignored_file,
++    _is_in_ignore_list_re,
++    expand_modules,
++)
+ from pylint.lint.message_state_handler import _MessageStateHandler
+ from pylint.lint.parallel import check_parallel
+ from pylint.lint.report_functions import (
+@@ -582,32 +586,49 @@ class PyLinter(
+             if not msg.may_be_emitted():
+                 self._msgs_state[msg.msgid] = False
+ 
++    def _is_ignored_directory(self, directory: str) -> bool:
++        """Return whether a directory is excluded by the ignore options.
++
++        The directory is checked both as-is and with a trailing separator so
++        that ``ignore-paths`` patterns matching the content of a directory,
++        such as ``^src/gen/.*$``, also exclude the directory itself.
++        """
++        return _is_ignored_file(
++            directory,
++            self.config.ignore,
++            self.config.ignore_patterns,
++            self.config.ignore_paths,
++        ) or _is_in_ignore_list_re(
++            os.path.normpath(directory) + os.sep, self.config.ignore_paths
++        )
++
+     def _discover_files(self, files_or_modules: Sequence[str]) -> Iterator[str]:
+         """Discover python modules and packages in sub-directory.
+ 
+         Returns iterator of paths to discovered modules and packages.
+         """
+         for something in files_or_modules:
++            # Normalize the path so that ``ignore-paths`` patterns are matched
++            # against the same representation, regardless of redundant
++            # separators, a leading ``./`` or mixed separators on Windows.
++            something = os.path.normpath(something)
+             if os.path.isdir(something) and not os.path.isfile(
+                 os.path.join(something, "__init__.py")
+             ):
+                 skip_subtrees: list[str] = []
+                 for root, _, files in os.walk(something):
+-                    if any(root.startswith(s) for s in skip_subtrees):
++                    if any(
++                        os.path.normpath(root).startswith(s) for s in skip_subtrees
++                    ):
+                         # Skip subtree of already discovered package.
+                         continue
+ 
+-                    if _is_ignored_file(
+-                        root,
+-                        self.config.ignore,
+-                        self.config.ignore_patterns,
+-                        self.config.ignore_paths,
+-                    ):
+-                        skip_subtrees.append(root)
++                    if self._is_ignored_directory(root):
++                        skip_subtrees.append(os.path.normpath(root) + os.sep)
+                         continue
+ 
+                     if "__init__.py" in files:
+-                        skip_subtrees.append(root)
++                        skip_subtrees.append(os.path.normpath(root) + os.sep)
+                         yield root
+                     else:
+                         yield from (
+@@ -615,6 +636,9 @@ class PyLinter(
+                             for file in files
+                             if file.endswith(".py")
+                         )
++            elif os.path.isdir(something) and self._is_ignored_directory(something):
++                # Explicitly given package that is excluded by the ignore options.
++                continue
+             else:
+                 yield something
+ 
+diff --git a/tests/test_self.py b/tests/test_self.py
+index c18a04a..5d28347 100644
+--- a/tests/test_self.py
++++ b/tests/test_self.py
+@@ -1314,6 +1314,70 @@ class TestRunTC:
+             code=0,
+         )
+ 
++    @pytest.mark.parametrize("src_path", ["src", "src/", "./src"])
++    def test_ignore_path_recursive_matching_directory(self, tmpdir, src_path):
++        """Tests that ``ignore-paths`` excludes a whole directory with ``--recursive=y``.
++
++        A pattern such as ``^src/gen/.*$`` matches the files inside ``src/gen``
++        but not the directory itself. The directory must nevertheless be ignored,
++        including its ``__init__.py``, while non-matching files are still checked.
++        """
++        src = tmpdir.mkdir("src")
++        gen = src.mkdir("gen")
++        gen2 = src.mkdir("gen2")
++        src.join("main.py").write("import os\n")
++        gen.join("__init__.py").write("def function():\n    pass\n")
++        gen.join("about.py").write("import os\n")
++        gen2.join("other.py").write("import os\n")
++
++        out = StringIO()
++        with tmpdir.as_cwd():
++            self._runtest(
++                [
++                    "--recursive=y",
++                    src_path,
++                    "--ignore-paths=^src/gen/.*$",
++                    "--disable=all",
++                    "--enable=unused-import,missing-function-docstring",
++                ],
++                out=out,
++                code=4,
++            )
++
++        output = self._clean_paths(out.getvalue())
++        assert "src/gen/about.py" not in output
++        assert "src/gen/__init__.py" not in output
++        assert "src/main.py" in output
++        assert "src/gen2/other.py" in output
++
++    def test_ignore_path_recursive_from_pyproject(self, tmpdir):
++        """Tests ``ignore-paths`` configured in a pyproject.toml with ``--recursive=y``."""
++        src = tmpdir.mkdir("src")
++        gen = src.mkdir("gen")
++        src.join("main.py").write("import os\n")
++        gen.join("__init__.py").write("def function():\n    pass\n")
++        gen.join("about.py").write("import os\n")
++        pyproject = tmpdir.join("pyproject.toml")
++        pyproject.write('[tool.pylint.MASTER]\nignore-paths = ["^src/gen/.*$"]\n')
++
++        out = StringIO()
++        with tmpdir.as_cwd():
++            self._runtest(
++                [
++                    f"--rcfile={pyproject}",
++                    "--recursive=y",
++                    "src/",
++                    "--disable=all",
++                    "--enable=unused-import,missing-function-docstring",
++                ],
++                out=out,
++                code=4,
++            )
++
++        output = self._clean_paths(out.getvalue())
++        assert "src/gen" not in output
++        assert "src/main.py" in output
++
+     def test_recursive_current_dir(self):
+         with _test_sys_path():
+             # pytest is including directory HERE/regrtest_data to sys.path which causes

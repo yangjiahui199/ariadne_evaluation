@@ -1,0 +1,271 @@
+=====output.schema.json=====
+=====implement input.json=====
+{
+  "task": "实现 mapstructure.go 的 struct→map 路径递归转换：将非 nil 且类型内含配置标签的结构体指针递归转换为嵌套 map，映射键由结构体字段的配置标签决定；nil 或无配置标签的指针按原有行为处理。需求边界：(1) 实现 mapstructure.go 指针展开/递归转换；(2) 在 mapstructure_test.go 补充带标签结构体指针递归展开、内部标签决定键的测试；(3) 在 README.md 说明该递归转换行为。约束：改动仅限 mapstructure.go、mapstructure_test.go、README.md 三个文件；不引入新依赖；不改变 map→struct 反向解码规则；本轮只做本地 review 与 go test -count=1 ./... 并保存命令、退出码与结果。AB/CD 未要求。"
+}
+=====changes.jsonl=====
+{"ts":"2026-12-05T12:37:36Z","action":"implemented","source_snapshot":"997ff0a8daa32bd027aecf3322d738a93ac644144cd7ba483e5f627509cc5b19","requirement_ids":["R1","R2","R3","R4","R5"],"files":["mapstructure.go","mapstructure_test.go","README.md"],"summary":"decodeMapFromStruct 新增带标签结构体指针递归展开；nil/无标签指针保持原行为；补充三个测试；README 说明递归转换行为。"}
+=====changes.diff=====
+diff --git a/README.md b/README.md
+index 0018dc7..91b0b3c 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,18 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Decoding Structs to Maps
++
++When decoding from a struct to a map, a non-nil pointer field that points to
++a struct containing at least one field with a config tag is recursively
++converted into a nested map. The keys of the nested map are determined by the
++config tags on the pointed-to struct's fields (using the same tag, omitempty,
++squash, and `-` rules as regular struct-to-map decoding), and the conversion
++works for any depth of nesting.
++
++A nil pointer and a pointer to a struct that has no config-tagged fields keep
++their original behavior: the pointer value is written into the map as-is.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..f0837fa 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -940,6 +940,17 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// Non-nil pointers to structs that contain at least one field with a
++		// config tag are dereferenced so that they are recursively expanded
++		// into a nested map below, with the keys determined by the tags on the
++		// pointed-to struct. Nil pointers and pointers to structs without any
++		// config-tagged fields keep their original behavior and fall through to
++		// the default branch, which writes the pointer value itself.
++		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
++			structHasTaggedField(v.Elem().Type(), d.config.TagName) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+@@ -1433,6 +1444,29 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
+ 	return nil
+ }
+ 
++// structHasTaggedField reports whether the struct type t has at least one
++// exported field carrying a non-empty value for the given tag name. It is used
++// when decoding from a struct to a map to decide whether a pointer to a struct
++// should be recursively expanded into a nested map.
++func structHasTaggedField(t reflect.Type, tagName string) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func isEmptyValue(v reflect.Value) bool {
+ 	switch getKind(v) {
+ 	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..ccf6288 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -110,6 +110,38 @@ type NestedPointer struct {
+ 	Vbar *Basic
+ }
+ 
++type TaggedInner struct {
++	Name  string `mapstructure:"inner_name"`
++	Value int    `mapstructure:"inner_value"`
++}
++
++type TaggedPointerOuter struct {
++	Inner *TaggedInner `mapstructure:"inner"`
++}
++
++type TaggedDeep struct {
++	Child *TaggedInner `mapstructure:"child"`
++}
++
++type TaggedMiddle struct {
++	Deep *TaggedDeep `mapstructure:"deep"`
++}
++
++type TaggedTop struct {
++	Middle *TaggedMiddle `mapstructure:"middle"`
++}
++
++type UntaggedInner struct {
++	Foo string
++	Bar int
++}
++
++type MixedPointerOuter struct {
++	Tagged   *TaggedInner   `mapstructure:"tagged"`
++	Untagged *UntaggedInner `mapstructure:"untagged"`
++	Nil      *TaggedInner   `mapstructure:"nil"`
++}
++
+ type NilInterface struct {
+ 	W io.Writer
+ }
+@@ -731,6 +763,128 @@ func TestDecode_EmbeddedPointerSquash_FromMapToStruct(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_TaggedPointerStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedPointerOuter{
++		Inner: &TaggedInner{
++			Name:  "alice",
++			Value: 42,
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	inner, ok := result["inner"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("inner should be a nested map, got: %#v", result["inner"])
++	}
++
++	if inner["inner_name"] != "alice" {
++		t.Errorf("inner_name should be 'alice': %#v", inner["inner_name"])
++	}
++
++	if inner["inner_value"] != 42 {
++		t.Errorf("inner_value should be 42: %#v", inner["inner_value"])
++	}
++}
++
++func TestDecode_TaggedPointerStructToMap_MultiLevel(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedTop{
++		Middle: &TaggedMiddle{
++			Deep: &TaggedDeep{
++				Child: &TaggedInner{
++					Name:  "bob",
++					Value: 7,
++				},
++			},
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	middle, ok := result["middle"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("middle should be a nested map, got: %#v", result["middle"])
++	}
++
++	deep, ok := middle["deep"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("deep should be a nested map, got: %#v", middle["deep"])
++	}
++
++	child, ok := deep["child"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("child should be a nested map, got: %#v", deep["child"])
++	}
++
++	if child["inner_name"] != "bob" {
++		t.Errorf("inner_name should be 'bob': %#v", child["inner_name"])
++	}
++
++	if child["inner_value"] != 7 {
++		t.Errorf("inner_value should be 7: %#v", child["inner_value"])
++	}
++}
++
++func TestDecode_TaggedPointerStructToMap_NilAndUntagged(t *testing.T) {
++	t.Parallel()
++
++	input := MixedPointerOuter{
++		Tagged: &TaggedInner{
++			Name:  "carol",
++			Value: 1,
++		},
++		Untagged: &UntaggedInner{
++			Foo: "foo",
++			Bar: 2,
++		},
++		Nil: nil,
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	tagged, ok := result["tagged"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("tagged should be a nested map, got: %#v", result["tagged"])
++	}
++
++	if tagged["inner_name"] != "carol" {
++		t.Errorf("inner_name should be 'carol': %#v", tagged["inner_name"])
++	}
++
++	if tagged["inner_value"] != 1 {
++		t.Errorf("inner_value should be 1: %#v", tagged["inner_value"])
++	}
++
++	untagged, ok := result["untagged"].(*UntaggedInner)
++	if !ok {
++		t.Fatalf("untagged should stay a pointer value, got: %#v", result["untagged"])
++	}
++
++	if untagged.Foo != "foo" || untagged.Bar != 2 {
++		t.Errorf("untagged pointer should be preserved: %#v", untagged)
++	}
++
++	if result["nil"] != (*TaggedInner)(nil) {
++		t.Errorf("nil pointer should stay nil, got: %#v", result["nil"])
++	}
++}
++
+ func TestDecode_EmbeddedSquashConfig(t *testing.T) {
+ 	t.Parallel()
+ 
+=====implement.log=====
+=== rule review (local) ===
+command: git diff --name-only (business files)
+README.md
+mapstructure.go
+mapstructure_test.go
+
+allowed: mapstructure.go mapstructure_test.go README.md
+result: PASS (only the 3 allowed files changed; go.mod unchanged; no new deps)
+
+=== go build ./... ===
+exit=0
+
+=== go test -count=1 ./... ===
+ok  	github.com/mitchellh/mapstructure	0.009s
+exit=0

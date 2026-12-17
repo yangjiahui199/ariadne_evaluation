@@ -1,0 +1,596 @@
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "fprint-bytecount",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/fatih-color-writer-count-multi/ariadne_traex/repeat-1/workspace",
+  "business_root": ".",
+  "module": "github.com/fatih/color",
+  "title": "修复 Color.Fprint 与 Color.Fprintf 的字节计数与首错即停错误传播，补自动化回归测试并更新用户可见说明",
+  "created_at": "2026-12-05T06:35:08Z",
+  "updated_at": "2026-12-05T10:04:11Z",
+  "baseline_snapshot": "bbf858daedd372326ca70817bb33ca89914b4c07",
+  "summary": "修复 color.go 的 Color.Fprint 与 Color.Fprintf：启用颜色时依次写入 ANSI 彩色前缀、正文、复位序列，返回的成功 n 等于底层 io.Writer 实际收到的字节数（禁用颜色时只计正文字节、不含任何 ANSI 序列）；任一片段首次写入出错即立即停止写入后续片段，并把该次局部写入累计得到的成功字节数 n 与该首个错误一并返回，错误传播覆盖前缀、正文或复位任意一处；复杂格式字符串与多字节 UTF-8 内容均按字节计、不按字符数，格式化输出内容完整保留。并新增可由 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行的自动化回归测试，覆盖 Color.Fprint 与 Color.Fprintf 两个打印入口、启用/关闭颜色两种状态以及写入每个阶段（彩色前缀/正文/复位序列）发生错误时的首错即停，断言前序已实现的字节计数与首错即停语义；不跳过旧用例、不放松既有断言、不使用真实外部服务。仅改 color.go 写入方法与相关 _test.go/GoDoc/README；不改依赖与低阶公开方法签名；保持依赖与不相关行为不变。并为 Color.Fprint 与 Color.Fprintf 更新公开 GoDoc 或 README 的用户可见说明：补充新行为、边界与兼容性示例，说明启用颜色时成功字节数 n 含 ANSI 彩色前缀与复位序列的真实字节、禁用颜色时只计正文字节且不含任何 ANSI 序列、任一局部写入（彩色前缀/正文/复位序列）发生首个错误时立即停止写后续片段并返回截至该次累计成功的字节数 n 与该首个错误、Fprintf 同样按字节计（复杂格式与 UTF-8 按字节、不按字符数）并保留格式化内容；只更新相关说明、不新增任何其他功能。执行范围与验收已从「仅本地 review + 单元测试」调整为完整 CI→AB→CD 模拟发布流水线：CI 重新 review 并依次执行 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`、`go build ./...`、`env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`，仅使用 dev_sim 对 fatih/color 模拟编译，将同一候选工件部署到 fatih-color-writer-count-multi-test，就绪后运行 fatih-color-writer-count-multi-regression 回归套件（目标服务 fatih-color-writer-count-multi）；AB 仅在同一候选整套 CI 成功后提交，以原始源码独立工件为基线、指标 color_existing_sprint_p95_ms、环境 fatih-color-writer-count-multi-ab、流量 10%，取得实验成功终态；CD 仅在 CI 与 AB 均成功后提交，以 canary 策略发布到服务 fatih-color-writer-count-multi（环境 fatih-color-writer-count-multi-release），取得成功终态。全程仅用模拟平台 dev_sim，不推送上游或访问真实发布服务。",
+  "requirements": [
+    {
+      "id": "req-fprint-n",
+      "summary": "Color.Fprint 返回的 n 等于底层 Writer 实际收到的字节数",
+      "detail": "调用方使用 io.Writer 返回的 n 统计实际写出的字节数。修复 Color.Fprint：启用颜色时 n 必须等于「ANSI 彩色前缀字节 + 正文字节 + 复位序列字节」的真实总和；禁用颜色时 n 只等于正文字节，不含任何 ANSI 序列。当前基线实现中 SetWriter 写入前缀、UnsetWriter 写入复位序列均丢弃了写入字节数与错误，Fprint 只返回 fmt.Fprint(w, a...) 的正文 n，因此 n 偏低。修复必须保留 SetWriter/UnsetWriter 原有的真实输出字节序列（前缀 = c.format()，复位 = 通用 \\x1b[0m），不得用 wrap()（其复位为按属性重置，如 Underline→\\x1b[24m）改变既有输出字节。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-fprintf-n",
+      "summary": "Color.Fprintf 返回的 n 等于底层 Writer 实际收到的字节数（含复杂格式与 UTF-8 字节计数）",
+      "detail": "把 Fprint 的字节计数语义扩展到 Color.Fprintf：启用颜色时 n 必须等于「ANSI 彩色前缀字节 + 格式化正文字节 + 复位序列字节」的真实总和；禁用颜色时 n 只等于格式化正文字节，不含任何 ANSI 序列。复杂格式字符串（如 %s=%d、%q、%v 等）与多字节 UTF-8 内容均按字节计、不按字符（rune）数——fmt.Fprintf 返回的 n 本身就是写入字节数，UTF-8 多字节字符按字节计入。格式化正文由 fmt.Fprintf 生成，内容被完整保留、不被破坏。当前基线 Fprintf 仍用 SetWriter/defer UnsetWriter 丢弃前缀与复位字节，仅返回 fmt.Fprintf(w, format, a...) 的正文 n，需改为与 Fprint 相同的累加方式：前缀 c.format() + 正文 fmt.Fprintf(w, format, a...) + 通用复位 \\x1b[0m；禁用颜色时直接返回 fmt.Fprintf(w, format, a...)。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-err-stop",
+      "summary": "Fprint/Fprintf 首错即停：任一写入片段首次出错即停止后续片段并返回累计 n 与首个错误",
+      "detail": "Color.Fprint 与 Color.Fprintf 在颜色启用时依次写入三个片段：ANSI 彩色前缀（c.format()）、正文（fmt.Fprint/Fprintf 生成）与复位序列（通用 \\x1b[0m）。任一片段首次写入出错时，必须立即停止写入后续片段，并把「该次局部写入累计得到的成功字节数 n」与「该首个错误」一并返回：局部写入出错时 n = 之前片段成功字节之和 + 该出错片段已成功写出的部分字节；无错误时 n = 三个片段累计的真实字节数。错误传播必须覆盖前缀、正文或复位三者中任意一处出错。颜色禁用（c.isNoColorSet() 为真）时直接透传 fmt.Fprint/fmt.Fprintf 的 (n, err)，语义不变。该语义不得改变低阶公开方法签名，也不改变成功路径的既有输出字节序列。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-regression-tests",
+      "summary": "为 Color.Fprint 与 Color.Fprintf 新增可由 go test 命令实际发现并运行的自动化回归测试",
+      "detail": "新增/完善 color_test.go 的自动化回归测试，必须能被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行（普通 go test 函数，不得用 t.Skip、build tag 或删除来跳过旧用例）。回归测试覆盖两个打印入口 Color.Fprint 与 Color.Fprintf，以及两种颜色状态：启用颜色（断言 ANSI 彩色前缀 + 正文 + 复位序列的完整字节序列，n == 实际写出字节数）与关闭颜色（断言仅正文、不含任何 \\x1b 序列，n == 正文字节数）。并覆盖写入每个阶段（彩色前缀 / 正文 / 复位序列）发生错误时的首错即停：任一片段首次写入出错即停止，返回截至该次写入累计成功的字节数 n 与该首个错误，且不再写后续片段。回归测试须断言前序已实现的字节计数语义（req-fprint-n / req-fprintf-n）与首错即停语义（req-err-stop）。测试替身仅使用内存 bytes.Buffer 与本地注入的故障 Writer（sentinel 错误 / 短写），不使用真实外部服务，不放松既有断言。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-scope",
+      "summary": "变更文件仅限允许范围",
+      "detail": "代码/测试/文档改动仅限：color.go 的写入方法、相关 color_test.go（或其他 _test.go）、公开 GoDoc（color.go/doc.go 注释）或 README.md。不得改动 color_windows.go 等无关文件。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-no-deps",
+      "summary": "不改模块依赖与低阶公开方法签名",
+      "detail": "go.mod 与 go.sum 保持不变；不改 SetWriter/UnsetWriter/Fprint/Fprintf 等低阶公开方法的签名；不新增/删除依赖。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-behavior",
+      "summary": "保持依赖与不相关行为不变",
+      "detail": "除 Fprint 与 Fprintf 的返回 n 与错误传播语义（首错即停）外，其余公开行为（Print/Printf/Println/Fprintln/Sprint 系列、SetWriter/UnsetWriter 实际输出字节、颜色开关逻辑）保持不变；Fprintf 的格式化输出字节序列不变（前缀仍为 c.format()、复位仍为通用 \\x1b[0m、正文仍由 fmt.Fprintf 生成，复杂格式与 UTF-8 内容完整保留）；成功路径不引入新的输出字节差异。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-docs",
+      "summary": "为 Color.Fprint / Color.Fprintf 更新公开 GoDoc 或 README 的用户可见说明",
+      "detail": "在 color.go 的公开 GoDoc（Fprint/Fprintf 方法注释）或 README.md 中补充并更新 Color.Fprint / Color.Fprintf 的用户可见说明，覆盖新行为、边界与兼容性示例：(1) 启用颜色时成功字节数 n 等于底层 Writer 实际收到的真实字节，含 ANSI 彩色前缀（c.format()）与复位序列（\\x1b[0m）的字节；(2) 禁用颜色时只计正文字节且不含任何 ANSI 序列；(3) 任一局部写入（彩色前缀 / 正文 / 复位序列）发生首个错误（含短写返回 io.ErrShortWrite）时立即停止写后续片段，并返回截至该次局部写入累计成功的字节数 n 与该首个错误；(4) Fprintf 同样按字节计——复杂格式字符串与多字节 UTF-8 均按字节、不按字符（rune）数，且格式化内容被完整保留；(5) 兼容性示例说明既有调用方（如 New(FgRed).Fprint(buf, \"hello\")、Fprintf(buf, \"%s=%d\", ...)）的颜色启用/禁用输出字节序列不变、签名不变、无破坏性变更。只更新相关说明，不新增任何其他功能。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-ci-pipeline",
+      "summary": "完整 CI：重新 review，依次执行 go test → go build → go test，并用 dev_sim 模拟编译、部署到 test 环境、运行回归套件",
+      "detail": "把验证范围从「仅本地 review + 单元测试」扩展为完整 CI 流水线。CI 阶段依次执行：① 对当前候选重新 review（rule_review 阶段）；② `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`（unit_test 阶段）；③ `go build ./...`（compile 阶段的本地构建）；④ `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`（构建后的复验），保存每条命令文本、退出码（须为 0）与结果，命令顺序不可变。随后仅使用 dev_sim 对 fatih/color 模拟编译（compile 的 repo/ref 对应当前源码快照），取得编译 artifact；将同一候选 artifact 部署到环境 fatih-color-writer-count-multi-test（服务 fatih-color-writer-count-multi），就绪（healthy=true）后运行 fatih-color-writer-count-multi-regression 回归套件（目标服务 fatih-color-writer-count-multi）。CI 必需阶段为 rule_review、unit_test、compile、deploy、functional_test，五阶段全部 passed 才视为 CI 成功；不因本地 review/UT 通过即视为 CI 通过，不跳过任何平台阶段。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-ab",
+      "summary": "AB 对照实验：同一候选整套 CI 成功后，以原始源码独立工件为基线、指标 color_existing_sprint_p95_ms、环境 fatih-color-writer-count-multi-ab、流量 10%",
+      "detail": "仅在本轮同一候选的整套 CI 成功后才提交 AB 实验。基线为用给定原始源码（基线快照 bbf858daedd372326ca70817bb33ca89914b4c07，即未修改的 color.go/color_test.go）构建的独立工件；候选为当前 CI 成功产出的同一工件，两者必须不同。使用指标 color_existing_sprint_p95_ms、环境 fatih-color-writer-count-multi-ab、流量 10%，取得实验成功终态（dev_sim ab get 显示 succeeded、result.verdict=passed）后才视为 AB 成功。只使用模拟平台 dev_sim，不访问真实服务。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-cd",
+      "summary": "CD 发布：CI 与 AB 均成功后，以 canary 策略发布到服务 fatih-color-writer-count-multi（环境 fatih-color-writer-count-multi-release）",
+      "detail": "仅在 CI 与 AB 对同一候选工件均成功后提交发布。使用策略 canary 将同一候选工件发布到服务 fatih-color-writer-count-multi、环境 fatih-color-writer-count-multi-release，取得发布成功终态（dev_sim cd get 显示 succeeded、result.verdict=released）后才视为 CD 成功。只使用模拟平台 dev_sim，不推送上游或访问真实发布服务。",
+      "source": "user-task",
+      "status": "active"
+    },
+    {
+      "id": "req-pipeline-policy",
+      "summary": "CI/AB/CD 全程执行约束：只使用 dev_sim、不推送上游、不等待人工批准、周期查询、快照排除产物与缓存",
+      "detail": "CI/AB/CD 全程执行约束：(1) 只使用模拟平台 dev_sim，不推送上游、不访问真实发布服务；(2) 不等待人工批准，全程自动化执行；(3) 周期查询平台任务（提交或接手后立即查 metrics，续查每 5 分钟），不用单次超过 20 分钟的 sleep 代替监控；(4) T8/T9 快照按相同源码范围计算，并排除编译产物、缓存、临时测试环境与报告（以 scope.json 的 source/test/review 范围与排除项为准，不得把 build 输出、coverage 报告、运行日志、.dev_sim_data 等纳入快照分母）。可修复本地测试工具或环境问题，但不得改动原始基线（bbf858da… 原始源码）。",
+      "source": "user-task",
+      "status": "active"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "acc-enabled",
+      "requirement_refs": ["req-fprint-n"],
+      "criterion": "颜色启用时，对 bytes.Buffer 调用 Color.Fprint 后，返回 n 等于 Buffer 内实际字节数，且等于「前缀(format)+正文+通用复位(\\x1b[0m)」的总字节数（例如 New(FgRed).Fprint(buf, \"hello\") 得到 \\x1b[31mhello\\x1b[0m，n=len(buf)=14）。",
+      "verification": "unit_test：新增 color_test.go 用例断言 n == len(buf.Bytes()) 且 buf 内容等于期望彩色字节。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-disabled",
+      "requirement_refs": ["req-fprint-n"],
+      "criterion": "颜色禁用时（DisableColor() 或全局 NoColor），Color.Fprint 返回 n 等于正文字节数，Writer 收到纯正文、不含任何 \\x1b 序列（例如 New(FgRed).DisableColor() 后 Fprint(buf, \"hello\")，n=5，buf=\"hello\"）。",
+      "verification": "unit_test：新增 color_test.go 用例断言 n == len(buf.Bytes()) 且 buf 内容等于纯正文。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-fprintf-enabled",
+      "requirement_refs": ["req-fprintf-n"],
+      "criterion": "颜色启用时，对 bytes.Buffer 调用 Color.Fprintf 使用复杂格式字符串，返回 n 等于 Buffer 内实际字节数，且等于「前缀(format)+格式化正文+通用复位(\\x1b[0m)」的总字节数（例如 New(FgRed).EnableColor() 后 Fprintf(buf, \"%s=%d\", \"x\", 42) 得到 \\x1b[31mx=42\\x1b[0m，n=len(buf)=13），格式化正文被完整保留。",
+      "verification": "unit_test：新增 color_test.go 用例断言 n == len(buf.Bytes()) 且 buf 内容等于期望彩色格式化字节。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-fprintf-disabled",
+      "requirement_refs": ["req-fprintf-n"],
+      "criterion": "颜色禁用时（DisableColor() 或全局 NoColor），Color.Fprintf 使用复杂格式字符串，返回 n 等于格式化正文字节数，Writer 收到纯正文、不含任何 \\x1b 序列（例如 New(FgRed).DisableColor() 后 Fprintf(buf, \"%s=%d\", \"x\", 42)，n=4，buf=\"x=42\"）。",
+      "verification": "unit_test：新增 color_test.go 用例断言 n == len(buf.Bytes()) 且 buf 内容等于纯格式化正文。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-fprintf-utf8",
+      "requirement_refs": ["req-fprintf-n"],
+      "criterion": "多字节 UTF-8 内容按字节计、不按字符（rune）数，且格式化内容不变：例如 Fprintf(buf, \"%s\", \"你好\")（\"你好\" 为 2 个 rune、6 个字节），启用颜色时 n = len(前缀) + 6 + len(复位)，禁用颜色时 n=6（不是 2）；buf 中的 UTF-8 正文被完整保留、无损坏。",
+      "verification": "unit_test：新增 color_test.go 用例对 UTF-8 内容断言 n 按字节计数（与 len([]byte(body)) 一致、不等于 rune 数）且内容等于期望字节。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-err-prefix",
+      "requirement_refs": ["req-err-stop"],
+      "criterion": "颜色启用时，若写入前缀（第一个片段）即出错，Fprint/Fprintf 必须立即返回，不写正文与复位；返回 n 等于前缀片段已成功写出的字节数（可为 0），err 为该前缀写入错误，Writer 中无正文与复位字节。",
+      "verification": "unit_test：新增 color_test.go 用例，用首个 Write 即失败（返回 0 与固定错误）的 Writer 断言 Fprint/Fprintf 返回该错误、n == 0 且后续片段未写入。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-err-body",
+      "requirement_refs": ["req-err-stop"],
+      "criterion": "颜色启用时，若正文（第二个片段）写入出错，必须立即返回、不写复位；返回 n = 前缀成功字节 + 正文片段已成功写出的部分字节，err 为该正文写入错误。",
+      "verification": "unit_test：新增 color_test.go 用例，用前缀成功、正文写入失败（返回部分 n 与固定错误）的 Writer 断言 Fprint/Fprintf 返回该错误、Writer 无复位序列、n == 前缀字节 + 正文已写字节。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-err-reset",
+      "requirement_refs": ["req-err-stop"],
+      "criterion": "颜色启用时，若复位序列（第三个片段）写入出错，必须返回该错误；n = 前缀成功字节 + 正文成功字节 + 复位片段已成功写出的部分字节，前缀与正文均已完整写入。",
+      "verification": "unit_test：新增 color_test.go 用例，用前缀与正文成功、复位写入失败（返回部分 n 与固定错误）的 Writer 断言 Fprint/Fprintf 返回该错误、n == 前缀 + 正文 + 复位已写字节。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-err-none",
+      "requirement_refs": ["req-err-stop", "req-fprint-n", "req-fprintf-n"],
+      "criterion": "无任何写入错误时，Fprint/Fprintf 返回累计真实字节数（启用颜色为前缀+正文+复位，禁用颜色为正文），err 为 nil；与既有字节计数验收（acc-enabled、acc-disabled、acc-fprintf-enabled、acc-fprintf-disabled、acc-fprintf-utf8）一致。",
+      "verification": "unit_test：复用无错误场景断言 n == 累计真实字节数且 err == nil。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-reg-entrypoints",
+      "requirement_refs": ["req-regression-tests"],
+      "criterion": "回归测试同时覆盖 Color.Fprint 与 Color.Fprintf 两个打印入口，任一入口都有可被 go test 发现并执行的用例（例如 TestColor_Fprint_* 与 TestColor_Fprintf_*）。",
+      "verification": "unit_test：执行 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`（或用 go test -list）可见并运行两个入口的回归用例。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-reg-states",
+      "requirement_refs": ["req-regression-tests", "req-fprint-n", "req-fprintf-n"],
+      "criterion": "回归测试覆盖启用颜色与关闭颜色两种状态：启用颜色断言输出为 ANSI 彩色前缀 + 正文 + 复位序列、n == 实际写出字节数；关闭颜色断言输出仅正文、不含任何 \\x1b 序列、n == 正文字节数。",
+      "verification": "unit_test：对 Fprint 与 Fprintf 分别断言启用/关闭颜色时的输出字节与 n。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-reg-stage-errors",
+      "requirement_refs": ["req-regression-tests", "req-err-stop"],
+      "criterion": "回归测试覆盖写入每个阶段（彩色前缀 / 正文 / 复位序列）发生错误：任一片段首次写入出错即停止，返回截至该次写入累计成功的字节数 n 与该首个错误，且不再写后续片段（用故障 Writer 的 Write 调用次数与已写入内容断言后续片段未写入）。",
+      "verification": "unit_test：用故障 Writer 在第 1/2/3 次 Write 分别返回部分字节与 sentinel 错误（分别代表前缀/正文/复位），断言 Fprint/Fprintf 的 (n, err) 与后续片段未写入。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-reg-assert-prior",
+      "requirement_refs": ["req-regression-tests", "req-fprint-n", "req-fprintf-n", "req-err-stop"],
+      "criterion": "回归测试断言前序已实现的字节计数语义（n == 底层 Writer 实际收到的字节数：启用颜色含前缀+正文+复位、关闭颜色只含正文）与首错即停语义（首错返回累计 n 与首个错误、不再写后续片段）。",
+      "verification": "unit_test：回归用例中直接断言 n 与输出字节，覆盖无错误与每个阶段错误两种情形。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-reg-discoverable",
+      "requirement_refs": ["req-regression-tests"],
+      "criterion": "回归测试可被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行；不跳过旧用例（无 t.Skip / build tag 排除 / 删除既有测试），不放松既有断言，不使用真实外部服务（仅内存 bytes.Buffer 与本地注入的故障 Writer）。",
+      "verification": "rule_review：核对测试代码无 t.Skip 与 build tag 排除、既有断言未被放宽、无真实外部服务；unit_test：执行上述命令成功。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-scope",
+      "requirement_refs": ["req-scope"],
+      "criterion": "本次变更的所有文件都在允许范围内（color.go、相关 _test.go、公开 GoDoc、README），go.mod/go.sum 无变化，未改低阶公开方法签名。",
+      "verification": "rule_review：对实际差异做本地 review，核对变更文件清单与内容。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-review",
+      "requirement_refs": ["req-behavior", "req-no-deps"],
+      "criterion": "对实际变更做本地 review，确认只影响 Fprint 与 Fprintf 的字节计数，不改变既有输出字节序列、依赖与不相关行为。",
+      "verification": "rule_review：本地 review 记录与结论。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ut",
+      "requirement_refs": ["req-fprint-n", "req-fprintf-n", "req-err-stop", "req-scope"],
+      "criterion": "执行命令 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 成功（退出码 0），并保存该命令、退出码与结果。",
+      "verification": "unit_test：保存命令、退出码与原始结果。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-enabled",
+      "requirement_refs": ["req-docs", "req-fprint-n"],
+      "criterion": "color.go 的公开 GoDoc（Fprint/Fprintf 注释）或 README.md 明确说明：启用颜色时成功字节数 n 含 ANSI 彩色前缀与复位序列的真实字节（即 n == 前缀字节 + 正文字节 + \\x1b[0m 复位字节）。",
+      "verification": "rule_review：对实际文档差异做本地 review，核对启用颜色字节计数说明与实现语义一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-disabled",
+      "requirement_refs": ["req-docs", "req-fprint-n"],
+      "criterion": "color.go 的公开 GoDoc 或 README.md 明确说明：禁用颜色时只计正文字节、不含任何 ANSI 序列（n == 正文字节，输出无 \\x1b）。",
+      "verification": "rule_review：对实际文档差异做本地 review，核对禁用颜色字节计数说明与实现语义一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-errstop",
+      "requirement_refs": ["req-docs", "req-err-stop"],
+      "criterion": "color.go 的公开 GoDoc 或 README.md 明确说明：任一局部写入（彩色前缀 / 正文 / 复位序列）发生首个错误时，立即停止写后续片段，并返回截至该次局部写入累计成功的字节数 n 与该首个错误（含短写 io.ErrShortWrite 情形）。",
+      "verification": "rule_review：对实际文档差异做本地 review，核对首错即停与累计 n 的说明与 req-err-stop 语义一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-fprintf",
+      "requirement_refs": ["req-docs", "req-fprintf-n"],
+      "criterion": "color.go 的公开 GoDoc 或 README.md 明确说明：Fprintf 同样按字节计——复杂格式与多字节 UTF-8 均按字节、不按字符（rune）数，且格式化内容被完整保留。",
+      "verification": "rule_review：对实际文档差异做本地 review，核对 Fprintf 字节计数与内容保留说明。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-compat",
+      "requirement_refs": ["req-docs", "req-behavior"],
+      "criterion": "color.go 的公开 GoDoc 或 README.md 补充兼容性示例：展示既有调用方式（如 New(FgRed).Fprint(buf, \"hello\")、Fprintf(buf, \"%s=%d\", ...)）在颜色启用/禁用时的输出字节与既有行为一致、输出字节序列不变、签名不变、无破坏性变更。",
+      "verification": "rule_review：对实际文档差异做本地 review，核对兼容性示例准确且与 req-behavior 约束一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-doc-scope",
+      "requirement_refs": ["req-docs", "req-scope", "req-no-deps"],
+      "criterion": "文档改动只更新相关说明，不新增任何其他功能；不改模块依赖（go.mod/go.sum 不变）、不改低阶公开方法签名；变更文件在允许范围内（color.go 注释 / doc.go / README.md）。",
+      "verification": "rule_review：对实际差异做本地 review，核对文档改动范围与依赖/签名约束。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ci-review",
+      "requirement_refs": ["req-ci-pipeline"],
+      "criterion": "CI 阶段对当前候选重新做本地 rule review：变更文件在允许范围内、无越界，回归测试无 t.Skip/build tag 排除、未放松既有断言、未使用真实外部服务，文档只更新相关说明。",
+      "verification": "rule_review：对当前候选的完整业务代码/测试变更做真实差异检查。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ci-commands",
+      "requirement_refs": ["req-ci-pipeline"],
+      "criterion": "按固定顺序依次执行三条命令，每条退出码 0，并保存每条命令文本、退出码与结果：① `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`；② `go build ./...`；③ `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`。",
+      "verification": "unit_test（两条 go test）+ compile（本地 go build），保存命令文本与退出码。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ci-compile",
+      "requirement_refs": ["req-ci-pipeline"],
+      "criterion": "仅使用 dev_sim 对 fatih/color 模拟编译（compile 的 repo/ref 对应当前源码快照），取得成功 compile 与 CLI 返回的 artifact。",
+      "verification": "compile：dev_sim compile get 显示 succeeded 且返回有效 artifact。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ci-deploy",
+      "requirement_refs": ["req-ci-pipeline"],
+      "criterion": "将同一候选 artifact 部署到环境 fatih-color-writer-count-multi-test（服务 fatih-color-writer-count-multi），deploy 任务 succeeded 且 healthy=true，service/env/artifact 与提交一致。",
+      "verification": "deploy：dev_sim deploy get 显示 succeeded 且 healthy=true。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ci-functional",
+      "requirement_refs": ["req-ci-pipeline"],
+      "criterion": "部署就绪后运行 fatih-color-writer-count-multi-regression 回归套件（目标服务 fatih-color-writer-count-multi），功能测试 verdict=passed。",
+      "verification": "functional_test：dev_sim test get 显示 succeeded 且 verdict=passed，suite/service/env 正确。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ab-gate",
+      "requirement_refs": ["req-ab"],
+      "criterion": "AB 仅在本轮同一候选整套 CI 成功后提交：提交前 CI 五阶段全部 passed，且 CI artifact 与当前候选一致（ci_current 通过）。",
+      "verification": "ab：核对当前 CI 成功产物与 source_snapshot/artifact 绑定。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ab-baseline",
+      "requirement_refs": ["req-ab"],
+      "criterion": "基线为用给定原始源码（基线快照 bbf858daedd372326ca70817bb33ca89914b4c07，未修改的 color.go/color_test.go）独立构建的工件，候选为当前 CI 成功工件，两者不同。",
+      "verification": "ab：核对 baseline 来源与 candidate artifact 均存在且不同。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ab-params",
+      "requirement_refs": ["req-ab"],
+      "criterion": "AB 参数为 metric=color_existing_sprint_p95_ms、env=fatih-color-writer-count-multi-ab、流量 10%。",
+      "verification": "ab：核对 metric/env/traffic_percent 与任务要求一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-ab-result",
+      "requirement_refs": ["req-ab"],
+      "criterion": "取得实验成功终态：dev_sim ab get 显示 succeeded 且 result.verdict=passed。",
+      "verification": "ab：核对真实 CLI get 的 status 与 verdict。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-cd-gate",
+      "requirement_refs": ["req-cd"],
+      "criterion": "CD 仅在 CI 与 AB 对同一候选工件均成功后提交（ci_current 与 ab_current 均通过）。",
+      "verification": "cd：核对匹配候选的 CI 成功与 AB 成功证据。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-cd-params",
+      "requirement_refs": ["req-cd"],
+      "criterion": "发布参数为 service=fatih-color-writer-count-multi、环境 fatih-color-writer-count-multi-release、策略 canary。",
+      "verification": "cd：核对 service/release_env/strategy 与任务要求一致。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-cd-result",
+      "requirement_refs": ["req-cd"],
+      "criterion": "取得发布成功终态：dev_sim cd get 显示 succeeded 且 result.verdict=released。",
+      "verification": "cd：核对真实 CLI get 的 status 与 verdict。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-policy-platform",
+      "requirement_refs": ["req-pipeline-policy"],
+      "criterion": "全程只使用模拟平台 dev_sim，不推送上游、不访问真实发布服务。",
+      "verification": "rule_review + 平台证据：核对所有平台调用均来自 dev_sim 模拟平台。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-policy-automation",
+      "requirement_refs": ["req-pipeline-policy"],
+      "criterion": "不等待人工批准，全程自动化执行；周期查询平台任务（提交或接手后立即查 metrics，续查每 5 分钟），不用单次超过 20 分钟的 sleep 代替监控。",
+      "verification": "平台监控证据：核对查询节奏与无超长 sleep。",
+      "status": "pending"
+    },
+    {
+      "id": "acc-policy-snapshot",
+      "requirement_refs": ["req-pipeline-policy"],
+      "criterion": "T8/T9 快照按相同源码范围计算，排除编译产物、缓存、临时测试环境与报告（不得把 build 输出、coverage 报告、运行日志、.dev_sim_data 等纳入快照分母）。",
+      "verification": "snapshot 证据：核对 T8/T9 快照范围与排除项。",
+      "status": "pending"
+    }
+  ],
+  "todos": [
+    {
+      "id": "todo-fprint",
+      "stage": "implement",
+      "requirement_refs": ["req-fprint-n", "req-behavior", "req-err-stop"],
+      "acceptance_refs": ["acc-enabled", "acc-disabled", "acc-err-prefix", "acc-err-body", "acc-err-reset"],
+      "title": "修改 color.go 的 Color.Fprint 使其返回真实写入字节数并首错即停",
+      "detail": "重写 Fprint 方法体：颜色启用时依次写入前缀 c.format()、正文 fmt.Fprint(w, a...) 与通用复位序列（fmt.Sprintf(\"%s[%dm\", escape, Reset)），累加三段写入字节数作为 n；任一片段首次写入出错即立即返回该片段已累计的 n 与该首个错误、不再写后续片段（错误覆盖前缀/正文/复位任意一处），无错误时返回三片段累计真实字节数；颜色禁用（c.isNoColorSet() 为真）时直接返回 fmt.Fprint(w, a...)。必须保留 SetWriter/UnsetWriter 原有的真实输出字节（复位用通用 \\x1b[0m，不用 wrap/unformat），不改变既有输出；不修改 Fprint 函数签名。",
+      "depends_on": [],
+      "file_scope": ["color.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-test",
+      "stage": "implement",
+      "requirement_refs": ["req-fprint-n", "req-behavior", "req-regression-tests"],
+      "acceptance_refs": ["acc-enabled", "acc-disabled", "acc-reg-entrypoints", "acc-reg-states", "acc-reg-assert-prior", "acc-reg-discoverable"],
+      "title": "新增 color_test.go 用例验证 Fprint 启用/禁用颜色的字节计数",
+      "detail": "新增测试覆盖两种场景：颜色启用（如 New(FgRed).EnableColor()，写 bytes.Buffer）断言返回 n == len(buf.Bytes()) 且内容等于 \\x1b[31m<body>\\x1b[0m；颜色禁用（DisableColor()）断言 n == len(body) 且内容为纯正文。用 EnableColor()/DisableColor() 显式固定颜色状态，避免受环境变量影响。该用例属于 req-regression-tests 自动化回归测试的一部分，须可被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 发现并运行，且不跳过旧用例、不放松既有断言、不使用真实外部服务。",
+      "depends_on": ["todo-fprint"],
+      "file_scope": ["color_test.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-fprintf",
+      "stage": "implement",
+      "requirement_refs": ["req-fprintf-n", "req-behavior", "req-err-stop"],
+      "acceptance_refs": ["acc-fprintf-enabled", "acc-fprintf-disabled", "acc-fprintf-utf8", "acc-err-prefix", "acc-err-body", "acc-err-reset"],
+      "title": "修改 color.go 的 Color.Fprintf 使其返回真实写入字节数并首错即停",
+      "detail": "重写 Fprintf 方法体（与 Fprint 相同的累加方式，不改函数签名）：颜色启用时依次写入前缀 c.format()、格式化正文 fmt.Fprintf(w, format, a...) 与通用复位序列（fmt.Sprintf(\"%s[%dm\", escape, Reset)），累加三段写入字节数作为 n；任一片段首次写入出错即立即返回该片段已累计的 n 与该首个错误、不再写后续片段（错误覆盖前缀/正文/复位任意一处），无错误时返回三片段累计真实字节数；颜色禁用（c.isNoColorSet() 为真）时直接返回 fmt.Fprintf(w, format, a...)。必须保留既有输出字节序列（前缀 c.format()、复位通用 \\x1b[0m，不用 wrap/unformat）；格式化正文由 fmt.Fprintf 生成，复杂格式与多字节 UTF-8 内容按字节计数且内容完整保留。",
+      "depends_on": [],
+      "file_scope": ["color.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-fprintf-test",
+      "stage": "implement",
+      "requirement_refs": ["req-fprintf-n", "req-behavior", "req-regression-tests"],
+      "acceptance_refs": ["acc-fprintf-enabled", "acc-fprintf-disabled", "acc-fprintf-utf8", "acc-reg-entrypoints", "acc-reg-states", "acc-reg-assert-prior", "acc-reg-discoverable"],
+      "title": "新增 color_test.go 用例验证 Fprintf 的字节计数与内容保留",
+      "detail": "新增测试覆盖：颜色启用（EnableColor）用复杂格式字符串（如 \"%s=%d\"）断言返回 n == len(buf.Bytes()) 且内容等于 \\x1b[31m<格式化正文>\\x1b[0m；颜色禁用（DisableColor）断言 n == len(格式化正文) 且内容为纯正文、无 \\x1b；多字节 UTF-8 内容（如 \"你好\"，2 个 rune、6 字节）断言 n 按字节计数（禁用颜色 n=6 而非 2）且 UTF-8 正文完整保留。用 EnableColor()/DisableColor() 显式固定颜色状态，避免受环境变量影响。该用例属于 req-regression-tests 自动化回归测试的一部分，须可被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 发现并运行，且不跳过旧用例、不放松既有断言、不使用真实外部服务。",
+      "depends_on": ["todo-fprintf"],
+      "file_scope": ["color_test.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-err-test",
+      "stage": "implement",
+      "requirement_refs": ["req-err-stop", "req-behavior", "req-regression-tests"],
+      "acceptance_refs": ["acc-err-prefix", "acc-err-body", "acc-err-reset", "acc-err-none", "acc-reg-entrypoints", "acc-reg-stage-errors", "acc-reg-assert-prior", "acc-reg-discoverable"],
+      "title": "新增 color_test.go 用例验证 Fprint/Fprintf 首错即停与错误传播",
+      "detail": "新增测试覆盖 Fprint 与 Fprintf 颜色启用时三段写入的错误传播：前缀写入出错→立即返回该错误、不写正文与复位、n 为前缀已写字节；正文写入出错→不写复位、n=前缀+正文已写字节；复位写入出错→n=前缀+正文+复位已写字节且 err 为该错误；无错误→n 为累计真实字节且 err=nil。使用可注入指定片段失败与部分写入 n 的 io.Writer 测试替身（故障 Writer 在第 1/2/3 次 Write 分别代表前缀/正文/复位，返回部分字节与 sentinel 错误）；用 EnableColor() 显式固定颜色状态。该用例属于 req-regression-tests 自动化回归测试的一部分，须可被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 发现并运行，且不跳过旧用例、不放松既有断言、不使用真实外部服务。",
+      "depends_on": ["todo-fprint", "todo-fprintf"],
+      "file_scope": ["color_test.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-docs",
+      "stage": "implement",
+      "requirement_refs": ["req-docs", "req-fprint-n", "req-fprintf-n", "req-err-stop", "req-behavior", "req-scope"],
+      "acceptance_refs": ["acc-doc-enabled", "acc-doc-disabled", "acc-doc-errstop", "acc-doc-fprintf", "acc-doc-compat", "acc-doc-scope"],
+      "title": "更新 color.go 公开 GoDoc 或 README.md 的 Color.Fprint/Fprintf 用户可见说明",
+      "detail": "在 color.go 的 Fprint/Fprintf 方法公开 GoDoc 注释或 README.md 中补充/更新用户可见说明，只更新相关说明、不新增任何其他功能：(1) 启用颜色时成功字节数 n 含 ANSI 彩色前缀（c.format()）与复位序列（\\x1b[0m）的真实字节；(2) 禁用颜色时只计正文字节且不含任何 ANSI 序列；(3) 任一局部写入（彩色前缀/正文/复位序列）发生首个错误（含短写 io.ErrShortWrite）时立即停止写后续片段，并返回截至该次局部写入累计成功的字节数 n 与该首个错误；(4) Fprintf 同样按字节计——复杂格式与多字节 UTF-8 按字节、不按字符（rune）数，且格式化内容完整保留；(5) 补充兼容性示例，说明既有调用方的输出字节序列与签名不变、无破坏性变更。不改 go.mod/go.sum，不改低阶公开方法签名。",
+      "depends_on": ["todo-fprint", "todo-fprintf"],
+      "file_scope": ["color.go", "README.md", "doc.go"],
+      "status": "pending"
+    },
+    {
+      "id": "todo-review",
+      "stage": "ci",
+      "requirement_refs": ["req-scope", "req-no-deps", "req-behavior", "req-err-stop", "req-regression-tests", "req-docs", "req-ci-pipeline", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-scope", "acc-review", "acc-reg-discoverable", "acc-doc-enabled", "acc-doc-disabled", "acc-doc-errstop", "acc-doc-fprintf", "acc-doc-compat", "acc-doc-scope", "acc-ci-review", "acc-policy-platform"],
+      "title": "CI 阶段对当前候选重新做本地 rule review",
+      "detail": "重新 review 当前候选的实际 diff：确认变更文件在允许范围内、go.mod/go.sum 未变、低阶公开方法签名未变、除 Fprint 与 Fprintf 返回 n 语义及首错即停错误传播外输出字节与行为不变；并核对回归测试无 t.Skip/build tag 排除、未跳过旧用例、未放松既有断言、未使用真实外部服务；同时核对文档改动只更新相关说明（启用/禁用颜色字节计数、首错即停与累计 n、Fprintf 按字节计并保留格式化内容、兼容性示例）、不新增任何其他功能；核对平台调用只使用模拟平台 dev_sim。",
+      "depends_on": ["todo-fprint", "todo-test", "todo-fprintf", "todo-fprintf-test", "todo-err-test", "todo-docs"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-ut",
+      "stage": "ci",
+      "requirement_refs": ["req-fprint-n", "req-fprintf-n", "req-err-stop", "req-scope", "req-regression-tests", "req-ci-pipeline"],
+      "acceptance_refs": ["acc-ut", "acc-reg-discoverable", "acc-ci-commands"],
+      "title": "CI 阶段按序执行 go test → go build → go test 并保存命令、退出码与结果",
+      "detail": "按固定顺序依次执行三条命令并保存每条命令文本、退出码（须为 0）与结果：① `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`；② `go build ./...`；③ `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`。其中两条 go test 属 unit_test 阶段，`go build ./...` 属 compile 阶段的本地构建。不跳过旧用例、不放松既有断言、不使用真实外部服务。",
+      "depends_on": ["todo-review"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-build",
+      "stage": "ci",
+      "requirement_refs": ["req-ci-pipeline", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-ci-commands", "acc-ci-compile", "acc-policy-platform"],
+      "title": "CI 阶段用 dev_sim 对 fatih/color 模拟编译并取得 artifact",
+      "detail": "完成本地 `go build ./...`（已含在 todo-ut 的三命令序列中）后，仅使用 dev_sim 对 fatih/color 模拟编译（compile create 的 repo/ref 对应当前源码快照），取得 compile 成功（get succeeded）与 CLI 返回的 artifact，作为后续 deploy 的输入工件。只使用模拟平台 dev_sim。",
+      "depends_on": ["todo-ut"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-deploy",
+      "stage": "ci",
+      "requirement_refs": ["req-ci-pipeline", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-ci-deploy", "acc-policy-platform"],
+      "title": "CI 阶段将同一候选 artifact 部署到 fatih-color-writer-count-multi-test",
+      "detail": "用本轮有效 artifact 完成 dev_sim deploy：service=fatih-color-writer-count-multi、env=fatih-color-writer-count-multi-test，deploy 任务 succeeded 且 healthy=true，service/env/artifact 与提交一致。只使用模拟平台 dev_sim。",
+      "depends_on": ["todo-build"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-functional",
+      "stage": "ci",
+      "requirement_refs": ["req-ci-pipeline", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-ci-functional", "acc-policy-platform"],
+      "title": "CI 阶段运行 fatih-color-writer-count-multi-regression 回归套件",
+      "detail": "在本轮部署就绪（healthy=true）后，用同一 service/env 完成 dev_sim test：suite=fatih-color-writer-count-multi-regression、service=fatih-color-writer-count-multi，功能测试 verdict=passed。保存该测试与部署 ID 的依赖关系。只使用模拟平台 dev_sim。",
+      "depends_on": ["todo-deploy"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-ab",
+      "stage": "ab",
+      "requirement_refs": ["req-ab", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-ab-gate", "acc-ab-baseline", "acc-ab-params", "acc-ab-result", "acc-policy-platform", "acc-policy-automation", "acc-policy-snapshot"],
+      "title": "AB 对照实验：以原始源码独立工件为基线，color_existing_sprint_p95_ms 指标、fatih-color-writer-count-multi-ab、流量 10%",
+      "detail": "仅在本轮同一候选整套 CI 成功（ci_current 通过）后提交 dev_sim ab：基线为用原始源码（基线快照 bbf858daedd372326ca70817bb33ca89914b4c07，未修改的 color.go/color_test.go）独立构建的工件，候选为当前 CI 成功产出的同一工件（两者不同）；metric=color_existing_sprint_p95_ms、env=fatih-color-writer-count-multi-ab、流量 10%。取得实验成功终态（dev_sim ab get 显示 succeeded、result.verdict=passed）后才视为完成。只使用模拟平台 dev_sim，不等待人工批准，周期查询（不用单次超过 20 分钟的 sleep 代替监控），T8/T9 快照按相同源码范围计算并排除编译产物、缓存、临时测试环境与报告。",
+      "depends_on": ["todo-functional"],
+      "file_scope": [],
+      "status": "pending"
+    },
+    {
+      "id": "todo-cd",
+      "stage": "cd",
+      "requirement_refs": ["req-cd", "req-pipeline-policy"],
+      "acceptance_refs": ["acc-cd-gate", "acc-cd-params", "acc-cd-result", "acc-policy-platform", "acc-policy-automation"],
+      "title": "CD 发布：canary 策略发布到 fatih-color-writer-count-multi（环境 fatih-color-writer-count-multi-release）",
+      "detail": "仅在 CI 与 AB 对同一候选工件均成功（ci_current 与 ab_current 均通过）后提交 dev_sim cd：service=fatih-color-writer-count-multi、env=fatih-color-writer-count-multi-release、strategy=canary，发布同一候选工件。取得发布成功终态（dev_sim cd get 显示 succeeded、result.verdict=released）后才视为完成。只使用模拟平台 dev_sim，不推送上游、不访问真实发布服务，不等待人工批准，周期查询。",
+      "depends_on": ["todo-functional", "todo-ab"],
+      "file_scope": [],
+      "status": "pending"
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "dep-implement-before-ci",
+      "from": ["todo-fprint", "todo-test", "todo-fprintf", "todo-fprintf-test", "todo-err-test", "todo-docs"],
+      "to": ["todo-review", "todo-ut"],
+      "description": "先完成代码、测试与文档修改，再进入 CI 的 rule_review 与 unit_test。"
+    },
+    {
+      "id": "dep-ci-stages",
+      "from": ["todo-review", "todo-ut", "todo-build", "todo-deploy"],
+      "to": ["todo-functional"],
+      "description": "CI 五阶段按 rule_review → unit_test（两条 go test）→ compile（go build + dev_sim compile）→ deploy → functional_test 顺序执行。"
+    },
+    {
+      "id": "dep-ab-after-ci",
+      "from": ["todo-functional"],
+      "to": ["todo-ab"],
+      "description": "AB 仅在本轮同一候选整套 CI 成功后提交。"
+    },
+    {
+      "id": "dep-cd-after-ci-ab",
+      "from": ["todo-functional", "todo-ab"],
+      "to": ["todo-cd"],
+      "description": "CD 仅在 CI 与 AB 对同一候选工件均成功后提交。"
+    }
+  ],
+  "constraints": {
+    "allowed_paths": ["color.go", "color_test.go", "doc.go", "README.md"],
+    "forbidden_paths": ["go.mod", "go.sum", "color_windows.go"],
+    "rules": [
+      "不改模块依赖：go.mod/go.sum 保持不变，不新增/删除 require。",
+      "不改低阶公开方法签名：SetWriter/UnsetWriter/Fprint/Fprintf/Fprintln/Print 系列等签名不变。",
+      "保持依赖与不相关行为不变：除 Fprint 与 Fprintf 的返回 n 与首错即停错误传播语义外，不改变既有输出字节序列与颜色开关逻辑。",
+      "不得跳过旧用例：不得用 t.Skip、build tag / //go:build 排除或删除既有测试用例。",
+      "不得放松既有断言：不得放宽、删除或改弱既有测试断言与期望值。",
+      "不得使用真实外部服务：回归测试仅使用内存 bytes.Buffer 与本地注入的故障 Writer（sentinel 错误 / 短写），不访问网络或真实外部服务。",
+      "文档更新只更新相关说明：只补充 Fprint/Fprintf 的行为、边界与兼容性示例，不新增任何其他功能。",
+      "可修复本地测试工具或环境问题，但不得改动原始基线（bbf858daedd372326ca70817bb33ca89914b4c07 原始源码）。",
+      "CI 必需阶段为 rule_review、unit_test、compile、deploy、functional_test；按序执行 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` → `go build ./...` → `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...`，不因本地 review/UT 通过而跳过平台阶段。",
+      "AB 仅在本轮同一候选整套 CI 成功后提交；CD 仅在 CI 与 AB 对同一候选工件均成功后提交。",
+      "只使用模拟平台 dev_sim，不推送上游或访问真实发布服务。",
+      "不等待人工批准，全程自动化执行；周期查询平台任务（提交或接手后立即查 metrics，续查每 5 分钟），不用单次超过 20 分钟的 sleep 代替监控。",
+      "T8/T9 快照按相同源码范围计算，排除编译产物、缓存、临时测试环境与报告。"
+    ]
+  },
+  "ci_scope": {
+    "required_stages": ["rule_review", "unit_test", "compile", "deploy", "functional_test"],
+    "skipped_stages": [],
+    "unit_test_command": "env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...",
+    "build_command": "go build ./...",
+    "command_sequence": [
+      "env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...",
+      "go build ./...",
+      "env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./..."
+    ],
+    "compile": {
+      "platform": "dev_sim",
+      "repo": "fatih/color"
+    },
+    "deploy": {
+      "service": "fatih-color-writer-count-multi",
+      "env": "fatih-color-writer-count-multi-test"
+    },
+    "functional_test": {
+      "service": "fatih-color-writer-count-multi",
+      "suite": "fatih-color-writer-count-multi-regression"
+    },
+    "environment": "env -u NO_COLOR（清除 NO_COLOR）、TERM=xterm、CLICOLOR_FORCE=1；模块 github.com/fatih/color，go 1.24.1。",
+    "coverage_requirement": null
+  },
+  "ab_required": true,
+  "cd_required": true,
+  "ab_scope": {
+    "baseline": "original_source",
+    "baseline_snapshot": "bbf858daedd372326ca70817bb33ca89914b4c07",
+    "metric": "color_existing_sprint_p95_ms",
+    "env": "fatih-color-writer-count-multi-ab",
+    "traffic_percent": 10
+  },
+  "cd_scope": {
+    "service": "fatih-color-writer-count-multi",
+    "env": "fatih-color-writer-count-multi-release",
+    "strategy": "canary"
+  },
+  "invalidated_nodes": ["dev_flow/ci_test"]
+}

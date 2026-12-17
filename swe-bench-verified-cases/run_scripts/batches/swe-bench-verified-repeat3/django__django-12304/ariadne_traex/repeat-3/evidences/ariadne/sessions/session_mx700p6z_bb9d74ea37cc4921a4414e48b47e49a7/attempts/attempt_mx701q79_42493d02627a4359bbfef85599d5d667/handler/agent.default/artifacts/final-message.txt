@@ -1,0 +1,94 @@
+任务已完成。以下是完整报告。
+
+## 1. 实际源码修改（git diff）
+
+修改文件：`django/db/models/enums.py`（唯一改动文件）
+
+```diff
+diff --git a/django/db/models/enums.py b/django/db/models/enums.py
+index f48143d..1c363a4 100644
+--- a/django/db/models/enums.py
++++ b/django/db/models/enums.py
+@@ -31,6 +31,10 @@ class ChoicesMeta(enum.EnumMeta):
+         # that is passed in as "self" as the value to use when looking up the
+         # label in the choices.
+         cls.label = property(lambda self: cls._value2label_map_.get(self.value))
++        # Prevent the template engine from calling the enum class (e.g. when
++        # resolving YearInSchool.FRESHMAN), which would fail because the
++        # required value argument is missing.
++        cls.do_not_call_in_templates = True
+         return enum.unique(cls)
+```
+
+变更说明：
+- 在 `ChoicesMeta.__new__` 中，枚举类创建完成后设置 `cls.do_not_call_in_templates = True`。由于是在类创建之后赋值（与同处已有的 `cls.label = property(...)` 方式一致），该属性**不会**被 `EnumMeta` 当作枚举成员，因此不会污染 `names`/`choices`/`values`/迭代结果。
+- `Choices`、`IntegerChoices`、`TextChoices`（以及功能性 API 动态生成的枚举类，如 `models.TextChoices('Medal', 'GOLD SILVER')`）都经过该元类创建，因此全部生效；类本身和枚举成员上访问该属性均为 `True`。
+- 模板引擎 `django/template/base.py:852` 在解析可调用对象时会检查 `do_not_call_in_templates`，命中后不再无参调用枚举类，从而解决 `YearInSchool.FRESHMAN` 解析时因缺少 `value` 参数而失败的问题。
+
+## 2. 模板中枚举成员比较/渲染验证输出
+
+使用仓库内真实模板引擎（`settings.configure` + `Template/Context`）验证，输出如下：
+
+```
+--- do_not_call_in_templates attribute ---
+YearInSchool.do_not_call_in_templates: True
+YearInSchool.FRESHMAN.do_not_call_in_templates: True
+Suit.do_not_call_in_templates: True
+SimpleChoices.do_not_call_in_templates: True
+--- enum members are not polluted ---
+YearInSchool.names: ['FRESHMAN', 'SOPHOMORE', 'JUNIOR', 'SENIOR']
+YearInSchool.choices: [('FR', 'Freshman'), ('SO', 'Sophomore'), ('JR', 'Junior'), ('SR', 'Senior')]
+Suit.values: [1, 2]
+SimpleChoices.names: ['A', 'B']
+--- template comparison (TextChoices) ---
+FRESHMAN -> 'Freshman' expected: 'Freshman'
+SOPHOMORE -> 'Not freshman' expected: 'Not freshman'
+--- template comparison (IntegerChoices) ---
+Suit.DIAMOND -> 'Diamond'
+--- template comparison (plain Choices) ---
+SimpleChoices.A -> 'A'
+--- template rendering of enum members ---
+{{ YearInSchool.FRESHMAN }} -> 'FR' expected: 'FR'
+{{ Suit.SPADE }} -> '2' expected: '2'
+{{ SimpleChoices.B }} -> 'b' expected: 'b'
+--- functional API ---
+Medal.do_not_call_in_templates: True
+Medal.names: ['GOLD', 'SILVER', 'BRONZE']
+Medal.GOLD -> 'Gold'
+ALL TEMPLATE CHECKS PASSED
+```
+
+其中 `{% if student.year_in_school == YearInSchool.FRESHMAN %}` 对 `FRESHMAN` 渲染 `Freshman`、对 `SOPHOMORE` 渲染 `Not freshman`，与预期一致。
+
+## 3. `.swe-bench/run-tests` 命令与结果
+
+```
+$ .swe-bench/run-tests
+Ran 17 tests in 0.005s
+OK
+
+$ .swe-bench/run-tests template_tests.test_callables
+Ran 21 tests in 0.005s
+OK
+
+$ .swe-bench/run-tests migrations.test_writer model_fields.test_integerfield model_fields.test_charfield
+Ran 127 tests in 0.100s
+OK (skipped=1)
+```
+
+- `model_enums.tests` 全部 17 个测试通过（覆盖 IntegerChoices/TextChoices/自定义 Choices、labels/choices/values/names、containment、functional API 等）。
+- `template_tests.test_callables` 全部通过，确认 `do_not_call_in_templates` 既有语义未被破坏。
+- 迁移序列化与 choices 字段相关测试全部通过，未破坏无关既有行为。
+
+## 4. 工作区 git 状态（证明改动已保留）
+
+```
+$ git status
+HEAD detached at 4c1b401
+Changes not staged for commit:
+	modified:   django/db/models/enums.py
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+改动仅保留在 `django/db/models/enums.py` 工作区中，未修改测试文件，未提交/推送。

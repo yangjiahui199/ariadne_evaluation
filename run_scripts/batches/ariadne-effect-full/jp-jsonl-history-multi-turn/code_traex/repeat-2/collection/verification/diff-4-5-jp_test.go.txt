@@ -1,0 +1,163 @@
+--- round-4/jp_test.go
++++ round-5/jp_test.go
+@@ -392,6 +392,7 @@
+ var (
+ 	buildOnce sync.Once
+ 	binPath   string
++	binDir    string
+ 	buildErr  error
+ )
+ 
+@@ -403,6 +404,7 @@
+ 			buildErr = err
+ 			return
+ 		}
++		binDir = dir
+ 		binPath = filepath.Join(dir, "jp")
+ 		cmd := exec.Command("go", "build", "-o", binPath, ".")
+ 		if out, err := cmd.CombinedOutput(); err != nil {
+@@ -413,6 +415,16 @@
+ 		t.Fatalf("building jp: %v", buildErr)
+ 	}
+ 	return binPath
++}
++
++// TestMain removes the temporary directory that holds the test-built jp binary
++// after the whole suite has finished, so the tests leave no temp files behind.
++func TestMain(m *testing.M) {
++	code := m.Run()
++	if binDir != "" {
++		_ = os.RemoveAll(binDir)
++	}
++	os.Exit(code)
+ }
+ 
+ func runJP(t *testing.T, stdin string, args ...string) (stdout, stderr string, code int) {
+@@ -582,26 +594,41 @@
+ 		t.Fatal(err)
+ 	}
+ 
++	// Kill and reap the child on every failure/timeout path so a blocked read
++	// can never leave a running subprocess behind.
++	exited := false
++	reaped := false
++	defer func() {
++		if !exited {
++			_ = cmd.Process.Kill()
++		}
++		if !reaped {
++			_ = cmd.Wait()
++		}
++	}()
++
++	stdoutReader := bufio.NewReader(stdout)
++
+ 	// The first complete record must be emitted while stdin is still open.
+ 	if _, err := io.WriteString(stdin, "{\"foo\":\"first\"}\n"); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	type readResult struct {
+-		line string
++		data string
+ 		err  error
+ 	}
+-	ch := make(chan readResult, 1)
++	firstCh := make(chan readResult, 1)
+ 	go func() {
+-		line, err := bufio.NewReader(stdout).ReadString('\n')
+-		ch <- readResult{line, err}
++		line, err := stdoutReader.ReadString('\n')
++		firstCh <- readResult{line, err}
+ 	}()
+ 	select {
+-	case r := <-ch:
++	case r := <-firstCh:
+ 		if r.err != nil {
+ 			t.Fatalf("reading streamed line: %v", r.err)
+ 		}
+-		if r.line != "\"first\"\n" {
+-			t.Fatalf("streamed line = %q, want %q", r.line, "\"first\"\n")
++		if r.data != "\"first\"\n" {
++			t.Fatalf("streamed line = %q, want %q", r.data, "\"first\"\n")
+ 		}
+ 	case <-time.After(5 * time.Second):
+ 		t.Fatal("timed out waiting for output while stdin still open (not streaming)")
+@@ -610,17 +637,44 @@
+ 	if _, err := io.WriteString(stdin, "{\"foo\":\"second\"}\n"); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	stdin.Close()
+-	rest, err := io.ReadAll(stdout)
++	if err := stdin.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	restCh := make(chan readResult, 1)
++	go func() {
++		rest, err := io.ReadAll(stdoutReader)
++		restCh <- readResult{string(rest), err}
++	}()
++	select {
++	case r := <-restCh:
++		if r.err != nil {
++			t.Fatalf("reading remaining output: %v", r.err)
++		}
++		if r.data != "\"second\"\n" {
++			t.Fatalf("remaining output = %q, want %q", r.data, "\"second\"\n")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for remaining output after closing stdin")
++	}
++
++	// Bound the final wait: if jp does not exit on its own, kill it so the test
++	// cannot hang. cmd.Wait is called exactly once, here in the main goroutine.
++	waitDone := make(chan struct{})
++	go func() {
++		select {
++		case <-time.After(5 * time.Second):
++			_ = cmd.Process.Kill()
++		case <-waitDone:
++		}
++	}()
++	err = cmd.Wait()
++	reaped = true
++	close(waitDone)
+ 	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if string(rest) != "\"second\"\n" {
+-		t.Fatalf("remaining output = %q, want %q", rest, "\"second\"\n")
+-	}
+-	if err := cmd.Wait(); err != nil {
+ 		t.Fatalf("jp exited with error: %v (stderr: %s)", err, stderr.String())
+ 	}
++	exited = true
+ }
+ 
+ func TestCLIMaxRecordBytesBoundary(t *testing.T) {
+@@ -661,6 +715,25 @@
+ 	}
+ 	if !strings.Contains(errOut, "(line 1)") {
+ 		t.Fatalf("stderr = %q, want physical line 1", errOut)
++	}
++}
++
++func TestCLIJSONLSkipOverlongLineThenNextRecordLarge(t *testing.T) {
++	// A genuinely large overlong line must be discarded in bounded memory and
++	// skip mode must still process the next normal record, report the overlong
++	// line's physical number and exit 2.
++	const maxBytes = 4096
++	overlong := strings.Repeat("x", 2*1024*1024)
++	input := overlong + "\n{\"foo\":\"ok\"}\n"
++	out, errOut, code := runJP(t, input, "--jsonl", "--on-error=skip", "--max-record-bytes=4096", "foo")
++	if code != 2 {
++		t.Fatalf("code = %d, want 2 (stderr = %q)", code, errOut)
++	}
++	if want := "\"ok\"\n"; out != want {
++		t.Fatalf("output = %q, want %q (skip must continue with the next normal record)", out, want)
++	}
++	if !strings.Contains(errOut, "(line 1)") {
++		t.Fatalf("stderr = %q, want physical line 1 for the overlong record", errOut)
+ 	}
+ }
+ 

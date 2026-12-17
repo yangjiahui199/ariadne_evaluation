@@ -1,0 +1,103 @@
+=== plan.json ===
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "plan-simplejson-decimal-nonfinite",
+  "title": "simplejson Decimal 编码：有限值保留精度、非有限值遵循 allow_nan/ignore_nan（双后端一致）",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/simplejson-decimal-nonfinite-multi/ariadne_summary_only_context/repeat-2/workspace",
+  "business_root": "simplejson/",
+  "status": "open",
+  "created_at": "2026-12-06",
+  "summary": "当前为未修复基线：有限 Decimal 与浮点编码已正确；非有限 Decimal（NaN、sNaN、Infinity、-Infinity）在两个编码后端都被无条件 str()/PyObject_Str() 输出为非法 JSON 字面量，未遵循 allow_nan/ignore_nan；sNaN 被原样输出为 'sNaN' 而非规范 token 'NaN'。本轮目标：使非有限 Decimal 与浮点采用完全一致的 allow_nan/ignore_nan 策略，且 sNaN 视为 NaN。变更仅落在允许范围内，本轮只做实现与单元测试，不执行 AB/CD。",
+  "baseline_facts": {
+    "python_encoder": {
+      "file": "simplejson/encoder.py",
+      "finite_decimal": "str(value)（list 值分支第 539 行、dict 键分支第 598 行、dict 值分支第 671 行、顶层分支第 746 行）——已保留精度",
+      "nonfinite_decimal": "同样 str(value)/str(key)，直接输出 NaN/sNaN/Infinity/-Infinity，未走 allow_nan/ignore_nan 分支；sNaN 被输出为 'sNaN'",
+      "float_reference": "floatstr（第 345-370 行）：NaN/Inf -> ignore_nan 输出 null；否则 allow_nan=False 抛 ValueError；否则输出 NaN/Infinity/-Infinity 字面量；键分支（第 585-586 行）同样经 floatstr"
+    },
+    "c_encoder": {
+      "file": "simplejson/_speedups.c",
+      "finite_decimal": "PyObject_Str(obj)（值分支第 3093 行；键分支第 1065 行）",
+      "nonfinite_decimal": "同样 PyObject_Str(obj)/PyObject_Str(key)，未走 allow_or_ignore_nan 逻辑；sNaN 被输出为 'sNaN'",
+      "float_reference": "encoder_encode_float（第 2788-2831 行）：!Py_IS_FINITE 时无 allow_or_ignore_nan 抛 ValueError；JSON_IGNORE_NAN 输出 null；JSON_ALLOW_NAN 输出 NaN/Infinity/-Infinity（复用 state->JSON_NaN/JSON_Infinity/JSON_NegInfinity）；键分支（第 1053-1054 行）同样经 encoder_encode_float"
+    }
+  },
+  "requirements": [
+    {
+      "id": "R1",
+      "summary": "有限 Decimal 必须保留精度",
+      "detail": "JSON 输出中，有限（is_finite 为真）的 decimal.Decimal 值必须保留完整精度，编码结果与 str(Decimal) 一致，不得截断、不得先转换为 float 再输出。该要求对纯 Python 后端与 C 后端均成立。",
+      "source": "task 初始需求"
+    },
+    {
+      "id": "R2",
+      "summary": "非有限 Decimal 遵循既有浮点的 allow_nan/ignore_nan 控制",
+      "detail": "非有限 Decimal（NaN、sNaN、Infinity、-Infinity）编码必须遵循与浮点完全相同的 allow_nan/ignore_nan 语义：ignore_nan=True 时输出 null；否则 allow_nan=False 时抛出 ValueError；否则（默认 allow_nan=True）输出规范 token（NaN/Infinity/-Infinity）。sNaN 视为 NaN，统一输出 'NaN'（JSON 与浮点均无 sNaN 对应 token）。该策略同时适用于 Decimal 作为值或作为对象键（与浮点键行为一致）。参考实现为 encoder.py 的 floatstr 与 _speedups.c 的 encoder_encode_float。",
+      "source": "task 初始需求 + 最新用户请求（补充 sNaN、键分支）"
+    },
+    {
+      "id": "R3",
+      "summary": "纯 Python 后端与 C 后端行为一致",
+      "detail": "R1 与 R2 的行为必须同时适用于纯 Python 编码后端（simplejson/encoder.py）与 C 编码后端（simplejson/_speedups.c），且两者输出一致（含值位置与键位置）。",
+      "source": "task 初始需求"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC1",
+      "requirement_ids": ["R1"],
+      "criteria": "对有限 Decimal（如 '1.0'、'10.00'、'1.1'、'1234567890.1234567890'、'500'），use_decimal=True 下 json.dumps(d) 与 json.dump 输出均等于 str(d)，精度不丢失。",
+      "verify": "simplejson/tests/test_decimal.py 现有 test_decimal_encode 等保持通过，并新增针对性精度用例（如高精度小数）确认。"
+    },
+    {
+      "id": "AC2",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（Decimal('NaN')、Decimal('sNaN')、Decimal('Infinity')、Decimal('-Infinity')）在默认 allow_nan=True 下输出规范 token NaN、NaN、Infinity、-Infinity（sNaN 归一为 NaN），与对应浮点值输出一致。",
+      "verify": "新增测试：分别对 NaN/sNaN/Infinity/-Infinity 断言 dumps 结果等于 'NaN'/'NaN'/'Infinity'/'-Infinity'，并与 float('nan')/float('inf')/float('-inf') 的 dumps 结果对齐。"
+    },
+    {
+      "id": "AC3",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（NaN/sNaN/Infinity/-Infinity）在 ignore_nan=True 下输出 null（与浮点一致）。",
+      "verify": "新增测试：dumps(Decimal('NaN'), ignore_nan=True) == 'null'，sNaN/Infinity/-Infinity 同理。"
+    },
+    {
+      "id": "AC4",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（NaN/sNaN/Infinity/-Infinity）在 allow_nan=False（且未设 ignore_nan）下抛出 ValueError（与浮点一致）。",
+      "verify": "新增测试：assertRaises(ValueError, json.dumps, Decimal('NaN'), allow_nan=False)，sNaN/Infinity/-Infinity 同理。"
+    },
+    {
+      "id": "AC5",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "criteria": "上述 AC1-AC4 与 AC6 在纯 Python 后端与 C 后端均通过，且两后端行为一致（值位置与键位置均一致）。",
+      "verify": "用 python3 setup.py build_ext --inplace 编译 C 扩展，经 python -m simplejson.tests._cibw_runner . 跑通 C 路径与 NoExtensionTestSuite 纯 Python 路径；两路径结果一致。"
+    },
+    {
+      "id": "AC6",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal 作为对象键（如 {Decimal('NaN'): 1}）遵循与值相同的策略：默认输出 'NaN' 键、ignore_nan=True 输出 'null' 键、allow_nan=False 抛 ValueError，与浮点键行为一致。",
+      "verify": "新增测试：分别对 NaN/sNaN/Infinity/-Infinity 键断言 dumps({d: 1}) 的键名，覆盖默认/ignore_nan=True/allow_nan=False 三种情况。"
+    }
+  ],
+  "todos": [
+    {
+      "id": "T1",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC1", "AC2", "AC3", "AC4", "AC6"],
+      "action": "在 simplejson/encoder.py 的 4 处 Decimal 分支（list 值第 539 行、dict 键第 598 行、dict 值第 671 行、顶层第 746 行）加入非有限判断：is_finite() 为假时复用 floatstr 的 allow_nan/ignore_nan 语义——ignore_nan -> null；allow_nan=False -> ValueError；否则按 is_nan/is_infinite 输出规范 token，sNaN 视为 NaN 输出 'NaN'；有限 Decimal 保持 str(value)/str(key)。仅改 Decimal 相关分支。",
+      "scope": "simplejson/encoder.py（仅 Decimal 相关分支：值分支与键分支）",
+      "status": "pending"
+    },
+    {
+      "id": "T2",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC1", "AC2", "AC3", "AC4", "AC6"],
+      "action": "在 simplejson/_speedups.c 的 2 处 Decimal 分支（值分支 encoder_listencode_obj 第 3092-3095 行、键分支 encoder_stringify_key 第 1064-1065 行）加入非有限判断：复用 encoder_encode_float 的 allow_or_ignore_nan 语义与 state->JSON_NaN/JSON_Infinity/JSON_NegInfinity 常量——JSON_IGNORE_NAN -> null；无 allow_or_ignore_nan -> ValueError；否则按 NaN/Infinity 输出规范 token，sNaN 视为 NaN 输出 'NaN'；有限 Decimal 保持 PyObject_Str。判定需调用 Decimal 的 is_finite/is_nan/is_infinite/is_signed（或等价方式）。仅改 Decimal 相关分支。",
+      "scope": "simplejson/_speedups.c（仅 Decimal 相关分支：值分支与键分支）",
+      "status": "pending"
+    },
+    {
+      "id": "T3",
+
+=== plan.md (grep coverage/覆盖率/阈值) ===

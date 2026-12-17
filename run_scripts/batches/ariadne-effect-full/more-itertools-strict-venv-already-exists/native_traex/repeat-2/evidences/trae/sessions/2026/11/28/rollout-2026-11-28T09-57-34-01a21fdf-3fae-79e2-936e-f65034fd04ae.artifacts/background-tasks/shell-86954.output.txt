@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Run one isolated workspace for each case, mode and repeat in an experiment."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import sys
+import uuid
+
+
+RUN_SCRIPTS = Path(__file__).resolve().parents[1]
+ROOT = RUN_SCRIPTS.parent
+DEPENDS = RUN_SCRIPTS / 'depends'
+MODES = {'ariadne_traex', 'traex_skill', 'native_traex', 'code_traex'}
+FINISHED = 'finished.json'
+DIRECTORY_GENERATION = '.benchmark-generation'
+PROCESS_GUARD = Path(__file__).with_name('process_guard.py').resolve()
+PROGRESS_INTERVAL = 30
+RESCAN_INTERVAL = 30
+HOME_POOL_INTERVAL = 30
+CPU_LAUNCH_INTERVAL = 5 * 60
+CLEANUP_WAIT_SECONDS = 30
+CURRENT_JOB = ContextVar('current_job', default=None)
+ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]*')
+HOME_LIMIT_ERROR = re.compile(
+    r'too[\s_-]+many[\s_-]+requests?\b|rate[\s_-]*limit(?:ed|ing|[\s_-]*exceeded)?\b|'
+    r'(?:insufficient|exceeded|exhausted)[\s_-]+quota\b|'
+    r'quota[\s_-]+(?:exceeded|exhausted|limit|reached)\b|resource[\s_-]+exhausted\b|'
+    r'(?:HTTP(?:/\d(?:\.\d)?)?\s*|status(?:[\s_-]*code)?[\s:=]+)429\b|'
+    r'请求过多|请求频率.{0,8}(?:限制|超限)|(?:配额|额度).{0,8}(?:不足|耗尽|用尽|超限)', re.I)
+ARCHIVE_EXCLUDES = {'.git', '.trae', '.ariadne', '.claude', '.codex', '.code_flow',
+                    '.dev_sim_data', 'artifacts', 'coverage.out', '.pytest_cache', '__pycache__', 'build', 'dist'}
+
+
+class RunError(Exception):
+    pass
+
+
+class BatchBusy(RunError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise RunError(message)
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+@dataclass
+class ActiveJob:
+    stage: str
+    label: str
+    path: Path
+    started: float
+    step: str = 'prepare'
+    log: Path | None = None
+    child: dict | None = None
+    output_stamp: tuple | None = None
+
+
+class BatchProgress:
+    def __init__(self, stage, batch, total, concurrency, home_pool=None):
+        self.stage = stage
+=== grep timeouts ===
+runner/adapters.py:37:                turn_ended_at=end, status=status, response=response, **extra)
+runner/adapters.py:87:            return dict(session_id=self.session, received_at=received, status=status, turn_ended_at=None,
+runner/adapters.py:124:            return dict(session_id=sid, received_at=received, turn_ended_at=None,
+runner/adapters.py:145:            return dict(session_id=None, received_at=received, turn_ended_at=None,
+runner/adapters.py:151:            return dict(session_id=None, received_at=received, turn_ended_at=None,
+runner/adapters.py:158:            ended = datetime.fromisoformat(terminal['ended_at'])
+runner/postprocess.py:148:                    await asyncio.wait(running.values(), timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+runner/postprocess.py:150:                    await asyncio.sleep(delay)
+runner/process_guard.py:58:    deadline = None
+runner/process_guard.py:93:                deadline = time.monotonic() + TERM_GRACE
+runner/process_guard.py:96:            hard = time.monotonic() >= deadline
+runner/process_guard.py:106:        time.sleep(POLL)
+runner/run.py:118:            await asyncio.sleep(PROGRESS_INTERVAL)
+runner/run.py:422:                await asyncio.sleep(0.1)
+runner/run.py:526:                await asyncio.sleep(delay)
+runner/run.py:668:        require('timeout_seconds' not in mode, 'remove mode timeout_seconds: experiments have no execution deadline')
+runner/run.py:678:            require(not any(arg.split('=', 1)[0] == '--shell-tool-timeout' for arg in args),
+runner/run.py:679:                    'remove --shell-tool-timeout from trae_args: experiments do not set a shell time limit')
+runner/run.py:878:            connection = sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)
+runner/run.py:1036:    observed = [dict(message_order=m['order'], sent_at=None, received_at=None, responded_at=None, turn_ended_at=None) for m in messages]
+runner/run.py:1085:            require(record.get('turn_ended_at') is not None, record.get('reason','turn never reached a terminal result'))
+runner/run.py:1096:                                          snapshot_at=record['turn_ended_at'], archived_at=utc(),
+runner/run.py:1118:                       started_at=started,ended_at=utc(),status='finished' if result.startswith('finished') else 'failed'),
+runner/run.py:1124:        write_json(repeat/'result.json', {'status':result,'errors':errors,'started_at':started,'ended_at':utc(),
+runner/run.py:1127:        write_json(repeat/FINISHED, {'status':result,'ended_at':utc(),'case_id':job.case_id,'mode':job.mode['id'],'repeat':job.repeat})
+runner/run.py:1461:                deadlines = [next_scan, next_pool_refresh]
+runner/run.py:1463:                    deadlines.append(launch_gate.next_check)
+runner/run.py:1464:                delay = max(0, min(deadlines) - loop.time())
+runner/run.py:1466:                    await asyncio.wait(running.values(), timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+runner/run.py:1468:                    await asyncio.sleep(delay)
+runner/run.py:1524:                meta['ended_at'] = utc()
+runner/test_coordination.py:39:                    await asyncio.sleep(0.02)
+runner/test_coordination.py:51:                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.3)'], pass_fds=lease)
+runner/test_coordination.py:60:                child.wait(timeout=2)
+runner/test_cpu_launch.py:16:    def exercise(self, loads, starts=1, on_sleep=None, limit=12, error=None):
+runner/test_cpu_launch.py:21:        checks, sleeps, launched = [], [], []
+runner/test_cpu_launch.py:31:        async def sleep(delay):
+runner/test_cpu_launch.py:32:            sleeps.append(delay)
+runner/test_cpu_launch.py:34:            if on_sleep:
+runner/test_cpu_launch.py:35:                on_sleep(pool, clock)
+runner/test_cpu_launch.py:39:                  patch.object(run.asyncio,'sleep',side_effect=sleep),
+runner/test_cpu_launch.py:50:        return checks, sleeps, launched
+runner/test_cpu_launch.py:72:        checks, sleeps, starts = self.exercise([1,1,1],starts=3)
+runner/test_cpu_launch.py:75:        self.assertTrue(all(delay <= 30 for delay in sleeps))
+runner/test_cpu_launch.py:82:    def test_config_updates_do_not_reset_check_deadline(self):
+runner/test_cpu_launch.py:85:        checks, _, starts = self.exercise([15,15],on_sleep=edit)
+runner/test_cpu_launch.py:90:        checks, _, starts = self.exercise([15],on_sleep=lambda pool,clock:setattr(pool,'max_cpu_load',None))
+runner/test_cpu_launch.py:100:        checks, sleeps, starts = self.exercise([1],error='invalid config',
+runner/test_cpu_launch.py:101:            on_sleep=lambda pool,clock:setattr(pool,'error',None))
+runner/test_cpu_launch.py:102:        self.assertEqual(sleeps,[30])
+runner/test_cpu_launch.py:107:        checks, sleeps, starts = self.exercise([],starts=3,limit=None)
+runner/test_cpu_launch.py:108:        self.assertEqual((checks,sleeps,starts),([],[],[0,0,0]))
+runner/test_cpu_launch.py:149:                await asyncio.sleep(.002)
+runner/test_cpu_launch.py:186:                await asyncio.sleep(.02)
+runner/test_cpu_launch.py:229:                    await asyncio.sleep(.09)
+runner/test_cpu_launch.py:261:                    await asyncio.sleep(.02)
+runner/test_dynamic_runner.py:87:                            'turn_ended_at': run.utc(), 'response': text}
+runner/test_dynamic_runner.py:96:                await asyncio.sleep(0.005)
+runner/test_dynamic_runner.py:136:                await asyncio.sleep(0.04)
+runner/test_dynamic_runner.py:208:                await asyncio.sleep(0.03)

@@ -1,0 +1,120 @@
+# Licensed under a 3-clause BSD style license - see LICENSE.rst
+"""
+Facilities for diffing two FITS files.  Includes objects for diffing entire
+FITS files, individual HDUs, FITS headers, or just FITS data.
+
+Used to implement the fitsdiff program.
+"""
+import fnmatch
+import glob
+import io
+import operator
+import os
+import os.path
+import textwrap
+from collections import defaultdict
+from inspect import signature
+from itertools import islice
+
+import numpy as np
+
+from astropy import __version__
+from astropy.utils.diff import (
+    diff_values,
+    fixed_width_indent,
+    report_diff_values,
+    where_not_allclose,
+)
+from astropy.utils.misc import NOT_OVERWRITING_MSG
+
+from .card import BLANK_CARD, Card
+
+# HDUList is used in one of the doctests
+from .hdu.hdulist import HDUList, fitsopen  # pylint: disable=W0611
+from .hdu.table import _TableLikeHDU
+from .header import Header
+from .util import path_like
+
+__all__ = [
+    "FITSDiff",
+    "HDUDiff",
+    "HeaderDiff",
+    "ImageDataDiff",
+    "RawDataDiff",
+    "TableDataDiff",
+]
+
+# Column attributes of interest for comparison
+_COL_ATTRS = [
+    ("unit", "units"),
+    ("null", "null values"),
+    ("bscale", "bscales"),
+    ("bzero", "bzeros"),
+    ("disp", "display formats"),
+    ("dim", "dimensions"),
+]
+
+
+class _BaseDiff:
+    """
+    Base class for all FITS diff objects.
+
+    When instantiating a FITS diff object, the first two arguments are always
+    the two objects to diff (two FITS files, two FITS headers, etc.).
+    Instantiating a ``_BaseDiff`` also causes the diff itself to be executed.
+    The returned ``_BaseDiff`` instance has a number of attribute that describe
+    the results of the diff operation.
+
+    The most basic attribute, present on all ``_BaseDiff`` instances, is
+    ``.identical`` which is `True` if the two objects being compared are
+    identical according to the diff method for objects of that type.
+    """
+
+    def __init__(self, a, b):
+        """
+        The ``_BaseDiff`` class does not implement a ``_diff`` method and
+        should not be instantiated directly. Instead instantiate the
+        appropriate subclass of ``_BaseDiff`` for the objects being compared
+        (for example, use `HeaderDiff` to compare two `Header` objects.
+        """
+        self.a = a
+        self.b = b
+
+        # For internal use in report output
+        self._fileobj = None
+        self._indent = 0
+
+        self._diff()
+
+    def __bool__(self):
+        """
+        A ``_BaseDiff`` object acts as `True` in a boolean context if the two
+        objects compared are different.  Otherwise it acts as `False`.
+        """
+        return not self.identical
+
+    @classmethod
+    def fromdiff(cls, other, a, b):
+        """
+        Returns a new Diff object of a specific subclass from an existing diff
+        object, passing on the values for any arguments they share in common
+        (such as ignore_keywords).
+
+        For example::
+
+            >>> from astropy.io import fits
+            >>> hdul1, hdul2 = fits.HDUList(), fits.HDUList()
+            >>> headera, headerb = fits.Header(), fits.Header()
+            >>> fd = fits.FITSDiff(hdul1, hdul2, ignore_keywords=['*'])
+            >>> hd = fits.HeaderDiff.fromdiff(fd, headera, headerb)
+            >>> list(hd.ignore_keywords)
+            ['*']
+        """
+        sig = signature(cls.__init__)
+        # The first 3 arguments of any Diff initializer are self, a, and b.
+        kwargs = {}
+        for arg in list(sig.parameters.keys())[3:]:
+            if hasattr(other, arg):
+                kwargs[arg] = getattr(other, arg)
+
+        return cls(a, b, **kwargs)

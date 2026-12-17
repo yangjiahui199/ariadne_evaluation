@@ -1,0 +1,510 @@
+diff --git a/README.md b/README.md
+index 0018dc7..e334e18 100644
+--- a/README.md
++++ b/README.md
+@@ -44,3 +44,102 @@ decoding of the JSON (reading the "type" first, and the rest later).
+ However, it is much simpler to just decode this into a `map[string]interface{}`
+ structure, read the "type" key, then use something like this library
+ to decode it into the proper structure.
++
++## Struct to Map
++
++When decoding a struct into a map, a non-nil pointer to a struct whose type
++carries configuration tags is recursively converted into a map keyed by the
++inner tags, instead of being stored as the raw pointer.
++
++```go
++type Inner struct {
++    Key string `mapstructure:"key"`
++}
++
++type Outer struct {
++    Sub *Inner `mapstructure:"sub"`
++}
++
++input := Outer{Sub: &Inner{Key: "value"}}
++
++var result map[string]interface{}
++Decode(input, &result)
++// result == map[string]interface{}{
++//     "sub": map[string]interface{}{"key": "value"},
++// }
++```
++
++Only a non-nil pointer whose struct type actually carries a tag for the
++configured tag name is dereferenced and expanded. Everything else keeps its
++original value:
++
++- A nil pointer is stored as a nil value and is never dereferenced, so
++  decoding does not panic.
++- A pointer to a leaf struct without configuration tags (for example a struct
++  whose fields are all untagged) is stored as the original pointer and is not
++  expanded.
++- Leaf value pointers such as `*time.Time` or `*int` are stored as the
++  original pointer and are never dereferenced or expanded.
++
++```go
++type Leaf struct {
++    Value string // untagged, so *Leaf is not expanded
++}
++
++type Inner struct {
++    Key string `mapstructure:"key"`
++}
++
++type Boundary struct {
++    Tagged *Inner     `mapstructure:"tagged"`
++    Leaf   *Leaf      `mapstructure:"leaf"`
++    At     *time.Time `mapstructure:"at"`
++    Nil    *Inner     `mapstructure:"nil"`
++}
++
++at := time.Now()
++input := Boundary{
++    Tagged: &Inner{Key: "value"},
++    Leaf:   &Leaf{Value: "untagged"},
++    At:     &at,
++}
++
++var result map[string]interface{}
++Decode(input, &result)
++// result == map[string]interface{}{
++//     "tagged": map[string]interface{}{"key": "value"},
++//     "leaf":   &Leaf{Value: "untagged"},
++//     "at":     &at,
++//     "nil":    (*Inner)(nil),
++// }
++```
++
++This conversion also applies inside embedded containers flattened with the
++`,squash` tag: a non-nil tagged struct pointer within a squashed container is
++still recursively converted to a map keyed by its inner tags.
++
++```go
++type Leaf struct {
++    Value string `mapstructure:"value"`
++}
++
++type Container struct {
++    Tagged *Leaf `mapstructure:"tagged"`
++}
++
++type Outer struct {
++    Container `mapstructure:",squash"`
++}
++
++input := Outer{Container: Container{Tagged: &Leaf{Value: "value"}}}
++
++var result map[string]interface{}
++Decode(input, &result)
++// result == map[string]interface{}{
++//     "tagged": map[string]interface{}{"value": "value"},
++// }
++```
++
++The tag used to determine these keys is configurable via
++`DecoderConfig.TagName` (falling back to the default `mapstructure` when left
++unset), so the same behavior works with custom tags such as `json`.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..438831f 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -940,6 +940,15 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// A non-nil pointer to a struct whose type carries configuration
++		// tags is recursively converted into a map keyed by the inner tags,
++		// so dereference it before the switch below. Nil pointers and
++		// pointers to untagged structs keep their original value.
++		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
++			d.structHasConfigTags(v.Type().Elem()) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+@@ -988,6 +997,23 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// structHasConfigTags reports whether the struct type t has at least one
++// exported field carrying a non-empty tag for the configured tag name. It is
++// used to decide whether a non-nil pointer to a struct should be recursively
++// converted into a map when decoding a struct into a map.
++func (d *Decoder) structHasConfigTags(t reflect.Type) bool {
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(d.config.TagName) != "" {
++			return true
++		}
++	}
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..4ecf5bf 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ type Basic struct {
+@@ -110,6 +111,67 @@ type NestedPointer struct {
+ 	Vbar *Basic
+ }
+ 
++type TaggedMapPointer struct {
++	Sub *TaggedMapInner `mapstructure:"sub"`
++}
++
++type TaggedMapInner struct {
++	Key  string         `mapstructure:"key"`
++	Deep *TaggedMapLeaf `mapstructure:"deep"`
++}
++
++type TaggedMapLeaf struct {
++	Value string `mapstructure:"value"`
++}
++
++type SquashedTaggedPointer struct {
++	Tagged *TaggedMapLeaf `mapstructure:"tagged"`
++}
++
++type SquashedTaggedPointerOuter struct {
++	SquashedTaggedPointer `mapstructure:",squash"`
++}
++
++type SquashedTaggedPointerOuterPtr struct {
++	*SquashedTaggedPointer `mapstructure:",squash"`
++}
++
++type JSONTaggedLeaf struct {
++	Value string `json:"value"`
++}
++
++type JSONTaggedOuter struct {
++	Sub *JSONTaggedLeaf `json:"sub"`
++}
++
++type TimePointerHolder struct {
++	T *time.Time `mapstructure:"t"`
++}
++
++type ScalarPointerHolder struct {
++	P *int `mapstructure:"p"`
++}
++
++type NilPointerHolder struct {
++	Tagged *TaggedMapLeaf `mapstructure:"tagged"`
++	Scalar *int           `mapstructure:"scalar"`
++	Time   *time.Time     `mapstructure:"time"`
++}
++
++type CombinedJSONInner struct {
++	Key string `json:"key"`
++}
++
++type CombinedJSONSquash struct {
++	Tagged *CombinedJSONInner `json:"tagged"`
++}
++
++type CombinedJSONOuter struct {
++	CombinedJSONSquash `json:",squash"`
++	Time               *time.Time `json:"time"`
++	Count              *int       `json:"count"`
++}
++
+ type NilInterface struct {
+ 	W io.Writer
+ }
+@@ -706,6 +768,278 @@ func TestDecode_EmbeddedPointerSquash_FromStructToMap(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_TaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedMapPointer{
++		Sub: &TaggedMapInner{
++			Key:  "key-value",
++			Deep: &TaggedMapLeaf{Value: "leaf-value"},
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"sub": map[string]interface{}{
++			"key": "key-value",
++			"deep": map[string]interface{}{
++				"value": "leaf-value",
++			},
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_TaggedStructPointerNil_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedMapPointer{}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"sub": (*TaggedMapInner)(nil),
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_UntaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	inner := &Basic{Vstring: "foo"}
++	input := NestedPointer{Vfoo: "bar", Vbar: inner}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"Vfoo": "bar",
++		"Vbar": inner,
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_SquashedTaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := SquashedTaggedPointerOuter{
++		SquashedTaggedPointer: SquashedTaggedPointer{
++			Tagged: &TaggedMapLeaf{Value: "leaf-value"},
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"tagged": map[string]interface{}{
++			"value": "leaf-value",
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_SquashedTaggedStructPointerPtr_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := SquashedTaggedPointerOuterPtr{
++		SquashedTaggedPointer: &SquashedTaggedPointer{
++			Tagged: &TaggedMapLeaf{Value: "leaf-value"},
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"tagged": map[string]interface{}{
++			"value": "leaf-value",
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_CustomTagName_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := JSONTaggedOuter{
++		Sub: &JSONTaggedLeaf{Value: "leaf-value"},
++	}
++
++	var result map[string]interface{}
++	config := &DecoderConfig{
++		TagName: "json",
++		Result:  &result,
++	}
++	decoder, err := NewDecoder(config)
++	if err != nil {
++		t.Fatalf("err: %s", err)
++	}
++
++	err = decoder.Decode(input)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"sub": map[string]interface{}{
++			"value": "leaf-value",
++		},
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_TimePointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	ts := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
++	input := TimePointerHolder{T: &ts}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"t": &ts,
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_ScalarPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	n := 42
++	input := ScalarPointerHolder{P: &n}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"p": &n,
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_NilPointerHolder_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := NilPointerHolder{}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"tagged": (*TaggedMapLeaf)(nil),
++		"scalar": (*int)(nil),
++		"time":   (*time.Time)(nil),
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_TaggedPointerReverseDecoding(t *testing.T) {
++	t.Parallel()
++
++	input := map[string]interface{}{
++		"sub": map[string]interface{}{
++			"key": "key-value",
++		},
++	}
++
++	var result TaggedMapPointer
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if result.Sub == nil || result.Sub.Key != "key-value" {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
++func TestDecode_CombinedSquashCustomTagAndLeafPointers_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	ts := time.Date(2021, 2, 3, 4, 5, 6, 0, time.UTC)
++	n := 7
++	input := CombinedJSONOuter{
++		CombinedJSONSquash: CombinedJSONSquash{
++			Tagged: &CombinedJSONInner{Key: "key-value"},
++		},
++		Time:  &ts,
++		Count: &n,
++	}
++
++	var result map[string]interface{}
++	config := &DecoderConfig{
++		TagName: "json",
++		Result:  &result,
++	}
++	decoder, err := NewDecoder(config)
++	if err != nil {
++		t.Fatalf("err: %s", err)
++	}
++
++	err = decoder.Decode(input)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	expected := map[string]interface{}{
++		"tagged": map[string]interface{}{
++			"key": "key-value",
++		},
++		"time":  &ts,
++		"count": &n,
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Fatalf("bad: %#v", result)
++	}
++}
++
+ func TestDecode_EmbeddedPointerSquash_FromMapToStruct(t *testing.T) {
+ 	t.Parallel()
+ 

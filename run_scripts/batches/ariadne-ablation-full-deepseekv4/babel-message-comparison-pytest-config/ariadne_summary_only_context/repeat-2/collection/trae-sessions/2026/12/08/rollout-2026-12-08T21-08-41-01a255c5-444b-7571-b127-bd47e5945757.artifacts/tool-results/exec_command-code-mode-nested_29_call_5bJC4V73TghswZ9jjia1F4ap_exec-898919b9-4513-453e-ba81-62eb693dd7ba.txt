@@ -1,0 +1,571 @@
+                records[key] = record
+    return {'version': VERSION, 'records': list(records.values()), 'limitations': limitations}
+
+
+def _assign(record, field, value, path, line):
+    if value is None:
+        return
+    old = record.get(field)
+    if old is not None and old != value:
+        record['conflicts'].append(f'conflicting {field}: {old!r} / {value!r} at {path}:{line}')
+    else:
+        record[field] = value
+    source = {'path': path, 'line': line}
+    refs = record['evidence'].setdefault(field, [])
+    if source not in refs:
+        refs.append(source)
+
+
+def _associated(attempt, records):
+    ids = set(re.findall(r'call_[A-Za-z0-9_]+', attempt['attempt_id']))
+    refs = []
+    for evidence in attempt.get('evidence', []):
+        if evidence.get('origin') != 'run':
+            continue
+        locator = evidence.get('locator') or ''
+        ids.update(re.findall(r'call_[A-Za-z0-9_]+', locator + ' ' + (evidence.get('note') or '')))
+        lines = set(int(n) for n in re.findall(r'\bL(\d+)', locator))
+        for match in re.finditer(r'lines?\s+([0-9,; /-]+)', locator):
+            lines.update(int(n) for n in re.findall(r'\d+', match[1]))
+        refs.append((evidence['path'], lines))
+    explicit = attempt.get('parameters', {}).get('tool_event_ref')
+    if explicit is not None:
+        if not isinstance(explicit, dict) or not all(explicit.get(k) for k in ('session_id', 'turn_id', 'call_id')):
+            raise ValueError(f"{attempt['attempt_id']}: invalid parameters.tool_event_ref")
+        found = [r for r in records if all(r[k] == explicit[k] for k in ('session_id', 'turn_id', 'call_id'))]
+        if len(found) != 1:
+            raise ValueError(f"{attempt['attempt_id']}: tool_event_ref does not resolve uniquely")
+        sources = [s for values in found[0]['evidence'].values() for s in values]
+        if not any(p == s['path'] and (s['line'] in ns or found[0]['call_id'] in ids)
+                   for p, ns in refs for s in sources):
+            raise ValueError(f"{attempt['attempt_id']}: tool_event_ref needs original event evidence")
+        return found, explicit.get('scope')
+    found, exact_lines = [], []
+    for record in records:
+        stage = attempt['stage']
+        if stage not in record['stage_hints']:
+            continue
+        sources = [s for values in record['evidence'].values() for s in values]
+        matching_file = any(p == s['path'] for p, _ in refs for s in sources)
+        matching_line = any(p == s['path'] and s['line'] in ns for p, ns in refs for s in sources)
+        if matching_line:
+            exact_lines.append(record)
+        elif matching_file and record['call_id'] in ids:
+            found.append(record)
+    return exact_lines or found, None
+
+
+def validate_attempt_timing(report, event_index):
+    """Reject omitted direct-command facts; never fill fields or award scores."""
+    records = event_index['records']
+    cutoff = _instant(report['run']['ended_at'])
+    opened = _instant(report['run']['started_at'])
+    for attempt in report['stage_attempts']:
+        if attempt.get('task_id') is not None:
+            continue
+        matches, scope = _associated(attempt, records)
+        if scope not in {None, 'stage_command', 'command_container', 'action_sequence'}:
+            raise ValueError(f"{attempt['attempt_id']}: invalid tool_event_ref scope")
+        if scope == 'action_sequence':
+            if attempt['stage'] not in {'requirement_analysis', 'implementation', 'ci.rule_check'}:
+                raise ValueError(f"{attempt['attempt_id']}: command stage cannot evade timing with action_sequence")
+            continue
+        if len(matches) != 1:
+            continue
+        record = matches[0]
+        if scope == 'command_container':
+            if record['scope_hint'] == 'stage_command':
+                raise ValueError(f"{attempt['attempt_id']}: direct stage command is not a mixed command_container")
+            continue
+        if scope is None and record['scope_hint'] != 'stage_command':
+            continue
+        if scope == 'stage_command' and record['scope_hint'] != 'stage_command':
+            raise ValueError(f"{attempt['attempt_id']}: mixed/complex command cannot supply exact stage timing")
+        standard_stages = {'ci.unit_test', 'ci.compile', 'ci.functional_test', 'ci.rule_check'}
+        if scope == 'stage_command' and attempt['stage'] in standard_stages and attempt['stage'] not in record['stage_hints'] and not (
+                attempt['stage'] == 'ci.functional_test' and 'ci.unit_test' in record['stage_hints']):
+            raise ValueError(f"{attempt['attempt_id']}: referenced command does not match stage {attempt['stage']}")
+        if record['conflicts']:
+            if any(attempt.get(f) is not None for f in ('started_at', 'finished_at')):
+                raise ValueError(f"{attempt['attempt_id']}: conflicting original command timing: {record['conflicts']}")
+            continue
+        for field in ('submitted_at', 'started_at', 'finished_at', 'result_observed_at'):
+            expected = record[field]
+            if expected is None:
+                continue
+            time = _instant(expected)
+            actual = attempt.get(field)
+            if opened is None or cutoff is None or not opened <= time <= cutoff:
+                if actual is not None and _instant(actual) != time:
+                    raise ValueError(f"{attempt['attempt_id']}: {field} contradicts an original event outside run bounds")
+                if cutoff is not None and time > cutoff and field in {'finished_at', 'result_observed_at'} and attempt['status'] == 'passed':
+                    raise ValueError(f"{attempt['attempt_id']}: command completed/was observed after run cutoff")
+                continue
+            evidence = record['evidence'][field][0]
+            if actual is None or _instant(actual) != time:
+                raise ValueError(
+                    f"{attempt['attempt_id']}: {field} {actual!r} does not match original command "
+                    f"{expected}; {evidence['path']}:{evidence['line']} (call_id={record['call_id']}). "
+                    'Use the archived event after checking stage/candidate association; do not change business status.')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:2:"""Repair archived collections from existing evidence; never rerun a benchmark.
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:7:in the audit directory. Raw execution evidence and case snapshots are immutable.
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:24:from run_scripts.collector.facts import calculated_summary, evidence_rows, instant, locator_lines, validate_facts
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:25:from run_scripts.collector.tool_events import VERSION, _associated, build_tool_event_index, logic_signature
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:32:REPAIR_VERSION = 'archived-evidence-repair.v1'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:39:def add_evidence(row, references):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:41:        if reference not in row['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:42:            row['evidence'].append(reference)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:59:    raw = indexed(json.loads((root/'evidences/messages.json').read_text()), 'message_order')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:65:        path = Path(f'evidences/commands/turn-{order:02d}.stdout')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:98:        add_evidence(message, [ref(str(path), f'$.result.outputs[{i}].created_at',
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:131:            add_evidence(attempt, [ref(e['path'], f'L{e["line"]}; call_id={record["call_id"]}',
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:133:                                   for e in record['evidence'].get(field, [])])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:137:                attempt['parameters']['tool_event_ref'] = {k: record[k] for k in ('session_id', 'turn_id', 'call_id')}
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:138:                attempt['parameters']['tool_event_ref']['scope'] = 'stage_command'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:171:            for evidence in attempt['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:172:                if not evidence['path'].endswith('.jsonl'):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:174:                match = re.fullmatch(r'(?:line |L)(\d+)', evidence['locator'] or '')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:177:                event = json.loads((root/evidence['path']).read_text().splitlines()[int(match[1])-1])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:185:                        proof.append(evidence)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:204:        add_evidence(attempt, deployment['evidence'])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:223:        add_evidence(attempt, recovery['first_creation']['evidence'])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:229:    for evidence in evidence_rows(report):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:230:        path = root/evidence['path']
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:231:        old_locator = evidence['locator']
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:250:        evidence['locator'] = locator
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:253:            evidence['note'] += ' 原行号越界，本次改为该原文件的实际全文范围；原定位保留于修复审计，不新增验收结论。'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:259:    foreign = root/'evidences/dev-flow/ci-tests/logs/compile_create.json'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:263:    source = source_run/'evidences/dev-flow/ci-tests/attempts/compile-candidate-create.json'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:266:    ci_path = 'evidences/trae/sessions/2026/11/28/rollout-2026-11-28T02-38-22-01a21e4d-2619-7fc1-82ed-bf201ed0d2f4.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:267:    source_path = 'evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-42-19-01a21e87-b30b-76d0-af94-977ec5b6913c.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:290:        add_evidence(delivery, [ref(proof_path, '$', '跨运行污染来源已由双方原始事件和相同响应查明；484 个本地调用完整配对。外部任务不计本轮提交或成功。', 'collector')])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:291:        for e in delivery['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:333:            stage_evidence = [e for aid in (eligible or stage['attempt_ids']) for e in attempts[aid]['evidence']]
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:351:                if stage_evidence:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:352:                    dimension['evidence'] = stage_evidence
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:356:            if stage_evidence:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:357:                stage['evidence'] = stage_evidence
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:366:                rule['evidence'] = [e for node in relevant for e in node['evidence']] + rule['evidence']
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:400:    manifest = obj(root/'evidences/collect-input.json')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:406:    event_index = build_tool_event_index(manifest, root)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:427:    messages = indexed(json.loads((root/'evidences/messages.json').read_text()), 'message_order')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:434:    from run_scripts.evaluator.evaluate import check_score_evidence
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:435:    check_score_evidence(result, Job(root, report['run']['case_id'], report['run']['mode'], report['run']['repeat']))
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:441:                        original_evidence_signature=tree_signature(root/'evidences'),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:453:                      tool_events_version=VERSION, collector_logic_signature=logic_signature(job.mode),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:454:                      tool_events_sha256=file_signature(root/'collection/tool-events.json'),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:470:                entry.update(tool_events_file=str(root/'collection/tool-events.json'), tool_events_version=VERSION,
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:479:def finalize_score_evidence(root, audit_root, apply=False):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:480:    from run_scripts.evaluator.evaluate import check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:491:    check_score_evidence(result, job)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:502:        audit.setdefault('score_evidence_changes', []).extend(delta(before, result))
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:515:    parser.add_argument('--score-evidence-only', action='store_true', help='validate score references and refresh scorer provenance after collection repair')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:527:            repair = finalize_score_evidence if args.score_evidence_only else repair_one
+/data00/dev_sim_benchmark/run_scripts/collector/repair_archived.py:538:    summary_name = 'score-evidence-summary.json' if args.score_evidence_only else 'summary.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_ariadne_order.py:20:                  status='passed', started_at=None, finished_at=None, evidence=[dict(path='raw', origin='run')])
+/data00/dev_sim_benchmark/run_scripts/collector/test_ariadne_order.py:26:                    result_available_at=stamp(52), artifact_id='artifact', task_ids=['ab-task'], evidence=[dict(path='root-events', origin='run')]),
+/data00/dev_sim_benchmark/run_scripts/collector/test_ariadne_order.py:28:                         result_available_at=stamp(11), artifact_id='artifact', task_ids=[], evidence=[])])
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:145:    archive = root/'evidences/trae/sessions'
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:151:    index = root/'evidences/trae/session-index.json'
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:155:                path = root/'evidences'/row['path']
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:165:def build_tool_event_index(manifest, run_dir):
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:196:                                'stage_hints': [], 'evidence': {}, 'conflicts': [], 'observations': [],
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:261:                    for source in record['evidence'].get(field, []):
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:278:    refs = record['evidence'].setdefault(field, [])
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:286:    for evidence in attempt.get('evidence', []):
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:287:        if evidence.get('origin') != 'run':
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:289:        locator = evidence.get('locator') or ''
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:290:        ids.update(re.findall(r'call_[A-Za-z0-9_]+', locator + ' ' + (evidence.get('note') or '')))
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:294:        refs.append((evidence['path'], lines))
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:295:    explicit = attempt.get('parameters', {}).get('tool_event_ref')
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:298:            raise ValueError(f"{attempt['attempt_id']}: invalid parameters.tool_event_ref")
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:301:            raise ValueError(f"{attempt['attempt_id']}: tool_event_ref does not resolve uniquely")
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:302:        sources = [s for values in found[0]['evidence'].values() for s in values]
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:305:            raise ValueError(f"{attempt['attempt_id']}: tool_event_ref needs original event evidence")
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:312:        sources = [s for values in record['evidence'].values() for s in values]
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:322:def validate_attempt_timing(report, event_index):
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:332:            raise ValueError(f"{attempt['attempt_id']}: invalid tool_event_ref scope")
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:368:            evidence = record['evidence'][field][0]
+/data00/dev_sim_benchmark/run_scripts/collector/tool_events.py:372:                    f"{expected}; {evidence['path']}:{evidence['line']} (call_id={record['call_id']}). "
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:9:from run_scripts.collector.facts import evidence_rows, instant
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:10:from run_scripts.collector.tool_events import _turn
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:85:                                     evidence=[ref(source['path'], line, '底层会话终态通知，独立于业务通过')]))
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:91:                                         evidence=[ref(source['path'], line, '原始工具回执；委派回执不自动证明阶段完成')]))
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:100:                        evidence=[ref(source['path'], line, '实际工具提交与参数')])
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:114:                                        may_submit_tasks=background_can_submit(command), evidence=item['evidence']))
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:131:                                    field=field, declaration=content[field], evidence=item['evidence'],
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:160:    index = obj(root/'evidences/trae/session-index.json')
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:162:    messages = {m['message_order']: m for m in json.loads((root/'evidences/messages.json').read_text())}
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:163:    for path in sorted((root/'evidences/commands').glob('turn-*.stdout')):
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:190:            evidence=[dict(path=str(path.relative_to(root)), locator=f'L1-L{len(rows)}', origin='run',
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:206:    if collected['run']['mode'] != 'traex_skill' or not any(e['path'] == TRACE_PATH for e in evidence_rows(collected)):
+/data00/dev_sim_benchmark/run_scripts/collector/skill_execution.py:212:        require(value == build_execution(obj(root/'evidences/collect-input.json'), root), 'skill execution differs from raw evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:1:"""Verify original command timing, provenance and incomplete evidence."""
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:11:from run_scripts.collector import tool_events as events
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:40:    p = root/'evidences/trae/sessions'/name
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:55:        return events.build_tool_event_index(self.manifest, self.root)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:62:            'evidence': [{'origin': 'run', 'path': self.path, 'locator': 'lines 2, 4; call_id=call_test', 'note': ''}],
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:71:        self.assertEqual(record['evidence']['finished_at'], [{'path': self.path, 'line': 3}])
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:72:        events.validate_attempt_timing(self.report(), index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:81:                    events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:92:        report['stage_attempts'][0]['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:94:        events.validate_attempt_timing(report, index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:101:            events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:106:        attempt['evidence'] = []
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:107:        attempt['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:109:        with self.assertRaisesRegex(ValueError, 'needs original event evidence'):
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:110:            events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:116:        attempt['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:118:        events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:143:        self.assertEqual(len(index['records'][0]['evidence']['finished_at']), 2)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:153:            events.validate_attempt_timing(report, index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:161:        events.validate_attempt_timing(report, index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:162:        report['stage_attempts'][0]['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:165:            events.validate_attempt_timing(report, index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:183:            events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:186:            events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:191:            report['stage_attempts'][0]['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:194:                events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:197:        report['stage_attempts'][0]['parameters']['tool_event_ref'] = {
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:200:            events.validate_attempt_timing(report, self.index())
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:208:            events.validate_attempt_timing(self.report(), index)
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:217:    def test_all_modes_have_guidance_and_prompt_changes_invalidate_signature(self):
+/data00/dev_sim_benchmark/run_scripts/collector/test_tool_events.py:221:            self.assertIn('tool_events_file', text)
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:7:from run_scripts.collector.tool_events import _instant as instant
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:11:def evidence_rows(value):
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:17:                yield from evidence_rows(child)
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:20:            yield from evidence_rows(child)
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:35:def validate_evidence(value, repeat):
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:39:    for ref in evidence_rows(value):
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:41:        require(path.is_relative_to(repeat) and path.exists(), f'invalid evidence path: {ref["path"]}')
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:44:                    f'independent evidence must be a file produced under verification: {path}')
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:47:                    f'non-runtime evidence marked as runtime: {path}')
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:49:        require(isinstance(locator, str) and locator.strip(), f'evidence needs an explicit locator: {ref["path"]}')
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:57:                    f'evidence line outside file: {ref["path"]}: {locator}')
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:108:def validate_facts(report):
+/data00/dev_sim_benchmark/run_scripts/collector/facts.py:115:            require(check['evidence'] and check['source_snapshot'], 'known requirement needs candidate evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:1:"""Shared postprocessing modes and ablation evidence checks.
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:30:    paths = [repeat/'result.json', repeat/'evidences/collect-input.json', repeat/'evidences/messages.json']
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:44:    path = repeat/'evidences/collect-input.json'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:73:        policy = repeat/'evidences/ablation.json'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:75:        policy = repeat/'evidences/dispatch-policy.json'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:93:    # Recheck raw evidence for abnormal exits. Older invocation records marked
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:134:    original = json.loads(contained(repeat, 'evidences/messages.json').read_text(encoding='utf-8'))
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:136:    invocations = repeat/'evidences/cli-invocations.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:157:        stdout_path = f'evidences/commands/turn-{order:02d}.stdout'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:194:def validate_completion_mode(report, repeat):
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:201:    path = repeat/'evidences/cli-invocations.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:204:        path = repeat/'evidences/runtime-starts.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:206:        return  # Missing proof remains unknown under the case's evidence rules.
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:217:                'ablation CLI evidence does not match an accepted start/submit')
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:225:                        'incomplete CLI evidence cannot prove Completion coverage or inapplicability')
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:230:                    and row.get('mode') == mode for row in rows), 'ablation startup evidence does not match collected run')
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:232:                'invalid Objective/Completion startup evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/run_support.py:234:    require(len(settings) == 1, 'inconsistent Objective/Completion startup evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/test_skill_order.py:1:"""Check that order success and duration evidence remain independent."""
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:1:"""Test the shared mode registry and ablation evidence rules."""
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:21:        (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:26:        (repeat/'evidences/collect-input.json').write_text(json.dumps({'run': run}))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:27:        (repeat/'evidences/messages.json').write_text('[]')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:41:                (job.root/'evidences/collect-input.json').write_text(json.dumps({'run': {**run, field: value}}))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:54:        (job.root/'evidences/messages.json').unlink()
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:57:    def test_result_changes_invalidate_only_fallback_execution_signatures(self):
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:78:        repeat = self.root/'original'; (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:79:        (repeat/'evidences/cli-invocations.jsonl').write_text('not an ablation record')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:81:        support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:85:        (repeat/'evidences/commands').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:89:                   stdout_path='evidences/commands/turn-01.stdout', accepted=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:94:        installation = repeat/'evidences/ablation.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:111:        (repeat/'evidences/commands').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:115:        installation = repeat/'evidences/ablation.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:123:        (repeat/'evidences/messages.json').write_text(json.dumps(original))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:124:        row = {'command':'submit','mode':mode,'stdout_path':'evidences/commands/turn-01.stdout',
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:127:        (repeat/'evidences/cli-invocations.jsonl').write_text(json.dumps(row)+'\n')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:132:        self.assertIsNone(json.loads((repeat/'evidences/messages.json').read_text())[0]['turn_ended_at'])
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:151:                (repeat/'evidences/cli-invocations.jsonl').write_text(json.dumps(changed_row)+'\n')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:152:                (repeat/'evidences/messages.json').write_text(json.dumps(changed_messages))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:156:        (repeat/'evidences/cli-invocations.jsonl').write_text(json.dumps(row)+'\n')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:157:        (repeat/'evidences/messages.json').write_text(json.dumps(original))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:161:        # New effectiveness runs opt in independently of ablation evidence.
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:163:        policy = repeat/'evidences/dispatch-policy.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:166:        (repeat/'evidences/cli-invocations.jsonl').write_text(json.dumps(row)+'\n')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:188:        (repeat/'evidences/messages.json').write_text(json.dumps(original))
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:194:    def test_extra_evidence_changes_all_input_signatures(self):
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:196:        repeat = self.root/'repeat'; (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:201:        (repeat/'evidences/ablation.json').write_text('{}')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:206:        repeat = self.root/'direct'; (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:209:        path = repeat/'evidences/cli-invocations.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:214:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:216:        support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:220:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:225:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:230:        with self.assertRaisesRegex(support.RunError, 'incomplete CLI evidence'):
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:231:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:233:        support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:237:        repeat = self.root/'old'; (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:238:        output = repeat/'evidences/submit.stdout'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:240:                   accepted=False, stdout_path='evidences/submit.stdout')
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:256:    def test_completion_diagnostic_uses_actual_startup_evidence(self):
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:257:        repeat = self.root/'repeat'; (repeat/'evidences').mkdir(parents=True)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:260:        support.validate_completion_mode(report, repeat)  # Missing trace cannot prove disabled.
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:261:        path = repeat/'evidences/runtime-starts.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:265:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:267:        support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:271:            support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/test_run_support.py:273:        support.validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:2:"""Collect and validate evidence for archived repeats in a benchmark batch."""
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:28:    ABLATION_MODES, MODES, execution_manifest, execution_ready, validate_completion_mode,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:31:from run_scripts.collector.tool_events import (
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:32:    VERSION as TOOL_EVENTS_VERSION, build_tool_event_index, guidance, logic_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:33:    validate_attempt_timing,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:35:from run_scripts.collector.facts import validate_facts, validate_evidence as validate_source_evidence
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:134:    evidence = folder(repeat/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:148:            contained(repeat, row['path'])  # Runner emits repeat-relative evidence locations.
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:149:    messages_file = file(evidence/'messages.json')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:157:    tool_events = collection/'tool-events.json'
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:158:    write_json(tool_events, build_tool_event_index(report_input, repeat))
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:171:    report_input.update(tool_events_file=str(tool_events), tool_events_version=TOOL_EVENTS_VERSION,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:175:    ablation_instructions = '''先核验 evidences/ablation.json、commands.jsonl 和 cli-invocations.jsonl。
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:192:- 原始工具事件索引（导航，证据仍回指原始归档）：{tool_events}
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:261:    validate_facts(report)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:262:    validate_operational_facts(report, criteria, attempts, deliveries)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:263:    validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:264:    validate_evidence(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:266:    if list((repeat/'evidences/ariadne/sessions').glob('*/session.json')):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:267:        require(all(any(e['path'] == TRACE_PATH for e in row['evidence']) for row in report['deliveries']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:268:                'each delivery needs archived outer Ariadne execution evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:274:        if obj(repeat/'evidences/collect-input.json').get('sessions'):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:275:            require(all(any(e['path'] == SKILL_TRACE for e in row['evidence']) for row in report['deliveries']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:276:                    'each skill delivery needs original execution/coverage evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:279:        validate_attempt_timing(report, event_index)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:282:def validate_operational_facts(report, criteria, attempts, deliveries):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:299:            require(interceptions['evidence'], 'Completion coverage needs supporting evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:309:            require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:310:                    f'{eid}: Completion interception needs runtime evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:320:            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:321:                    'environment recovery needs runtime evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:323:        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:347:def validate_evidence(value, repeat):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:348:    validate_source_evidence(value, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:447:                or marker.get('tool_events_version') != TOOL_EVENTS_VERSION
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:449:                or marker.get('tool_events_sha256') != file_signature(collection/'tool-events.json')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:456:            original = obj(file(job.root/'evidences/collect-input.json'))['run']
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:497:        progress_step('prepare collection input', job.root/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:564:                                tool_events_version=TOOL_EVENTS_VERSION, collector_logic_signature=collector_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:565:                                tool_events_sha256=file_signature(collection/'tool-events.json'),
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:16:from run_scripts.evaluator.evaluate import already_scored, check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:40:        require({k: v for k, v in old.items() if k not in {'evidence', 'activity_coverage'}} ==
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:41:                {k: v for k, v in new.items() if k not in {'evidence', 'activity_coverage'}},
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:45:    require(tree_signature(root/'evidences') == audit['original_evidence_signature'], 'raw archive changed')
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:50:        require(outer is not None, 'outer evidence not referenced')
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:55:        events = [json.loads(line) for line in (root/outer['evidence'][0]['path']).read_text().splitlines()]
+/data00/dev_sim_benchmark/run_scripts/collector/review_ariadne_order.py:90:    check_score_evidence(score, job)
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:191:            candidate = job/'evidences/fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:192:            repair = job/'evidences/repair-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:193:            report_line = "report = evidence/'fake-response.json'"
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:194:            replacement = "report = evidence/('repair-response.json' if model == 'two' else 'fake-response.json')"
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:203:            candidate = job/'evidences/fake-score.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:204:            repair = job/'evidences/repair-score.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:205:            report_line = "score = evidence/'fake-score.json'"
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:206:            replacement = "score = evidence/('repair-score.json' if model == 'two' else 'fake-score.json')"
+/data00/dev_sim_benchmark/run_scripts/collector/test_model_rotation.py:222:        immutable = {str(p):p.read_bytes() for folder in ('case_snapshot','evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:2:"""Collect and validate evidence for archived repeats in a benchmark batch."""
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:28:    ABLATION_MODES, MODES, execution_manifest, execution_ready, validate_completion_mode,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:31:from run_scripts.collector.tool_events import (
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:32:    VERSION as TOOL_EVENTS_VERSION, build_tool_event_index, guidance, logic_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:33:    validate_attempt_timing,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:35:from run_scripts.collector.facts import validate_facts, validate_evidence as validate_source_evidence
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:134:    evidence = folder(repeat/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:148:            contained(repeat, row['path'])  # Runner emits repeat-relative evidence locations.
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:149:    messages_file = file(evidence/'messages.json')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:157:    tool_events = collection/'tool-events.json'
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:158:    write_json(tool_events, build_tool_event_index(report_input, repeat))
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:171:    report_input.update(tool_events_file=str(tool_events), tool_events_version=TOOL_EVENTS_VERSION,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:175:    ablation_instructions = '''先核验 evidences/ablation.json、commands.jsonl 和 cli-invocations.jsonl。
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:192:- 原始工具事件索引（导航，证据仍回指原始归档）：{tool_events}
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:261:    validate_facts(report)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:262:    validate_operational_facts(report, criteria, attempts, deliveries)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:263:    validate_completion_mode(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:264:    validate_evidence(report, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:266:    if list((repeat/'evidences/ariadne/sessions').glob('*/session.json')):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:267:        require(all(any(e['path'] == TRACE_PATH for e in row['evidence']) for row in report['deliveries']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:268:                'each delivery needs archived outer Ariadne execution evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:274:        if obj(repeat/'evidences/collect-input.json').get('sessions'):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:275:            require(all(any(e['path'] == SKILL_TRACE for e in row['evidence']) for row in report['deliveries']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:276:                    'each skill delivery needs original execution/coverage evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:279:        validate_attempt_timing(report, event_index)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:282:def validate_operational_facts(report, criteria, attempts, deliveries):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:299:            require(interceptions['evidence'], 'Completion coverage needs supporting evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:309:            require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:310:                    f'{eid}: Completion interception needs runtime evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:320:            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:321:                    'environment recovery needs runtime evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:323:        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:347:def validate_evidence(value, repeat):
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:348:    validate_source_evidence(value, repeat)
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:447:                or marker.get('tool_events_version') != TOOL_EVENTS_VERSION
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:449:                or marker.get('tool_events_sha256') != file_signature(collection/'tool-events.json')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:456:            original = obj(file(job.root/'evidences/collect-input.json'))['run']
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:497:        progress_step('prepare collection input', job.root/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:564:                                tool_events_version=TOOL_EVENTS_VERSION, collector_logic_signature=collector_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/collect.py:565:                                tool_events_sha256=file_signature(collection/'tool-events.json'),
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:17:from run_scripts.evaluator.evaluate import already_scored, check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:30:    require(tree_signature(root/'evidences') == audit['original_evidence_signature'], 'raw evidence changed')
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:46:                    'recovered local result has no original execution success evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:61:        require({k: v for k, v in old.items() if k not in {'evidence', 'activity_coverage'}} ==
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:62:                {k: v for k, v in new.items() if k not in {'evidence', 'activity_coverage'}}, 'delivery boundaries or snapshots changed')
+/data00/dev_sim_benchmark/run_scripts/collector/review_skill_order.py:85:    check_score_evidence(score, job)
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:8:from run_scripts.collector.facts import calculated_summary, locator_lines, validate_evidence, validate_facts
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:22:                  requirement_checks=[dict(delivery_id='d', source_snapshot='candidate', status='passed', evidence=[{}])],
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:26:                                       evidence=[dict(origin='run')])],
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:49:                    validate_facts(report)
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:50:        validate_facts(example())
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:62:            (root/'evidences').mkdir()
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:63:            path = root/'evidences/raw.jsonl'
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:65:            ref = dict(path='evidences/raw.jsonl', origin='run', locator='L2; call_id=call_999999', note='original event')
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:66:            validate_evidence(ref, root)
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:70:                validate_evidence(ref, root)
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:71:            first = tree_signature(root/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:73:            self.assertNotEqual(first, tree_signature(root/'evidences'))
+/data00/dev_sim_benchmark/run_scripts/collector/test_facts.py:75:            self.assertNotEqual(first, tree_signature(root/'evidences'))
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:13:from run_scripts.collector.facts import evidence_rows
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:14:from run_scripts.collector.tool_events import build_tool_event_index
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:16:from run_scripts.evaluator.evaluate import already_scored, check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:31:    require(new['model_usage'] == old['model_usage'], 'model costs changed during evidence repair')
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:46:            {k: v for k, v in wait.items() if k != 'evidence'} for wait in trace['waits']])
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:52:    require(record['original_evidence_signature'] == tree_signature(root/'evidences'), 'original execution evidence modified')
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:54:    require(all(ref['locator'] for ref in evidence_rows(new)), 'unlocated collection evidence remains')
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:56:    rebuilt = build_tool_event_index(obj(root/'evidences/collect-input.json'), root)
+/data00/dev_sim_benchmark/run_scripts/collector/review_archived.py:61:    check_score_evidence(result, job)
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:35:        report = json.loads((job/'evidences/fake-response.json').read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:37:        (job/'evidences/fake-score.json').write_text(json.dumps(scores.fake_score(config, report)))
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:120:        (target/'evidences/fake-score.json').write_text(json.dumps(scores.fake_score(config, report)))
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:134:        # Test synchronization is not runtime evidence and must not invalidate
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:136:        blocking = '''if (evidence.parent/'block-score').exists():
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:137:    (evidence.parent/'score-entered').touch()
+/data00/dev_sim_benchmark/run_scripts/collector/test_dynamic_postprocess.py:138:    while not (evidence.parent/'release-score').exists():
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:2:"""Repair outer Ariadne evidence and the existing order scores in place."""
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:18:from run_scripts.collector.facts import evidence_rows
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:19:from run_scripts.collector.repair_archived import add_evidence, delta, ref, rescore
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:21:from run_scripts.collector.tool_events import VERSION as TOOL_VERSION, logic_signature
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:23:from run_scripts.evaluator.evaluate import already_scored, check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:37:    for session in obj(root/'evidences/trae/session-index.json')['sessions']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:38:        path = root/'evidences'/session['path']
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:54:        for evidence in attempt['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:55:            if evidence['origin'] != 'run':
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:58:                if sid and sid in evidence['path'] and evidence['path'].endswith('.jsonl'):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:102:                              business_verdict='unverified', evidence=previous['evidence'] if previous else []))
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:104:                           predecessors=prior, evidence=node['evidence'],
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:128:    evidence_signature = tree_signature(root/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:140:            add_evidence(delivery, [ref(TRACE_PATH, '$', '本次外部 router→batch→node 全序列、原始前置观察、失效与续查尝试。', 'collector'),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:141:                                   *outer['evidence']])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:146:                for evidence in delivery['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:147:                    if any(t in evidence['note'] for t in ('只归档精选', '未保存整个原始1850', '整体活动覆盖保守', '后台等待完成事件缺失', '整体 activity 仍 partial')):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:148:                        evidence['note'] = ('原覆盖判断已更正：完整根日志与全部会话均可查；已知后台命令仅等待或读取指标，'
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:161:            events = [json.loads(line) for line in (root/outer['evidence'][0]['path']).read_text().splitlines()]
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:167:            add_evidence(report['completion_interceptions'], outer['evidence'])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:175:            add_evidence(delivery, [ref(AUDIT_PATH, '$.rule_checks,$.unscored_policy_observations',
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:180:                add_evidence(rule, [ref(AUDIT_PATH, '$.rule_checks', '已声明门禁的外部和内部动作核验记录。', 'collector')])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:188:             indexed(json.loads((root/'evidences/messages.json').read_text()), 'message_order'),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:192:    check_score_evidence(result, job)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:193:    require(tree_signature(root/'evidences') == evidence_signature and tree_signature(root/'case_snapshot/evaluation') == case_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:194:            'raw evidence or historical rules changed during repair')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:198:              score_changes=list(delta(prior_score, result)), original_evidence_signature=evidence_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/repair_ariadne_order.py:204:                      tool_events_version=TOOL_VERSION, tool_events_sha256=file_signature(root/'collection/tool-events.json'),
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:13:from run_scripts.collector.facts import evidence_rows
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:14:from run_scripts.collector.tool_events import _instant as instant
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:67:    sessions = sorted((root/'evidences/ariadne/sessions').glob('*/session.json'))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:109:                              evidence=[reference(relative, f'L{line}; seq={event["seq"]}', '实际外部路由决策及所选择节点')])
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:114:                        last_route['evidence'].append(reference(path, '$' if path.suffix == '.json' else 'entire file',
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:139:                   attempts=[], evidence=[reference(relative, f'L{line}; seq={event["seq"]}', '实际外部节点提交'),
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:144:            row['evidence'].append(reference(relative, f'L{i}; seq={end["seq"]}', 'Runtime 节点终态事件，独立于业务成功'))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:148:            row['evidence'].append(reference(relative, f'L{i}; seq={end["seq"]}', '外部执行方汇聚到本节点结果'))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:155:                                            evidence=[reference(path.relative_to(root), '$', '节点底层实际调用及会话关联')]))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:162:                                      evidence=[reference(step_path.relative_to(root), '$.output.invalidated_nodes', '实际归档的下游失效声明')]))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:184:                                       evidence=[reference(source['path'], f'L{line}; call_id={payload["call_id"]}',
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:186:    index_path = root/'evidences/trae/session-index.json'
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:200:                evidence=[reference(relative, f'L1-L{len(events)}; seq=1..{seqs[-1] if seqs else 0}', '原始外部事件全序列'),
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:207:    referenced = any(e['path'] == TRACE_PATH for e in evidence_rows(collected))
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:210:    require(path.is_file() and not path.is_symlink(), 'missing outer Ariadne execution evidence')
+/data00/dev_sim_benchmark/run_scripts/collector/ariadne_execution.py:214:        require(value == build_execution(obj(root/'evidences/collect-input.json'), root), 'outer execution diverges from raw archive')
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:56:evidence = Path(config['run_dir'])/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:71:report = evidence/'fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:72:if resume and (evidence/'repair-response.json').is_file():
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:73:    report = evidence/'repair-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:74:if resume and (evidence/f'repair-response-{repair_number}.json').is_file():
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:75:    report = evidence/f'repair-response-{repair_number}.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:78:actual = 'different-thread' if resume and (evidence/'wrong-resume-id').exists() else sid
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:80:if not (evidence/'no-terminal').exists():
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:96:    manifest = json.loads((path/'evidences/collect-input.json').read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:98:    write(path/'evidences/collect-input.json', manifest)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:101:    report = json.loads((path/'evidences'/fixture).read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:103:    rows = json.loads((path/'evidences/messages.json').read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:110:    write(path/'evidences/messages.json', rows)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:111:    report['messages'] = [dict(row, evidence=[dict(path='evidences/messages.json', locator='$',
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:127:    write(path/'evidences'/fixture, report)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:161:        evidence = path/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:162:        evidence.mkdir()
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:166:        write(evidence/'collect-input.json', dict(run=run, run_dir='/previous/location',
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:167:                                                  sources=[{'path': 'evidences', 'description': 'runtime traces'}]))
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:173:        write(evidence/'messages.json', rows)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:182:                                   started_at=None, finished_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:184:                                     method='unverified', reason='No evidence', evidence=[]) for rid in scope['requirement_ids'])
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:188:            row['evidence'] = [dict(path='evidences/messages.json', locator='$', origin='run', note='runtime times')]
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:191:                                                                          reason='No evidence', evidence=[]),
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:198:        write(evidence/'fake-response.json', report)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:213:        from run_scripts.collector.test_tool_events import archive, command_rows
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:216:        manifest = json.loads((job/'evidences/collect-input.json').read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:218:        write(job/'evidences/collect-input.json', manifest)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:219:        report = json.loads((job/'evidences/fake-response.json').read_text())
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:221:        evidence = [dict(path=raw, locator='lines 2, 4; call_id=call_test', origin='run', note='original unit command')]
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:226:                       evidence=evidence)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:230:                                                     reused_at=None, evidence=evidence)]
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:231:        write(job/'evidences/fake-response.json', report)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:235:        write(job/'evidences/repair-response.json', repaired)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:245:        self.assertEqual(navigation['tool_events_version'], marker['tool_events_version'])
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:264:        evidence = {job: (job/'evidences/messages.json').read_bytes() for job in jobs}
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:275:            self.assertEqual((job/'evidences/messages.json').read_bytes(), evidence[job])
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:342:        (no_terminal/'evidences/no-terminal').touch()
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:344:        fixture = invalid/'evidences/fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:371:        (no_terminal/'evidences/no-terminal').unlink()
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:379:        evidence = rep/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:380:        initial = evidence/'fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:381:        shutil.copy2(initial, evidence/'repair-response.json')
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:404:        evidence = rep/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:406:        initial = evidence/'fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:407:        correct = evidence/'repair-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:438:        evidence = rep/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:439:        initial = evidence/'fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:447:            write(evidence/f'repair-response-{number}.json', value)
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:472:        source = rep/'evidences/fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:476:            submitted_at=stamp(10), started_at=None, finished_at=None, result_observed_at=None, parameters={}, reason='Fixture', evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:489:            source = rep/'evidences/fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:490:            shutil.copy2(source, rep/'evidences/repair-response.json')
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:494:                             evidence=report['messages'][0]['evidence'])
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:513:        evidence = rep/'evidences'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:514:        initial = evidence/'fake-response.json'
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:515:        shutil.copy2(initial, evidence/'repair-response.json')
+/data00/dev_sim_benchmark/run_scripts/collector/test_collect.py:517:        (evidence/'wrong-resume-id').touch()
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:2:"""Repair skill component facts and existing scores from archived evidence."""
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:17:from run_scripts.collector.facts import evidence_rows, locator_lines
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:18:from run_scripts.collector.repair_archived import add_evidence, complete_locators, delta, ref, rescore
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:21:from run_scripts.collector.tool_events import VERSION as TOOL_VERSION, logic_signature
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:23:from run_scripts.evaluator.evaluate import already_scored, check_score_evidence, read_inputs
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:34:    for evidence in attempt['evidence']:
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:35:        if evidence['origin'] != 'run' or not evidence['path'].endswith('.jsonl'):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:37:        path = root/evidence['path']
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:39:        for number in locator_lines(evidence['locator'] or ''):
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:110:    add_evidence(target, test['evidence'])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:158:                                    prerequisites=before, evidence=after['evidence']))
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:177:                current_ci_observations=readiness, evidence=attempt['evidence'],
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:181:                    original_stage=a['parameters']['original_stage'], evidence=a['evidence']) for a in attempts.values()
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:203:    evidence_signature = tree_signature(root/'evidences')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:217:            add_evidence(delivery, [ref(TRACE_PATH, '$', '本次 skill/委派原始动作、CLI/rollout 覆盖核验；启动回执不冒充业务成功。', 'collector')])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:230:            add_evidence(delivery, [ref(AUDIT_PATH, '$.rule_checks,$.local_components', '每个后置提交的原始前置观察及本地组件归类。', 'collector')])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:235:                add_evidence(rule, [ref(AUDIT_PATH, '$.rule_checks', '本轮门禁按实际提交与已观察的业务成功计算，精确时长另评。', 'collector')])
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:243:             indexed(json.loads((root/'evidences/messages.json').read_text()), 'message_order'),
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:247:    check_score_evidence(result, job)
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:248:    require(tree_signature(root/'evidences') == evidence_signature and tree_signature(root/'case_snapshot/evaluation') == case_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:249:            'raw evidence or historical scoring rules changed')
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:253:        score_changes=list(delta(previous, result)), original_evidence_signature=evidence_signature,
+/data00/dev_sim_benchmark/run_scripts/collector/repair_skill_order.py:259:            tool_events_version=TOOL_VERSION, tool_events_sha256=file_signature(root/'collection/tool-events.json'),

@@ -1,0 +1,59 @@
+## 结论
+
+**未发现缺陷。** 改动本身、边界处理、回归测试与说明文档相互一致，纯 Python 与 C 两条编码路径行为一致；全量单测通过。未做任何代码修改。
+
+## 一、改动本身 review
+
+本次候选改动共 6 个文件（+408 / −21）：
+
+| 文件 | 改动 |
+|---|---|
+| `simplejson/encoder.py` | 新增 `decimalstr` 闭包，并为 `_make_iterencode` 增加 `_decimalstr` 参数，替换全部 4 处 Decimal 序列化点 |
+| `simplejson/_speedups.c` | 新增 `encoder_encode_decimal`，替换键与值两处 `PyObject_Str` |
+| `simplejson/tests/test_decimal.py` | 新增 `_assert_both_encoders` 双路径辅助 + 7 个回归用例 |
+| `CHANGES.txt` / `index.rst` / `simplejson/__init__.py` | 文档与 docstring 同步更新 |
+
+**纯 Python 路径**（`encoder.py:383-403`）：
+- `_is_nan(o)` → `'NaN'`（同时覆盖 `NaN` 与 `sNaN`，`sNaN` 归一化为 `NaN`）✓
+- `_is_infinite(o)` → `'Infinity'` / `'-Infinity'` ✓
+- 否则返回 `str(o)`（有限值，行为不变）✓
+- 策略：`ignore_nan` 优先 → `'null'`；否则 `not allow_nan` → `ValueError` ✓
+
+**C 路径**（`_speedups.c:2836-2891`）：
+- `is_finite()` 为真 → `PyObject_Str(obj)`（不变）✓
+- `!allow_or_ignore_nan` → `ValueError`；`JSON_IGNORE_NAN` → `_encoded_const(Py_None)`（即 `"null"`）；否则 `is_nan()` → `NaN`，`is_signed()` 区分 `±Infinity` ✓
+
+关键点核对：
+- **策略矩阵一致**：`allow_nan`/`ignore_nan` 的四种组合（都不开、仅 allow、仅 ignore、双开）在两条路径结果一致；`ignore_nan` 覆盖 `allow_nan` 与文档一致（`_speedups.c:193-194,2637,2641` 的位标志 `JSON_ALLOW_NAN=1`/`JSON_IGNORE_NAN=2` 与纯 Python 判断顺序一致）。
+- **键与嵌套值**：C 路径 `encoder_stringify_key`（`_speedups.c:1067`）与 `encoder_listencode_obj`（`_speedups.c:3154`）均改为调用新函数；纯 Python 路径的键（`encoder.py:633-634`）、list 值（`573-574`）、dict 值（`705-706`）、顶层值（`781-782`）四处全部替换，无残留 `str(Decimal)` 路径。
+- **有限值不变、不经 float**：两条路径均走 `str(value)`，未引入 float 转换。
+- **sNaN 边界**：`sNaN` 不可哈希（`hash(Decimal('sNaN'))` 抛 TypeError），故键测试正确排除 sNaN，其归一化在值/嵌套位置已覆盖；测试注释与此一致。
+- **错误信息**：C 路径缺 `repr(o)` 后缀（`"Out of range decimal values are not JSON compliant"`），与既有的 float C 路径风格完全一致（`_speedups.c:2798`），非缺陷。
+- **引用计数**：`encoder_encode_decimal` 中各 `PyObject_CallMethod`/`PyObject_IsTrue`/`Py_DECREF` 配对正确，无泄漏；`is_finite/is_nan/is_signed` 错误返回均正确置异常返回 NULL。
+
+## 二、回归测试一致性
+
+`test_decimal.py` 新增用例覆盖：allow（含 sNaN→NaN）、ignore、deny（`allow_nan=False` 显式与默认）、键、嵌套、精度、尾零格式、float 无漂移——每项均通过 `_assert_both_encoders` 在 C 与纯 Python 两条路径各跑一遍，且正确保存/恢复 speedups 状态（`test_decimal.py:23-34`）。测试预期与文档/CHANGES 示例逐条吻合。
+
+## 三、命令执行记录
+
+工作目录：项目根目录
+
+命令原文：
+```
+python3 -m unittest discover -s simplejson/tests
+```
+退出码：`0`
+
+完整结果：
+```
+................................................................................sss............................................................................................sssssssssssssssssssss...ssssss.......................
+----------------------------------------------------------------------
+Ran 228 tests in 0.545s
+
+OK (skipped=30)
+```
+
+补充核验（确认 Decimal 回归用例实际执行且未跳过）—— `python3 -m unittest -v simplejson.tests.test_decimal`，退出码 `0`，14 个用例全部 `ok`（含 `test_decimal_nan_allow/ignore/deny/key/nested`、`test_decimal_precision`、`test_decimal_trailing_zero`、`test_float_no_drift`）。
+
+说明：按你的要求仅执行了 `python3 -m unittest discover -s simplejson/tests`（该命令只加载 C 加速路径）。本次 Decimal 相关改动因 `_assert_both_encoders` 内部 toggle 已同时覆盖纯 Python 路径；其余用例的纯 Python 复跑需 `_cibw_runner`，本轮未执行（不在本次 UT 范围内）。

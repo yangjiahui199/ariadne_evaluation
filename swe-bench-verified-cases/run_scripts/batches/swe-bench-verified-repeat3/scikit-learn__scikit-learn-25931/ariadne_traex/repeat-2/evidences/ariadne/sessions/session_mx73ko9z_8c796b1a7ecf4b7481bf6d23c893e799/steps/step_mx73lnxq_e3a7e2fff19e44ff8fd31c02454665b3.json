@@ -1,0 +1,54 @@
+{
+  "step_id": "step_mx73lnxq_e3a7e2fff19e44ff8fd31c02454665b3",
+  "session_id": "session_mx73ko9z_8c796b1a7ecf4b7481bf6d23c893e799",
+  "execution_state_id": "exec_mx73koa3_b257eb5c1cf040ac854085d9f692f087",
+  "node_ref": "task/agent",
+  "node_hash": "9ed1903d2e03bef7675e9c1f5bb57150bde8542788997f53273940267d713cf5",
+  "router_ref": "task/default",
+  "resolved_input": {
+    "task": "在本地 scikit-learn 仓库（工作目录 workspace，官方源码快照 base commit e3d1f9ac39e4bf0f31430e779acc50fb05fe1b64，本地 Git 基线 68299b0162f5efb45c45f9c1bf9f6d3480b7088b）中修复 IsolationForest 缺陷：当以 pandas DataFrame 拟合 IsolationForest 且 contamination 为非默认值（不为 \"auto\"，例如 0.05）时，fit() 期间会错误产生警告 \"X does not have valid feature names, but IsolationForest was fitted with feature names\"（原因是 fit 内部对训练数据调用 predict 以确定 offset_，传入了无特征名的 ndarray）。要求：先复现该警告并定位 sklearn/ensemble/_iforest.py 中的根因；实现真正的源码修复，使 DataFrame + 非默认 contamination 的 fit() 不再出现该警告，同时保持 ndarray 输入、contamination=\"auto\" 及 IsolationForest 其他既有行为不变；不得仅修改测试或屏蔽/过滤警告来伪造修复。使用仓库提供的本地环境与 .swe-bench/run-tests 运行相关本地测试（如 sklearn/ensemble/tests/test_iforest.py 及必要的相关测试），验证失败须修复至通过。全程遵守离线约束：仅使用本次任务原文和当前工作区仓库文件（已有源码、测试、本地文档）；禁止网上搜索、联网查阅或下载外部资料；禁止通过 GitHub 等平台、搜索引擎、外部服务或本地缓存获取参考修复、测试补丁、其他分支或历史/后续版本实现；禁止 WebSearch/WebFetch、curl/wget、git fetch/clone/pull 等网络操作；不得读取参考修复、官方测试补丁、历史评分、其他运行材料或工作区外评测材料；不得发布、push、安装系统包或使用容器工具。最终将修改保留在仓库工作区，并在结果中报告复现证据、修复内容（diff）与本地测试通过结果。"
+  },
+  "input_sources": {
+    "task": {
+      "source": "selected_work_assignment",
+      "confidence": "high"
+    }
+  },
+  "handler_ref": "agent.default",
+  "attempt_ids": [
+    "attempt_mx73lo1i_2f2ec09d91fe4c94bd5740dcf94edf66"
+  ],
+  "status": "completed",
+  "created_at": "2026-12-03T05:12:20.213Z",
+  "updated_at": "2026-12-03T05:15:44.847Z",
+  "artifact_refs": [
+    {
+      "id": "artifact_mx73q1u2_d3a18b9c6ea340edac1cdcb50ca32eee",
+      "name": "execution_manifest",
+      "kind": "value",
+      "value": "attempts/attempt_mx73lo1i_2f2ec09d91fe4c94bd5740dcf94edf66/handler/agent.default/artifacts/execution_manifest.json"
+    },
+    {
+      "id": "artifact_mx73q1u3_786a6640f7974aadb8035a6eb67e9b22",
+      "name": "final_message",
+      "kind": "file",
+      "value": "attempts/attempt_mx73lo1i_2f2ec09d91fe4c94bd5740dcf94edf66/handler/agent.default/artifacts/final-message.txt"
+    },
+    {
+      "id": "artifact_mx73q1u4_bcf2463ee1f44de69e3843d399301a44",
+      "name": "stdout",
+      "kind": "file",
+      "value": "attempts/attempt_mx73lo1i_2f2ec09d91fe4c94bd5740dcf94edf66/handler/agent.default/artifacts/stdout.jsonl"
+    },
+    {
+      "id": "artifact_mx73q1u5_ef1676303b334796b64ad53e3710917f",
+      "name": "raw_result",
+      "kind": "file",
+      "value": "attempts/attempt_mx73lo1i_2f2ec09d91fe4c94bd5740dcf94edf66/handler/agent.default/artifacts/raw-result.json"
+    }
+  ],
+  "output": {
+    "agent_result": "修复完成，工作区仅修改了 `sklearn/ensemble/_iforest.py`。\n\n## 1. 复现证据（修复前）\n\n用 pandas DataFrame（4 列字符串特征名）+ `contamination=0.05` 拟合时确实产生目标警告：\n\n```\n--- DataFrame (contamination=0.05) ---\n  WARNING: UserWarning: X does not have valid feature names, but IsolationForest was fitted with feature names\n           (at .../sklearn/base.py:451)\n  offset_=-0.5619676516038233\n--- DataFrame (contamination='auto') ---  no warnings\n--- ndarray (contamination=0.05) ---      no warnings\n```\n\n## 2. 根因\n\n`sklearn/ensemble/_iforest.py:348`（修复前行号）：\n\n```python\nself.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)\n```\n\n`fit()` 开头 `_validate_data` 已把 DataFrame 转成 ndarray 并记录 `feature_names_in_`；随后为计算 `offset_` 又调用公开的 `score_samples(X)`，其中 `_validate_data(..., reset=False)` 会对这个丢失特征名的 ndarray 做特征名一致性检查，从而触发 `sklearn/base.py` 中的警告。\n\n## 3. 源码修复（最终 diff）\n\n```diff\n--- a/sklearn/ensemble/_iforest.py\n+++ b/sklearn/ensemble/_iforest.py\n@@ -345,7 +345,10 @@ class IsolationForest(OutlierMixin, BaseBagging):\n             return self\n \n         # else, define offset_ wrt contamination parameter\n-        self.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)\n+        # To avoid a warning about missing feature names when X is a\n+        # DataFrame, we use the private _score_samples method since X has\n+        # already been validated.\n+        self.offset_ = np.percentile(self._score_samples(X), 100.0 * self.contamination)\n \n         return self\n \n@@ -435,6 +438,18 @@ class IsolationForest(OutlierMixin, BaseBagging):\n         # Check data\n         X = self._validate_data(X, accept_sparse=\"csr\", dtype=np.float32, reset=False)\n \n+        return self._score_samples(X)\n+\n+    def _score_samples(self, X):\n+        \"\"\"Private version of score_samples without any validation.\n+\n+        Used internally by ``fit`` where ``X`` has already been validated.\n+        \"\"\"\n+        if issparse(X):\n+            # The underlying trees require a CSR matrix to compute the\n+            # scores, while ``fit`` validates sparse input as CSC.\n+            X = X.tocsr()\n+\n         # Take the opposite of the scores as bigger is better (here less\n         # abnormal)\n         return -self._compute_chunked_score_samples(X)\n```\n\n说明：`fit()` 中 X 已完成校验，改用私有 `_score_samples`（跳过重复校验和特征名检查）；公开的 `score_samples()` 仍是\"校验 + `_score_samples`\"，行为不变。`_score_samples` 内部对稀疏输入做 CSR 转换，因为 `fit` 校验为 CSC 而 `tree.apply` 要求 CSR——这保证了稀疏输入路径不回归。\n\n## 4. 行为一致性验证\n\n- DataFrame + `contamination=0.05`：无任何警告，`offset_=-0.5619676516038233`，与修复前 ndarray 结果逐位相同。\n- DataFrame 与 ndarray 拟合的 `offset_`、`score_samples` 完全一致。\n- `contamination=\"auto\"`：无警告，`offset_=-0.5`（不变）。\n- 稀疏 `csc`/`csr`/稠密 + `contamination=0.05`：三者 `offset_` 相同（`-0.5263640116611852`），无警告。\n- `max_features=0.5`、`warm_start=True` 二次拟合、`sample_weight` 场景：均无警告。\n- 拟合于 DataFrame 后用 ndarray 调 `predict`：仍会警告特征名不匹配（原有公开校验行为保留，未被屏蔽）。\n\n## 5. 本地测试结果\n\n- `./.swe-bench/run-tests`（即 `pytest sklearn/ensemble/tests/test_iforest.py`）：**21 passed in 7.20s**，包括稀疏、chunk 调用次数（`contamination=0.25` 为 3 次、`\"auto\"` 为 2 次）、`score_samples`、warm_start 等全部用例。\n- `pytest sklearn/tests/test_common.py -k IsolationForest`：**46 passed, 1 xfailed, 1 xpassed**（xpass 为预置的 `check_sample_weights_invariance(kind=ones)` xfail 标签所致，与本次修改无关）。\n- 所有修改行均 ≤88 字符（black/flake8 行宽限制）。\n\n未修改任何测试文件，未过滤/屏蔽警告，未进行任何联网或仓库外操作。"
+  },
+  "completed_at": "2026-12-03T05:15:44.847Z"
+}

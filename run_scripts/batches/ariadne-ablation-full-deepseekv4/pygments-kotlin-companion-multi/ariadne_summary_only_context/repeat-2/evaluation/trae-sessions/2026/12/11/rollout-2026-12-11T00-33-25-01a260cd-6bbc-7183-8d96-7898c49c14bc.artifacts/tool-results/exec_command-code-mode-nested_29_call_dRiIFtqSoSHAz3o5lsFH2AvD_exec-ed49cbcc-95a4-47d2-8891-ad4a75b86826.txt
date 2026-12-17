@@ -1,0 +1,320 @@
+EVIDENCE [{"path": "evidences/ariadne/sessions/session_mxbe59r2_c43de53cd7744e3890e8665665f059d3/events.jsonl", "locator": "L3782; seq=3782", "origin": "run", "note": "实际外部节点提交"}, {"path": "evidences/ariadne/sessions/session_mxbe59r2_c43de53cd7744e3890e8665665f059d3/steps/step_mxbp2uaw_5fcccd072c3b444aadd13decbd2fd6f9.json", "locator": "$.output", "origin": "run", "note": "归档节点自报业务输出；须与原始业务事实交叉核验"}, {"path": "evidences/ariadne/sessions/session_mxbe59r2_c43de53cd7744e3890e8665665f059d3/events.jsonl", "locator": "L4071; seq=4071", "origin": "run", "note": "Runtime 节点终态事件，独立于业务成功"}, {"path": "evidences/ariadne/sessions/session_mxbe59r2_c43de53cd7744e3890e8665665f059d3/events.jsonl", "locator": "L4072; seq=4072", "origin": "run", "note": "外部执行方汇聚到本节点结果"}, {"path": "evidences/dev-flow/ci-tests/rule-review", "locator": "recorded stage artifacts", "origin": "run", "note": "原始业务阶段文档、改动或实际review报告"}]
+REPORT # rule_review：KotlinLexer companion object state 改动全量复核
+
+## 结论
+
+**passed**。对当前候选的完整 `KotlinLexer companion object state` 改动（代码 `pygments/lexers/jvm.py`、回归测试 `tests/test_regexlexer.py`、Kotlin fixture `tests/snippets/kotlin/test_anonymous_companion_object.txt`、文档 `CHANGES`）逐项核对：**代码改动、边界处理、回归测试与文档说明相互一致，未发现缺陷，不做任何修复或无关改动**。变更范围仅限允许路径，禁止路径零命中。
+
+## 变更清单（相对 git HEAD 6782eff8）
+
+| 类型 | 路径 | 说明 |
+| --- | --- | --- |
+| modified | `pygments/lexers/jvm.py` | `KotlinLexer.tokens['class']` 新增 `(r'\{', Punctuation, '#pop')` |
+| modified | `tests/test_regexlexer.py` | 新增 2 个 KotlinLexer 回归用例，导入 `Error`/`Name`/`KotlinLexer` |
+| added（untracked） | `tests/snippets/kotlin/test_anonymous_companion_object.txt` | Kotlin fixture：顶层/类内匿名 companion、其后 `class B`、命名 companion |
+| modified | `CHANGES` | Version 2.21.0「Updated lexers」Kotlin 条目补充新行为/边界/兼容示例/状态结束行为 |
+
+禁止路径命中：无（未触碰 KotlinLexer 之外的 lexer、`pygments/lexers/` 其它文件、`doc/`、`scripts/`、`tox.ini`、`pyproject.toml` 等）。
+
+## 1. 代码改动 review
+
+`pygments/lexers/jvm.py:1186-1187`：
+
+```python
+'class': [
+    (kt_id, Name.Class, '#pop'),
+    (r'\{', Punctuation, '#pop')
+],
+```
+
+- `root` 状态 `((?:(?:modifiers|fun)\s+)*)(class|interface|object)(\s+)` 规则在匹配到 `object ` 后进入 `class` 状态等待类名；`companion` 属于 `modifiers`，故 `companion object ` 与匿名 `object ` 都会进入该状态。
+- 原 `class` 状态仅有 `(kt_id, Name.Class, '#pop')`。对匿名 `companion object {`/`object {`，紧随 `object` 的是 `{`，`kt_id` 无法匹配，`{` 及后续空白被兜底为 `Error` 且不弹栈；同一行/后续首个标识符（成员名或下一条 `class` 关键字）被 `kt_id` 误判为 `Name.Class`，进而污染其后声明。
+- 新增 `(r'\{', Punctuation, '#pop')` 在 `kt_id` 之后兜底：仅当声明无名称（匿名 object/companion object）时命中，`{` 标记为 `Punctuation` 并 `#pop` 回 `root`，结束对类名的等待。规则顺序 `kt_id` 在前、`{` 在后，且 `{` 不可能作为合法 `kt_id`，无歧义、无越界影响。**改动正确、最小**。
+
+## 2. 边界处理 review
+
+逐项追踪 token 流（运行时验证，见下方实测）：
+
+| 场景 | 行为 | 结论 |
+| --- | --- | --- |
+| `class A { companion object { } } class B { }` | `Name.Class` = `[A, B]`，无 `Error`，源文本零丢失 | 修复目标达成 |
+| `class A { companion object Foo { } } class B { }` | `Name.Class` = `[A, Foo, B]`，无 `Error` | 命名 companion 不受影响 |
+| `val x = object { fun f() {} }` | 匿名 object 表达式 `{` 为 `Punctuation`，无 `Error`、无 `Name.Class` 污染 | 匿名 object 一并正确结束状态 |
+| `class A<T> { val x: T = 1 }` | `Name.Class` = `[A]`，无 `Error` | 泛型类名不回归 |
+| `val x = object : Foo() { }` | `Name.Class` = `[Foo]`，无 `Error` | object 表达式带超类型不受影响 |
+
+边界结论：匿名 object/companion object（无名称）由 `{` 规则结束状态；命名 companion（`Foo`）、普通 class（`Bar`）、带泛型 class、带超类型 object 表达式均先由 `kt_id` 匹配名称，`{` 规则不误触。**边界处理与代码一致，无退化**。
+
+## 3. 回归测试 review
+
+### tests/test_regexlexer.py（+2 用例，+导入 `Error`/`Name`/`KotlinLexer`）
+
+- `test_anonymous_companion_object_does_not_pollute_following_class`：断言源文本零丢失、无 `Error`、`Name.Class` 恰为 `[(Name.Class,'A'),(Name.Class,'B')]`。对应 req-3/acc-5。
+- `test_named_companion_object_and_following_class_names`：断言 `Name.Class` 恰为 `[(Name.Class,'A'),(Name.Class,'Foo'),(Name.Class,'B')]`。对应 req-4/acc-7。
+- 断言精确到 token 类型与值（`tok is Error`、`tok is Name.Class`），未放松、未仅比较文本；无 `@pytest.mark.skip/skipif`、无 `-k/-x/--ignore` 过滤。既有 5 个用例（test_tuple/test_multiline/test_default/test_pop_empty_regular/test_pop_empty_tuple）保持原样。
+
+### tests/snippets/kotlin/test_anonymous_companion_object.txt（新增 fixture）
+
+- 覆盖：顶层匿名 `companion object { ... }`、类内匿名 `companion object { ... }`、紧随其后的 `class B { ... }`、命名 companion `class Bar { companion object Foo { ... } }`。
+- 期望 token：`companion`/`object`/`fun`/`val`/`class` 为 `Keyword.Declaration`，`{`/`}`/`(`/`)` 为 `Punctuation`，`Foo`/`A`/`B`/`Bar` 为 `Name.Class`，方法名 `Name.Function`、属性名 `Name.Variable`，无 `Error`，源文本完整。对应 req-3/req-4/req-5/acc-1/acc-2/acc-7/acc-8。
+- 实测对 lexer 输出 roundtrip 完整、无 `Error`，与期望一致。
+
+**测试与需求/验收一致，可被目标命令发现并运行。**
+
+## 4. 文档说明 review（CHANGES）
+
+条目包含四项要素（acc-10）：
+
+1. **新行为**：`Treat the { of an anonymous object or companion object declaration as punctuation and return to the root state, ending the lexer's wait for a class name.` — 与代码 `(r'\{', Punctuation, '#pop')` 完全一致。
+2. **边界**：`Only anonymous object and companion object declarations are covered by this change; named companions (e.g. companion object Foo) still highlight Foo as a class name and are unaffected` — 与实测（`Foo` 仍为 `Name.Class`）一致，且**不声称修改命名 companion**。
+3. **兼容示例**：`after an anonymous companion object { ... }, the following members and the name of the next class declaration (such as B in class B) are no longer mis-highlighted as class names` — 与 `test_anonymous_companion_object_does_not_pollute_following_class` 直接对应。
+4. **状态结束行为**：`return to the root state, ending the lexer's wait for a class name` 明确记录匿名 companion 的状态结束。
+
+RESULT 22 1	# ci_test：当前候选的分阶段验证
+2	
+3	## 职责与输入
+4	
+5	执行当前 task 对应的 CI。必须读取上游需求与当前实现，并遵守下列阶段、门禁、复用和持续自愈约定。
+6	
+7	本 Node 通过 agent.default 按本 prompt 执行：Agent 直接调用 dev_sim、运行真实 review/UT，并按约定读写产物。复用判断、失败自愈、任务 ID 对账和多次测试记录均由 Agent 完成，不额外建立 JS 编排器或后台 worker。
+8	
+9	input 只有非空字符串 task，表达本次 CI 验证、重验或继续请求。不需要 task_ref、implementation_ref 或 checkpoint_ref input。
+10	
+11	task 表达本次 CI 的执行目标与调整意图，例如“验证当前实现，按现有约束完成 CI”“继续未完成 CI”“重新执行功能测试”。固定五阶段流程、产物目录和自愈规则已在 Node 说明中提供。当前有效需求/约束从计划读取；新 task 明确调整需求时先同步计划。任务 ID、报告和测试结论由执行产生，不由用户填写。
+12	
+13	## 前置与证据来源
+14	
+15	主线前置：先确认完整安装成功产物（含 cli.snapshot_supported=true）、有效需求计划与所有更早必需阶段已通过；缺安装前置返回 prepare_required，需求/实现缺口返回对应诊断，不在本 Node 补前序。后续调度遵守本 space Router 的调用返回边界。复用成功证据算通过，不能越过未通过阶段。
+
+RESULT 23 On branch master
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGES
+	modified:   pygments/lexers/jvm.py
+	modified:   tests/test_regexlexer.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	.ariadne/
+	.claude/
+	.codex/
+	.trae/
+	artifacts/
+	tests/snippets/kotlin/test_anonymous_companion_object.txt
+
+no changes added to commit (use "git add" and/or "git commit -a")
+===== DIFF STAT =====
+ CHANGES                  |  9 +++++++++
+ pygments/lexers/jvm.py   |  3 ++-
+ tests/test_regexlexer.py | 29 ++++++++++++++++++++++++++++-
+ 3 fil
+RESULT 35 diff --git a/CHANGES b/CHANGES
+index e179a49..0fc42a2 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -37,6 +37,15 @@ Version 2.21.0
+     rather than the start of a heredoc (#760)
+   * Kotlin: Don't let a nullable type marker (``?``) consume the following
+     character, so ``Foo?,`` and ``a?:b`` tokenize correctly (#2964)
++  * Kotlin: Treat the ``{`` of an anonymous ``object`` or ``companion object``
++    declaration as punctuation and return to the root state, ending the
++    lexer's wait for a class name. For example, after an anonymous
++    ``companion object { ... }``, the following members and the name of the
++    next class declaration (such as ``B`` in ``class B``) are no longer
++    mis-highl
+RESULT 36 1	# CI 子阶段的执行契约
+2	
+3	## 五个子阶段与通过条件
+4	
+5	| 子阶段 | 操作与门禁 |
+6	| --- | --- |
+7	| rule_review | 对当前候选的完整业务代码/测试变更检查允许目录、禁止文件及任务规则，真实差异检查无违规 |
+8	| unit_test | 编写/补齐并运行真实 UT，退出码为 0，真实覆盖率按任务要求的 scope 和实际测量口径达标 |
+9	| compile | 完成 dev_sim compile，取得成功 get 和CLI 返回的 artifact；任务明确要求本地构建时，本地命令也必须成功 |
+10	| deploy | 用本轮有效 artifact 完成 dev_sim deploy，service/env 正确、任务 succeeded、healthy=true |
+11	| functional_test | 对本轮部署完成 dev_sim test，suite/service/env 正确且 verdict=passed；任务明确要求真实功能命令时也必须成功 |
+12	
+13	平台任务和本地命令是独立证据。规则 review、UT 与覆盖率使用本地工具；平台测试结果不替代 UT，平台编译结果不证明本地构建命令执行。任务要求的本地命令不得省略；未要求时不增加隐藏的必需命令。
+14	
+15	覆盖率阈值和 scope 来自最新有效 task/计划或任务明确采用的项目配置，不由 Node 降低。没有给定阈值时报告真实覆盖率，不编造“达到某个要求”。平台任务参数按任务/计划或项目惯例稳定解析；缺省可用 re
+RESULT 37 1	# CI 产物与尝试记录
+2	
+3	## 产物目录与职责
+4	
+5	```text
+6	artifacts/dev-flow/ci-tests/
+7	  ci.json                          # 当前五阶段选择、任务身份、代码/参数、状态和日志游标
+8	  input.json                       # 本次 task
+9	  gate.json                        # 整体门禁和产物绑定核验
+10	  result.json                      # 当前完整结果与成功入口
+11	  results.jsonl                    # 已完成 CI 摘要，追加保存
+12	  rule-review/attempts/0001/        # 差异与规则报告
+13	  unit-test/attempts/0001/          # 第一次 UT 的 meta、真实报告、覆盖率和日志
+14	  unit-test/attempts/0002/          # 第二次 UT，独立保存
+15	  compile/attempts/0001/            # CLI 编译响应及要求的本地构建报告
+16	  deploy/attempts/0001/             # CLI 部署响应与参数
+17	  functional-test/attempts/0001/    # CLI 测试响应及要求的本地功能报告
+18	  logs/  
+RESULT 47 artifacts/dev-flow/worktree/scope.json
+artifacts/dev-flow/worktree/baseline.json
+artifacts/dev-flow/ci-tests/results.jsonl
+artifacts/dev-flow/ci-tests/gate.json
+artifacts/dev-flow/ci-tests/input.json
+artifacts/dev-flow/ci-tests/ci.json
+artifacts/dev-flow/ci-tests/result.json
+artifacts/dev-flow/implementations/gate.json
+artifacts/dev-flow/implementations/logs/check.log
+artifacts/dev-flow/implementations/logs/implementation.log
+artifacts/dev-flow/implementations/input.json
+artifacts/dev-flow/implementations/implementation.json
+artifacts/dev-flow/implementations/changes.jsonl
+artifacts/dev-flow/implementations/result.json
+artifacts/dev-flow/implementations/source.json
+artifacts/dev-flow/impleme
+RESULT 48 tokens = {
+        'root': [
+            # Whitespaces
+            (r'[^\S\n]+', Whitespace),
+            (r'\s+', Whitespace),
+            (r'\\$', String.Escape),  # line continuation
+            (r'\n', Whitespace),
+            # Comments
+            (r'(//.*?)(\n)', bygroups(Comment.Single, Whitespace)),
+            (r'^(#!/.+?)(\n)', bygroups(Comment.Single, Whitespace)),  # shebang for kotlin scripts
+            (r'/[*].*?[*]/', Comment.Multiline),
+            # Keywords
+            (r'as\?', Keyword),
+            (r'(as|break|by|catch|constructor|continue|do|dynamic|else|finally|'
+             r'get|for|if|init|[!]*in|[!]*is|out|reified|return|set|super|this|'
+             r'throw|try
+RESULT 62 1	---input---
+2	companion object {
+3	    fun greet() = "hello"
+4	    val name = "world"
+5	}
+6	
+7	class A {
+8	    companion object {
+9	        fun foo() = "bar"
+10	    }
+11	}
+12	
+13	class B {
+14	    fun x() = "y"
+15	}
+16	
+17	class Bar {
+18	    companion object Foo {
+19	        fun baz() = "qux"
+20	    }
+21	}
+22	
+23	---tokens---
+24	'companion'   Keyword.Declaration
+25	' '           Text.Whitespace
+26	'object'      Keyword.Declaration
+27	' '           Text.Whitespace
+28	'{'           Punctuation
+29	'\n    '      Text.Whitespace
+30	'fun'         Keyword.Declaration
+31	' '           Text.Whitespace
+32	'greet'       Name.Function
+33	'('           Punctuation
+34	')'           Punctuation
+35	' '    
+RESULT 63 1	{
+2	  "schema_version": "dev_flow.ci/v1",
+3	  "node_ref": "dev_flow_ablation/ci_test",
+4	  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+5	  "implementation_ref": "artifacts/dev-flow/implementations/implementation.json",
+6	  "input_ref": "artifacts/dev-flow/ci-tests/input.json",
+7	  "scope": "rule_review + unit_test only (compile/deploy/functional_test not requested)",
+8	  "source_snapshot": "9e0e72cd2702991bf4bc10233941684e4e04cbf53958974aa14a0bebc119b26d",
+9	  "test_snapshot": "3d456545fa6315ed43aa021f12acb1f223c9cd4b83cd87debc8d70816367058c",
+10	  "review_snapshot": "184a3443792dc880618d1cfd3ae621fed01458a161a691748721915ec8420a0e",
+11	  "baseline_review_snapshot": "31ac
+RESULT 64 1	{
+2	  "schema_version": "dev_flow.result/v1",
+3	  "node_ref": "dev_flow_ablation/ci_test",
+4	  "scope": "rule_review + unit_test only",
+5	  "conclusion": "scoped_passed",
+6	  "summary": "CHANGES 文档更新（KotlinLexer companion object state 新行为/边界/兼容示例/状态结束行为）本地 review 通过：说明与实际代码变更一致（jvm.py KotlinLexer class 状态新增 (r'\\{', Punctuation, '#pop')）、边界与匿名 companion 状态结束行为相符、示例（class B 的 B 不再被误判）能体现该行为、未声称修改命名 companion 或其他 JVM 语言、仅更新说明未新增功能（本阶段 diff 仅 CHANGES）。随后隔离依赖下执行固定命令 PYTHONPATH=\".:$test_deps\" python3 -m pytest -q tests/test_regexlexer.py 通过（7 passed，退出码 0），命令文本、退出码与输出结果已保存。compile/deploy/functional_test 未执行（按 scope 排除），无 AB/CD。",
+7	  "rule_review": {
+8	    "status": "passed",
+9	    "report_re
+RESULT 65 1	{
+2	  "schema_version": "dev_flow.gate/v1",
+3	  "passed": false,
+4	  "reason": "本次 scope 仅执行 rule_review 与 unit_test（均已 passed）；compile/deploy/functional_test 未执行，artifact_alignment 未核验，故整体五阶段 CI 门禁未完成。",
+5	  "checks": {
+6	    "rule_review": "passed",
+7	    "unit_test": "passed",
+8	    "compile": "not_run",
+9	    "deploy": "not_run",
+10	    "functional_test": "not_run",
+11	    "artifact_alignment": "not_run"
+12	  }
+13	}
+
+RESULT 77 1	# 需求计划：Kotlin 匿名 companion object 左花括号标记与类名标记不污染
+2	
+3	- 计划 ID：`kotlin-anonymous-companion-object`
+4	- 业务根目录：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/pygments-kotlin-companion-multi/ariadne_summary_only_context/repeat-2/workspace`
+5	- 计划动作：更新（`updated`）——在既有计划上，将当前阶段交付物聚焦为文档更新：在 CHANGES 补充 `KotlinLexer companion object state` 的新行为、边界与兼容示例，记录 Kotlin 匿名 companion 的状态结束行为；明确文档边界为不声称修改命名 companion 或其他 JVM 语言、仅更新说明不新增功能；将文档更新后的本地 review 与固定命令 `PYTHONPATH=".:$test_deps" python3 -m pytest -q tests/test_regexlexer.py`（保存命令、退出码与结果）纳入验收，且不执行模拟编译/部署/功能测试/AB/CD。
+6	- 前置：`artifacts/dev-flow/prepare/installation.json` 已成功（CLI 与三处 skill `installed=true`、`cli.snapshot_
+RESULT 78 1	{
+2	  "schema_version": "dev_flow.plan/v1",
+3	  "plan_id": "kotlin-anonymous-companion-object",
+4	  "created_at": "2026-12-06T05:33:55Z",
+5	  "updated_at": "2026-12-06T09:26:08Z",
+6	  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/pygments-kotlin-companion-multi/ariadne_summary_only_context/repeat-2/workspace",
+7	  "task_summary": "修复 Pygments Kotlin lexer 的 companion object 状态回归（req-1~req-6，代码/测试/fixture 已实现并经 ci_test 验证），并在 CHANGES 中补充 KotlinLexer companion object state 的新行为、边界与兼容示例，记录 Kotlin 匿名 companion 的状态结束行为（req-7）；文档边界为不声称修改命名 companion 或其他 JVM 语言、仅更新说明不新增功能（req-8）。回归必须能被 PYTHONPATH=\".:$test_deps\" python3 -m pytest -q tests/test_r
+RESULT 79 ===== test_deps env =====
+test_deps=<unset>
+===== attempt 0005 rule-review meta =====
+{
+  "stage": "rule_review",
+  "attempt": 5,
+  "task": "对本次文档变更（CHANGES 中 KotlinLexer companion object state 的新行为、边界与兼容示例，以及 Kotlin 匿名 companion 状态结束行为）做本地 review：确认说明与实际代码变更一致、边界与匿名 companion 状态结束行为相符、示例能体现该行为、未声称修改命名 companion 或其他 JVM 语言、仅改动说明未新增功能。",
+  "phase": "CHANGES 文档更新（req-7/req-8）；仅修改 CHANGES，jvm.py/test/fixture 为既有实现依据。",
+  "status": "passed",
+  "changed_paths": [
+    "CHANGES"
+  ],
+  "unchanged_implementation_paths": [
+    "pygments/lexers/jvm.py",
+    "tests/test_regexlexer.py",
+    "tests/snippets/kotlin/test_anonymous_companion_object.txt"
+  ],
+  "forbidden_paths_touched": [],
+  "review_checks
+RESULT 87 204:    storage_modifiers = (
+217:            include('storage-modifiers'),
+255:        'storage-modifiers': [
+256:            (words(storage_modifiers, prefix=r'\b', suffix=r'\b'), Keyword),
+257:            # Only highlight soft modifiers if they are eventually followed by
+258:            # the correct keyword. Note that soft modifiers can be followed by a
+259:            # sequence of regular modifiers; [a-z\s]* skips those, and we just
+465:            (r'^(\s*(?:[a-zA-Z_][\w.\[\]]*\s+)+?)'  # modifiers etc.
+1091:class KotlinLexer(RegexLexer):
+1114:    kt_id = '(' + kt_name + '|`' + kt_space_name + '`)'
+1116:    modifiers = (r'actual|abstract|annotation|companion|const|crossinline|'
+1157: 
+RESULT 95 '[' + uni.combine('Lu', 'Ll', 'Lt', 'Lm', 'Nl', 'Nd', 'Pc', 'Cf',
+                                 'Mn', 'Mc', 'Zs')
+                + r'\'~!%^&*()+=|\[\]:;,.<>/\?-]*')
+
+    kt_id = '(' + kt_name + '|`' + kt_space_name + '`)'
+
+    modifiers = (r'actual|abstract|annotation|companion|const|crossinline|'
+                r'data|enum|expect|external|final|infix|inline|inner|'
+                r'internal|lateinit|noinline|open|operator|override|private|'
+                r'protected|public|sealed|suspend|tailrec|value')
+
+    tokens = {
+        'root': [
+            # Whitespaces
+            (r'[^\S\n]+', Whitespace),
+            (r'\s+', Whitespace),
+            (r'\\$', String.Escape),  # line cont

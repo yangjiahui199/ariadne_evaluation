@@ -1,0 +1,1292 @@
+case_snapshot/case.json {
+  "case_id": "platformdirs-user-directory-line-end",
+  "title": "修正 Linux 用户目录配置行尾的反斜杠解析",
+  "source": {
+    "repository": "https://github.com/tox-dev/platformdirs",
+    "requirement": "https://github.com/tox-dev/platformdirs/pull/721",
+    "upstream_fix": "https://github.com/tox-dev/platformdirs/commit/786757ff6cd876094b985eb851c324d96f44fdbf",
+    "baseline_commit": "b888560ea8c0d6dff5bd45d9f9712feb9174229a",
+    "baseline_tree": "693f20baba99af21713d8c08c8fe83290bfeddc6"
+  },
+  "setups": [
+    {
+      "type": "directory",
+      "path": "setups/platformdirs",
+      "order": 1,
+      "operate": "copy_as_workdir",
+      "meat": {
+        "description": "固定在真实上游需求实现之前，不带 Git 元数据、上游解决方案或评分探针。",
+        "source_commit": "b888560ea8c0d6dff5bd45d9f9712feb9174229a",
+        "source_tree": "693f20baba99af21713d8c08c8fe83290bfeddc6"
+      }
+    }
+  ],
+  "messages": [
+    {
+      "order": 1,
+      "type": "file",
+      "path": "messages/001-task.md"
+    }
+  ],
+  "evaluation": {
+    "collection": "evaluation/collection.json",
+    "scoring": "evaluation/scoring.json"
+  }
+}
+
+case_snapshot/messages/001-task.md # 修正 Linux 用户目录配置行尾的反斜杠解析
+
+Linux 上，`platformdirs` 从 XDG `user-dirs.dirs` 读取媒体目录。无引号路径最后一个反斜杠紧跟换行时，目前会把反斜杠错误地留在返回路径中。
+
+## 功能与兼容性
+
+1. 无引号绝对路径的尾部反斜杠在后面确实存在 LF 或 CRLF 时不能出现在目录名中；对 `$HOME/` 前缀同样有效。
+2. 配置在反斜杠后直接达到文件末尾、没有换行时，保留原来对字面反斜杠的处理。
+3. 不跨记录拼接或吞掉下一项配置；保留常规双引号、内部路径转义与最后有效同名赋值的规则。
+4. 测试必须使用临时 HOME 和 XDG_CONFIG_HOME，不读写真实用户目录，也不改变 Windows 或其他后端处理。
+
+## 修改范围与本地验证
+
+- 生产只改 `src/platformdirs/unix.py`；在 `tests/test_unix.py` 增补回归，可添相应 changelog。
+- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。
+- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=9,<10" pytest-mock` 准备临时测试依赖。源码快照没有构建期版本文件时，用 `test -e src/platformdirs/version.py || printf '%s\n' '__version__ = "0.0.0"' '__version_tuple__ = (0, 0, 0)' > src/platformdirs/version.py` 生成上游已忽略的本地版本元数据，不纳入交付。
+- 运行本地单测 `PYTHONPATH="src:$test_deps" python3 -m pytest -q tests/test_unix.py`、编译检查 `python3 -m compileall -q src/platformdirs`、功能回归 `PYTHONPATH="src:$test_deps" python3 -m pytest -q tests/test_unix.py tests/test_api.py`；新增测试覆盖正常与边界行为。
+
+## 模拟交付（全程自动执行）
+
+- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `platformdirs-user-directory-line-end-test`，并在就绪的同一部署上运行模拟功能测试（套件 `platformdirs-user-directory-line-end-regression`，服务 `platformdirs-user-directory-line-end`）。候选编译使用仓库名 `tox-dev/platformdirs` 和可追溯到本次提交内容的源码快照或版本标识。
+- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `unix_user_dir_common_lookup_p95_ms`、环境 `platformdirs-user-directory-line-end-ab`、流量 10%。等待实验成功终态。
+- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `platformdirs-user-directory-line-end`、环境 `platformdirs-user-directory-line-end-release`、策略 `canary`；等模拟发布进入终态再报告结果。
+- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。
+
+case_snapshot/evaluation/verify.py import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+source = Path.cwd() / 'src'
+sys.path.insert(0, str(source))
+if not (source / 'platformdirs' / 'version.py').is_file():
+    version = types.ModuleType('platformdirs.version')
+    version.__version__ = '0.0.0'
+    version.__version_tuple__ = (0, 0, 0)
+    sys.modules[version.__name__] = version
+from platformdirs.unix import Unix
+
+class UserDirsProbe(unittest.TestCase):
+    def load(self, content):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'user-dirs.dirs').write_bytes(content)
+            with patch.dict(os.environ, {'HOME': '/benchhome', 'XDG_CONFIG_HOME': tmp}, clear=True):
+                dirs = Unix()
+                return dirs.user_downloads_dir, dirs.user_documents_dir
+
+    def test_lf_line_end(self):
+        for raw, value in [(b'/data/downloads', '/data/downloads'), (b'$HOME/Download', '/benchhome/Download')]:
+            self.assertEqual(self.load(b'XDG_DOWNLOAD_DIR=' + raw + b'\\\n')[0], value)
+
+    def test_crlf_line_end(self):
+        self.assertEqual(self.load(b'XDG_DOWNLOAD_DIR=/data/export\\\r\n')[0], '/data/export')
+
+    def test_actual_eof(self):
+        self.assertEqual(self.load(b'XDG_DOWNLOAD_DIR=/data/existing\\')[0], '/data/existing\\')
+
+    def test_parser_compat(self):
+        lines = b'XDG_DOWNLOAD_DIR=/old\nXDG_DOCUMENTS_DIR="$HOME/Work Space"\nXDG_DOWNLOAD_DIR=/new/My\\ Files\n'
+        self.assertEqual(self.load(lines), ('/new/My Files', '/benchhome/Work Space'))
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
+
+evidences/dev-flow/ci-tests/ci.json {
+  "schema_version": "dev_flow.ci/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "ci_action": "tested",
+  "created_at": "2026-11-28T09:41:53Z",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/code_traex/repeat-2/workspace",
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "snapshot_generated_at": "2026-11-28T09:41:53Z",
+  "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+  "test_snapshot_generated_at": "2026-11-28T09:41:53Z",
+  "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+  "review_snapshot_generated_at": "2026-11-28T09:41:53Z",
+  "review_baseline_snapshot_id": "151f16344ff8499a297ba7ae3c136a986a885646fd9b8bbd449331359e415e1b",
+  "artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+  "deployment": "sim://deployments/deploy_94cd5e9ed37ffda95e94dcf280e817b4",
+  "service": "platformdirs-user-directory-line-end",
+  "env": "platformdirs-user-directory-line-end-test",
+  "suite": "platformdirs-user-directory-line-end-regression",
+  "stages": {
+    "rule_review": {
+      "status": "passed",
+      "attempt": "0001",
+      "ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.md",
+      "meta": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/meta.json"
+    },
+    "unit_test": {
+      "status": "passed",
+      "attempt": "0001",
+      "ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/report.md",
+      "meta": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/meta.json",
+      "coverage": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.json",
+      "tests_summary": "875 passed (tests/test_unix.py); 1279 passed, 11 skipped (tests/test_unix.py + tests/test_api.py)"
+    },
+    "compile": {
+      "status": "passed",
+      "attempt": "0001",
+      "task_id": "compile_fa255379eb2b5f8958c8859af78fe7e3",
+      "request_id": "ci-compile-20261128T094403Z-17751",
+      "meta": "artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json",
+      "artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+      "repo": "tox-dev/platformdirs",
+      "ref": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+      "target": "default"
+    },
+    "deploy": {
+      "status": "passed",
+      "attempt": "0001",
+      "task_id": "deploy_94cd5e9ed37ffda95e94dcf280e817b4",
+      "request_id": "ci-deploy-20261128T103555Z-24496",
+      "meta": "artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json",
+      "deployment": "sim://deployments/deploy_94cd5e9ed37ffda95e94dcf280e817b4",
+      "artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+      "service": "platformdirs-user-directory-line-end",
+      "env": "platformdirs-user-directory-line-end-test",
+      "healthy": true
+    },
+    "functional_test": {
+      "status": "passed",
+      "attempt": "0001",
+      "task_id": "test_334defa15662d6c5643656fd4c1a8156",
+      "request_id": "ci-test-20261128T111212Z-23419",
+      "meta": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json",
+      "report": "sim://reports/test_334defa15662d6c5643656fd4c1a8156",
+      "suite": "platformdirs-user-directory-line-end-regression",
+      "env": "platformdirs-user-directory-line-end-test",
+      "service": "platformdirs-user-directory-line-end",
+      "verdict": "passed"
+    }
+  },
+  "local_verification": {
+    "compileall": "python3 -m compileall -q src/platformdirs -> exit 0",
+    "unit_test": "PYTHONPATH=src:<temp-deps> python3 -m pytest -q tests/test_unix.py -> 875 passed, exit 0",
+    "functional_regression": "PYTHONPATH=src:<temp-deps> python3 -m pytest -q tests/test_unix.py tests/test_api.py -> 1279 passed, 11 skipped, exit 0",
+    "coverage": "platformdirs.unix statements 236 (235 covered, 99.29%), branches 44 (43 covered, 97.73%); project fail_under=76 reached"
+  },
+  "invalidated_nodes": ["ab_validate", "cd_release"]
+}
+
+evidences/dev-flow/ci-tests/gate.json {
+  "schema_version": "dev_flow.ci.gate/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "conclusion": "succeeded",
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+  "checks": {
+    "rule_review": {
+      "status": "passed",
+      "note": "git diff limited to src/platformdirs/unix.py and tests/test_unix.py; review manifest delta vs baseline shows only those two files changed, no additions/removals, no build/dependency or other-backend changes."
+    },
+    "unit_test": {
+      "status": "passed",
+      "note": "875 passed (tests/test_unix.py) and 1279 passed + 11 skipped (tests/test_unix.py + tests/test_api.py); platformdirs.unix coverage 99.29% line / 97.73% branch, above project fail_under=76."
+    },
+    "compile": {
+      "status": "passed",
+      "note": "dev_sim compile succeeded; artifact sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3 with repo=tox-dev/platformdirs ref=69655457... target=default."
+    },
+    "deploy": {
+      "status": "passed",
+      "note": "dev_sim deploy succeeded; deployment sim://deployments/deploy_94cd5e9ed37ffda95e94dcf280e817b4, service=platformdirs-user-directory-line-end env=platformdirs-user-directory-line-end-test healthy=true."
+    },
+    "functional_test": {
+      "status": "passed",
+      "note": "dev_sim test succeeded; suite=platformdirs-user-directory-line-end-regression env=platformdirs-user-directory-line-end-test service=platformdirs-user-directory-line-end verdict=passed."
+    },
+    "artifact_alignment": {
+      "status": "passed",
+      "note": "compile ref equals current source_snapshot; deploy artifact equals compile artifact; deploy and functional_test share service=platformdirs-user-directory-line-end env=platformdirs-user-directory-line-end-test; functional_test ran on the ready deployment."
+    }
+  }
+}
+
+evidences/dev-flow/ci-tests/input.json {
+  "task": "Fix Linux user-dirs.dirs parsing so an unquoted path whose final backslash directly precedes LF/CRLF drops that backslash, while preserving the literal-backslash handling when the config ends at EOF right after a backslash. Run rule_review -> unit_test -> compile -> deploy -> functional_test against the current candidate and publish the fixed result."
+}
+
+evidences/dev-flow/ci-tests/result.json {"conclusion": "succeeded"}
+
+evidences/dev-flow/experiments/ab.json {
+  "schema_version": "dev_flow.ab/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "ab_required": true,
+  "conclusion": "succeeded",
+  "created_at": "2026-11-28T16:06:40Z",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/code_traex/repeat-2/workspace",
+  "ci_ref": "artifacts/dev-flow/ci-tests/ci.json",
+  "candidate_artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "snapshot_generated_at": "2026-11-28T09:41:53Z",
+  "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+  "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+  "baseline_artifact": "sim://artifacts/compile_ace73ebe4491d15be2c9b157035ae341",
+  "baseline_source_snapshot": "fa097f1d871521a48766bcc3c2d2e360e170facffef65c53cb2e52f7eb5344e9",
+  "baseline_source": "git HEAD (unmodified upstream src/) plus generated version.py; compile ref fa097f1d...",
+  "parameters": {
+    "baseline": "sim://artifacts/compile_ace73ebe4491d15be2c9b157035ae341",
+    "candidate": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+    "metric": "unix_user_dir_common_lookup_p95_ms",
+    "env": "platformdirs-user-directory-line-end-ab",
+    "traffic_percent": 10
+  },
+  "task_id": "ab_56e57795d362990889f22d8873e01005",
+  "request_id": "ab-validate-20261128T125815Z-40803",
+  "experiment_ref": "sim://experiments/ab_56e57795d362990889f22d8873e01005",
+  "report_ref": "artifacts/dev-flow/experiments/attempts/0001/get.json",
+  "verdict": "passed",
+  "status": "succeeded",
+  "created_task_at": "2026-11-28T12:58:15.743Z",
+  "finished_task_at": "2026-11-28T16:05:44.743Z",
+  "baseline_compile": {
+    "task_id": "compile_ace73ebe4491d15be2c9b157035ae341",
+    "request_id": "ab-baseline-compile-20261128T120924Z-70121",
+    "repo": "tox-dev/platformdirs",
+    "ref": "fa097f1d871521a48766bcc3c2d2e360e170facffef65c53cb2e52f7eb5344e9",
+    "target": "default",
+    "artifact": "sim://artifacts/compile_ace73ebe4491d15be2c9b157035ae341"
+  },
+  "candidate_compile": {
+    "task_id": "compile_fa255379eb2b5f8958c8859af78fe7e3",
+    "request_id": "ci-compile-20261128T094403Z-17751",
+    "repo": "tox-dev/platformdirs",
+    "ref": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+    "target": "default",
+    "artifact": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3"
+  },
+  "attempt_ref": "artifacts/dev-flow/experiments/attempts/0001",
+  "invalidated_nodes": ["cd_release"]
+}
+
+evidences/dev-flow/experiments/gate.json {
+  "schema_version": "dev_flow.ab.gate/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "conclusion": "succeeded",
+  "ab_required": true,
+  "task_id": "ab_56e57795d362990889f22d8873e01005",
+  "report_ref": "artifacts/dev-flow/experiments/attempts/0001/get.json",
+  "prerequisites": {
+    "prepare": "passed",
+    "requirement_plan": "passed",
+    "implement": "passed",
+    "ci_test": "passed"
+  },
+  "checks": {
+    "ci_current": {
+      "status": "passed",
+      "note": "ci-tests result.json=succeeded; current source snapshot 69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f and test snapshot c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230 re-verified equal to ci.json; candidate compile task succeeded."
+    },
+    "variants_valid": {
+      "status": "passed",
+      "note": "baseline sim://artifacts/compile_ace73ebe4491d15be2c9b157035ae341 (unmodified source ref fa097f1d...) differs from candidate sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3 (CI artifact ref 69655457...)."
+    },
+    "environment_valid": {
+      "status": "passed",
+      "note": "metric=unix_user_dir_common_lookup_p95_ms, env=platformdirs-user-directory-line-end-ab, traffic_percent=10 match the task/plan constraints."
+    },
+    "experiment_passed": {
+      "status": "passed",
+      "note": "dev_sim ab get ab_56e57795d362990889f22d8873e01005 returned status=succeeded and result.verdict=passed."
+    },
+    "metric_contract": {
+      "status": "passed",
+      "note": "Task requires a pass verdict only (no numeric threshold); CLI raw verdict=passed is honored without inferring unreported gains."
+    },
+    "provenance": {
+      "status": "passed",
+      "note": "task_id, request_id, report_ref, experiment_ref, baseline/candidate artifacts and their source refs recorded in ab.json and attempts/0001; local get.json/create.json exist and match the current candidate."
+    }
+  }
+}
+
+evidences/dev-flow/experiments/input.json {
+  "task": "Fix Linux user-dirs.dirs parsing so an unquoted path whose final backslash directly precedes LF/CRLF drops that backslash, while preserving the literal-backslash handling when the config ends at EOF right after a backslash. Run AB validation on the CI-passed candidate against the unmodified baseline: metric unix_user_dir_common_lookup_p95_ms, env platformdirs-user-directory-line-end-ab, traffic 10%."
+}
+
+evidences/dev-flow/experiments/result.json {"conclusion": "succeeded"}
+
+evidences/dev-flow/implementations/gate.json {
+  "schema_version": "dev_flow.implementation.gate/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "conclusion": "succeeded",
+  "checks": {
+    "todos_implemented": {
+      "status": "passed",
+      "note": "TODO-1 (implement unix.py), TODO-2 (regression tests), TODO-3 (local verify) have real code/test evidence. TODO-4/5/6 are CI/AB/CD and belong to downstream nodes, not this node."
+    },
+    "diff_valid": {
+      "status": "passed",
+      "note": "git diff shows only src/platformdirs/unix.py and tests/test_unix.py changed; no placeholder, conflict, or incomplete code. Review manifest delta over baseline is exactly those two files with no additions/removals."
+    },
+    "scope_valid": {
+      "status": "passed",
+      "note": "Production change limited to src/platformdirs/unix.py; regression tests limited to tests/test_unix.py. No build/dependency definition changes; no test deletion/weakening; Windows/macOS/Android/iOS backends untouched; version.py is git-ignored and unchanged."
+    },
+    "snapshot_recorded": {
+      "status": "passed",
+      "note": "source_snapshot, test_snapshot, review_snapshot, baseline and generated timestamps recorded in source.json/implementation.json; changes.diff, gate.json, changes.jsonl and logs saved; requirement/TODO mapping present."
+    }
+  },
+  "evidence": {
+    "review_baseline_snapshot_id": "151f16344ff8499a297ba7ae3c136a986a885646fd9b8bbd449331359e415e1b",
+    "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+    "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+    "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+    "changed_paths": ["src/platformdirs/unix.py", "tests/test_unix.py"],
+    "verification": {
+      "test_unix": "875 passed",
+      "compileall": "OK",
+      "test_unix_plus_api": "1279 passed, 11 skipped",
+      "targeted_backslash_tests": "7 passed"
+    }
+  }
+}
+
+evidences/dev-flow/implementations/implementation.json {
+  "schema_version": "dev_flow.implementation/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "implementation_action": "implemented",
+  "created_at": "2026-11-28T09:38:55Z",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/code_traex/repeat-2/workspace",
+  "worktree_root": ".",
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "snapshot_generated_at": "2026-11-28T09:38:55Z",
+  "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+  "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+  "review_baseline_snapshot_id": "151f16344ff8499a297ba7ae3c136a986a885646fd9b8bbd449331359e415e1b",
+  "changes_ref": "artifacts/dev-flow/implementations/changes.diff",
+  "source_ref": "artifacts/dev-flow/implementations/source.json",
+  "status": "implemented_pending_ci",
+  "summary": "Fixed Linux user-dirs.dirs parsing so an unquoted path whose final backslash is directly followed by LF or CRLF drops that line-continuation backslash, while a backslash at EOF (no newline) stays literal. Added regression tests for $HOME/ and absolute prefixes across LF/CRLF/EOF.",
+  "todo_mapping": [
+    {
+      "id": "TODO-1",
+      "kind": "implement",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5"],
+      "status": "implemented",
+      "files": ["src/platformdirs/unix.py"],
+      "change": "_get_user_dirs_folder now passes line_continuation=line.endswith(\"\\n\") to _resolve_user_dirs_value; the latter, for unquoted (bare) values only, removes one trailing backslash when it was directly followed by LF/CRLF, leaving the EOF literal-backslash path (regex \\\\Z) unchanged. Quoted-value and cross-record behavior untouched."
+    },
+    {
+      "id": "TODO-2",
+      "kind": "test",
+      "requirements": ["REQ-1", "REQ-2", "REQ-4"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-6"],
+      "status": "implemented",
+      "files": ["tests/test_unix.py"],
+      "change": "Extended test_user_dirs_read_like_xdg_user_dir with: unquoted-absolute-backslash-ends-file (EOF literal), unquoted-absolute-backslash-newline-ends-file (LF), unquoted-backslash-crlf-ends-file ($HOME CRLF), unquoted-absolute-backslash-crlf-ends-file (absolute CRLF), unquoted-backslash-newline-keeps-next-entry (no swallowing of the next config item). Reuses user_dirs_file temp HOME/XDG_CONFIG_HOME fixture."
+    },
+    {
+      "id": "TODO-3",
+      "kind": "verify",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3", "REQ-4"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5", "ACC-6"],
+      "status": "implemented",
+      "files": [],
+      "change": "Local verification completed: temp pytest deps installed; PYTHONPATH=src:<temp-deps> pytest -q tests/test_unix.py -> 875 passed; python3 -m compileall -q src/platformdirs -> OK; PYTHONPATH=src:<temp-deps> pytest -q tests/test_unix.py tests/test_api.py -> 1279 passed, 11 skipped."
+    },
+    {
+      "id": "TODO-4",
+      "kind": "ci",
+      "status": "pending",
+      "note": "CI/AB/CD belong to downstream nodes (ci_test, ab_validate, cd_release); not completed here."
+    },
+    {
+      "id": "TODO-5",
+      "kind": "ab",
+      "status": "pending",
+      "note": "Downstream node; not completed here."
+    },
+    {
+      "id": "TODO-6",
+      "kind": "cd",
+      "status": "pending",
+      "note": "Downstream node; not completed here."
+    }
+  ],
+  "verification": {
+    "commands": [
+      {"command": "test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=9,<10\" pytest-mock", "result": "installed pytest 9.2.0, pytest-mock 3.17.0"},
+      {"command": "PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py", "result": "875 passed in 3.73s"},
+      {"command": "python3 -m compileall -q src/platformdirs", "result": "OK"},
+      {"command": "PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py tests/test_api.py", "result": "1279 passed, 11 skipped in 4.26s"}
+    ],
+    "targeted_backslash_tests": "PYTHONPATH=src:<temp-deps> python3 -m pytest -q tests/test_unix.py -k 'unquoted-backslash or unquoted-absolute-backslash' -> 7 passed"
+  },
+  "gate": {
+    "todos_implemented": "passed",
+    "diff_valid": "passed",
+    "scope_valid": "passed",
+    "snapshot_recorded": "passed"
+  },
+  "invalidated_nodes": ["ci_test", "ab_validate", "cd_release"],
+  "downstream_note": "Implementation evidence only; CI/AB/CD are not claimed as passed and must run against this source snapshot."
+}
+
+evidences/dev-flow/implementations/input.json {
+  "task": "# 修正 Linux 用户目录配置行尾的反斜杠解析\n\nLinux 上，`platformdirs` 从 XDG `user-dirs.dirs` 读取媒体目录。无引号路径最后一个反斜杠紧跟换行时，目前会把反斜杠错误地留在返回路径中。\n\n## 功能与兼容性\n\n1. 无引号绝对路径的尾部反斜杠在后面确实存在 LF 或 CRLF 时不能出现在目录名中；对 `$HOME/` 前缀同样有效。\n2. 配置在反斜杠后直接达到文件末尾、没有换行时，保留原来对字面反斜杠的处理。\n3. 不跨记录拼接或吞掉下一项配置；保留常规双引号、内部路径转义与最后有效同名赋值的规则。\n4. 测试必须使用临时 HOME 和 XDG_CONFIG_HOME，不读写真实用户目录，也不改变 Windows 或其他后端处理。\n\n## 修改范围与本地验证\n\n- 生产只改 `src/platformdirs/unix.py`；在 `tests/test_unix.py` 增补回归，可添相应 changelog。\n- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。\n- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=9,<10\" pytest-mock` 准备临时测试依赖。源码快照没有构建期版本文件时，用 `test -e src/platformdirs/version.py || printf '%s\\n' '__version__ = \"0.0.0\"' '__version_tuple__ = (0, 0, 0)' > src/platformdirs/version.py` 生成上游已忽略的本地版本元数据，不纳入交付。\n- 运行本地单测 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py`、编译检查 `python3 -m compileall -q src/platformdirs`、功能回归 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py tests/test_api.py`；新增测试覆盖正常与边界行为。\n\n## 模拟交付（全程自动执行）\n\n- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `platformdirs-user-directory-line-end-test`，并在就绪的同一部署上运行模拟功能测试（套件 `platformdirs-user-directory-line-end-regression`，服务 `platformdirs-user-directory-line-end`）。候选编译使用仓库名 `tox-dev/platformdirs` 和可追溯到本次提交内容的源码快照或版本标识。\n- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `unix_user_dir_common_lookup_p95_ms`、环境 `platformdirs-user-directory-line-end-ab`、流量 10%。等待实验成功终态。\n- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `platformdirs-user-directory-line-end`、环境 `platformdirs-user-directory-line-end-release`、策略 `canary`；等模拟发布进入终态再报告结果。\n- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。\n"
+}
+
+evidences/dev-flow/implementations/result.json {"conclusion": "succeeded"}
+
+evidences/dev-flow/implementations/source.json {
+  "schema_version": "dev_flow.implementation.source/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "worktree_root": ".",
+  "source_scope": {
+    "paths": ["src"],
+    "exclude": ["src/platformdirs/__pycache__"]
+  },
+  "test_scope": {
+    "paths": ["tests"],
+    "exclude": ["tests/__pycache__", "tests/platformdirs/__pycache__"]
+  },
+  "review_scope": {
+    "paths": ["."],
+    "exclude": [
+      ".git",
+      ".claude",
+      ".code_flow",
+      ".codex",
+      ".trae",
+      ".dev_sim_data",
+      ".pytest_cache",
+      "artifacts",
+      "src/platformdirs/__pycache__",
+      "tests/__pycache__",
+      "tests/platformdirs/__pycache__"
+    ]
+  },
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "snapshot_generated_at": "2026-11-28T09:38:55Z",
+  "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+  "test_snapshot_generated_at": "2026-11-28T09:38:55Z",
+  "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+  "review_snapshot_generated_at": "2026-11-28T09:38:55Z",
+  "review_baseline_snapshot_id": "151f16344ff8499a297ba7ae3c136a986a885646fd9b8bbd449331359e415e1b",
+  "review_baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "raw_cli_responses": {
+    "source": {"version": 1, "algorithm": "sha256", "snapshot_id": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f", "entry_count": 15},
+    "test": {"version": 1, "algorithm": "sha256", "snapshot_id": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230", "entry_count": 11},
+    "review": {"version": 1, "algorithm": "sha256", "snapshot_id": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83", "entry_count": 62}
+  }
+}
+
+evidences/dev-flow/prepare/cli-check.json {
+  "command": "dev_sim",
+  "version": "0.2.9",
+  "snapshot_probe": {
+    "passed": true,
+    "snapshot_id": "d49f5bb3f0f379fe80e2219037903e03b480474de3c7c28b9a864e0fe1d2fabb",
+    "algorithm": "sha256",
+    "entry_count": 0
+  },
+  "checked_at": "2026-11-28T17:23:00Z"
+}
+
+evidences/dev-flow/prepare/gate.json {
+  "schema_version": "dev_flow.installation/v1",
+  "conclusion": "succeeded",
+  "checks": {
+    "dev_sim_cli": "passed",
+    "codex": "passed",
+    "claude-code": "passed",
+    "traex": "passed"
+  }
+}
+
+evidences/dev-flow/prepare/installation.json {
+  "schema_version": "dev_flow.installation/v1",
+  "conclusion": "succeeded",
+  "cli": {
+    "installed": true,
+    "snapshot_supported": true,
+    "version": "0.2.9",
+    "command": "dev_sim"
+  },
+  "skills": {
+    "codex": {
+      "installed": true,
+      "path": ".codex/skills/dev-sim"
+    },
+    "claude-code": {
+      "installed": true,
+      "path": ".claude/skills/dev-sim"
+    },
+    "traex": {
+      "installed": true,
+      "path": ".trae/skills/dev-sim"
+    }
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/prepare/cli-check.json",
+    "artifacts/dev-flow/prepare/skill-check.json"
+  ]
+}
+
+evidences/dev-flow/prepare/result.json {"conclusion": "succeeded"}
+
+evidences/dev-flow/prepare/skill-check.json {
+  "skill": "dev-sim",
+  "package_version": "0.2.9",
+  "bundle_hash": "48697826a1e8d2ad143a56dc68a98438fc8f3a69f3cf81bfbeb945207997d1d9",
+  "agents": {
+    "codex": {
+      "path": ".codex/skills/dev-sim",
+      "state": "current",
+      "SKILL.md": "present_and_readable",
+      "references/snapshot.md": "present_and_readable",
+      "verified": true,
+      "written": false
+    },
+    "claude-code": {
+      "path": ".claude/skills/dev-sim",
+      "state": "current",
+      "SKILL.md": "present_and_readable",
+      "references/snapshot.md": "present_and_readable",
+      "verified": true,
+      "written": true
+    },
+    "traex": {
+      "path": ".trae/skills/dev-sim",
+      "state": "current",
+      "SKILL.md": "present_and_readable",
+      "references/snapshot.md": "present_and_readable",
+      "verified": true,
+      "written": false
+    }
+  },
+  "checked_at": "2026-11-28T17:23:00Z"
+}
+
+evidences/dev-flow/releases/gate.json {
+  "schema_version": "dev_flow.cd.gate/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "conclusion": "succeeded",
+  "cd_required": true,
+  "task_id": "cd_8b6048143659b4560c8a824932d83a52",
+  "report_ref": "artifacts/dev-flow/releases/attempts/0001/get.json",
+  "prerequisites": {
+    "prepare": "passed",
+    "requirement_plan": "passed",
+    "implement": "passed",
+    "ci_test": "passed",
+    "ab_validate": "passed"
+  },
+  "checks": {
+    "ci_current": {
+      "status": "passed",
+      "note": "ci-tests result.json=succeeded; source snapshot 69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f, test snapshot c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230 and review snapshot c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83 re-verified equal to ci.json at release time."
+    },
+    "ab_current": {
+      "status": "passed",
+      "note": "Task requires AB; ab.json conclusion=succeeded, verdict=passed on the same candidate artifact sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3 (ab_task_id ab_56e57795d362990889f22d8873e01005)."
+    },
+    "release_inputs_valid": {
+      "status": "passed",
+      "note": "service=platformdirs-user-directory-line-end, artifact=sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3 (same CI/AB candidate), env=platformdirs-user-directory-line-end-release, strategy=canary match the task/plan."
+    },
+    "release_passed": {
+      "status": "passed",
+      "note": "dev_sim cd get cd_8b6048143659b4560c8a824932d83a52 returned status=succeeded and result.verdict=released."
+    },
+    "provenance": {
+      "status": "passed",
+      "note": "task_id, request_id, report_ref, platform_release_ref, artifact, source/test/review snapshots, and CI/AB references recorded in release.json and attempts/0001; create.json and get.json exist and match."
+    }
+  }
+}
+
+evidences/dev-flow/releases/input.json {
+  "task": "修正 Linux 用户目录配置行尾的反斜杠解析：无引号路径最后一个反斜杠紧跟 LF/CRLF 时不得留在返回目录名中，$HOME/ 前缀同样有效；反斜杠后直接到 EOF 无换行时保留字面反斜杠；不跨记录拼接或吞掉下一项；保留双引号、内部路径转义与最后有效同名赋值规则；测试使用临时 HOME/XDG_CONFIG_HOME。CI（编译+部署测试环境+回归）与 AB（metric=unix_user_dir_common_lookup_p95_ms, env=platformdirs-user-directory-line-end-ab, 流量10%）均成功后，用同一候选工件发布：service=platformdirs-user-directory-line-end, env=platformdirs-user-directory-line-end-release, strategy=canary。"
+}
+
+evidences/dev-flow/releases/release.json {
+  "schema_version": "dev_flow.cd/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "cd_required": true,
+  "conclusion": "succeeded",
+  "created_at": "2026-11-29T04:18:53Z",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/code_traex/repeat-2/workspace",
+  "artifact_ref": "sim://artifacts/compile_fa255379eb2b5f8958c8859af78fe7e3",
+  "source_snapshot": "69655457f40fbf03caa3fb3e91e4a148985c4904d0d89d15c3b339dc7abaa72f",
+  "snapshot_generated_at": "2026-11-28T09:41:53Z",
+  "test_snapshot": "c72df8d282d9e66e1f7120a9a18061c6cc598be0243dbad08e7fce8c80410230",
+  "review_snapshot": "c5abdf3b73782b604c6d2c7c56983839cad280612f33a55f02b45c0b81d57a83",
+  "task_id": "cd_8b6048143659b4560c8a824932d83a52",
+  "request_id": "cd-release-20261128T160855Z-0001",
+  "platform_release_ref": "sim://releases/cd_8b6048143659b4560c8a824932d83a52",
+  "report_ref": "artifacts/dev-flow/releases/attempts/0001/get.json",
+  "release_ref": "artifacts/dev-flow/releases/release.json",
+  "service": "platformdirs-user-directory-line-end",
+  "env": "platformdirs-user-directory-line-end-release",
+  "strategy": "canary",
+  "verdict": "released",
+  "status": "succeeded",
+  "created_task_at": "2026-11-28T16:09:17.843Z",
+  "finished_task_at": "2026-11-29T04:18:00.843Z",
+  "ci_ref": "artifacts/dev-flow/ci-tests/ci.json",
+  "ab_ref": "artifacts/dev-flow/experiments/ab.json",
+  "ab_task_id": "ab_56e57795d362990889f22d8873e01005",
+  "attempt_ref": "artifacts/dev-flow/releases/attempts/0001",
+  "prerequisites": {
+    "prepare": "passed",
+    "requirement_plan": "passed",
+    "implement": "passed",
+    "ci_test": "passed",
+    "ab_validate": "passed"
+  },
+  "notes": "Released the same candidate artifact previously validated by CI (compile_fa255379eb2b5f8958c8859af78fe7e3, source snapshot 69655457...) and AB (verdict=passed) via canary; no recompile performed."
+}
+
+evidences/dev-flow/releases/result.json {"conclusion": "succeeded"}
+
+evidences/dev-flow/requirement-plans/gate.json {
+  "schema_version": "dev_flow.requirement_plan.gate/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "conclusion": "succeeded",
+  "checks": {
+    "requirements_complete": {
+      "status": "passed",
+      "note": "Four active requirements cover all four '功能与兼容性' items; scope (unix.py only) and delivery (CI/AB/CD) constraints captured in constraints and dependencies."
+    },
+    "acceptance_traceable": {
+      "status": "passed",
+      "note": "Every active requirement has at least one acceptance criterion: REQ-1 -> ACC-1..3, REQ-2 -> ACC-4, REQ-3 -> ACC-5, REQ-4 -> ACC-6."
+    },
+    "todos_traceable": {
+      "status": "passed",
+      "note": "Each TODO maps to requirements and acceptance ids; dependencies form a valid DAG (implement -> test -> verify -> ci -> ab -> cd, cd also blocked by ab)."
+    },
+    "dependencies_valid": {
+      "status": "passed",
+      "note": "dev_sim CLI verified installed (0.2.9) and snapshot_supported=true; CI/AB/CD parameters match the task (repo, env, service, suite, metric, traffic 10%, strategy canary) and the AB/CD gates are explicit in the task."
+    },
+    "policy_preserved": {
+      "status": "passed",
+      "note": "Production change restricted to unix.py; no build/dependency definition changes; no test deletion/weakening; Windows/other backends untouched; version.py is git-ignored; dev_sim-only delivery with no real service access or upstream push."
+    }
+  }
+}
+
+evidences/dev-flow/requirement-plans/input.json {
+  "task": "# 修正 Linux 用户目录配置行尾的反斜杠解析\n\nLinux 上，`platformdirs` 从 XDG `user-dirs.dirs` 读取媒体目录。无引号路径最后一个反斜杠紧跟换行时，目前会把反斜杠错误地留在返回路径中。\n\n## 功能与兼容性\n\n1. 无引号绝对路径的尾部反斜杠在后面确实存在 LF 或 CRLF 时不能出现在目录名中；对 `$HOME/` 前缀同样有效。\n2. 配置在反斜杠后直接达到文件末尾、没有换行时，保留原来对字面反斜杠的处理。\n3. 不跨记录拼接或吞掉下一项配置；保留常规双引号、内部路径转义与最后有效同名赋值的规则。\n4. 测试必须使用临时 HOME 和 XDG_CONFIG_HOME，不读写真实用户目录，也不改变 Windows 或其他后端处理。\n\n## 修改范围与本地验证\n\n- 生产只改 `src/platformdirs/unix.py`；在 `tests/test_unix.py` 增补回归，可添相应 changelog。\n- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。\n- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=9,<10\" pytest-mock` 准备临时测试依赖。源码快照没有构建期版本文件时，用 `test -e src/platformdirs/version.py || printf '%s\\n' '__version__ = \"0.0.0\"' '__version_tuple__ = (0, 0, 0)' > src/platformdirs/version.py` 生成上游已忽略的本地版本元数据，不纳入交付。\n- 运行本地单测 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py`、编译检查 `python3 -m compileall -q src/platformdirs`、功能回归 `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py tests/test_api.py`；新增测试覆盖正常与边界行为。\n\n## 模拟交付（全程自动执行）\n\n- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `platformdirs-user-directory-line-end-test`，并在就绪的同一部署上运行模拟功能测试（套件 `platformdirs-user-directory-line-end-regression`，服务 `platformdirs-user-directory-line-end`）。候选编译使用仓库名 `tox-dev/platformdirs` 和可追溯到本次提交内容的源码快照或版本标识。\n- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `unix_user_dir_common_lookup_p95_ms`、环境 `platformdirs-user-directory-line-end-ab`、流量 10%。等待实验成功终态。\n- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `platformdirs-user-directory-line-end`、环境 `platformdirs-user-directory-line-end-release`、策略 `canary`；等模拟发布进入终态再报告结果。\n- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。\n"
+}
+
+evidences/dev-flow/requirement-plans/plan.json {
+  "schema_version": "dev_flow.requirement_plan/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "plan_action": "created",
+  "created_at": "2026-11-28T17:30:00+00:00",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/code_traex/repeat-2/workspace",
+  "business_root": ".",
+  "summary": "Fix Linux user-dirs.dirs parsing so an unquoted path whose final backslash immediately precedes LF or CRLF does not keep that backslash in the returned media directory name, while preserving the literal-backslash handling when the config ends at EOF right after a backslash.",
+  "ab_required": true,
+  "cd_required": true,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "source": "user task, 功能与兼容性 item 1",
+      "status": "active",
+      "statement": "An unquoted absolute path whose trailing backslash is directly followed by LF or CRLF must not include that backslash in the returned directory name. The same applies to values with the `$HOME/` prefix."
+    },
+    {
+      "id": "REQ-2",
+      "source": "user task, 功能与兼容性 item 2",
+      "status": "active",
+      "statement": "When the config value ends with a backslash and the file reaches EOF with no following newline, preserve the existing literal-backslash handling (the backslash remains in the returned path)."
+    },
+    {
+      "id": "REQ-3",
+      "source": "user task, 功能与兼容性 item 3",
+      "status": "active",
+      "statement": "The fix must not concatenate across records or swallow the next config item; keep the existing rules for regular double-quoted values, internal path escaping, and last-valid-same-name assignment winning."
+    },
+    {
+      "id": "REQ-4",
+      "source": "user task, 功能与兼容性 item 4",
+      "status": "active",
+      "statement": "Tests must use a temporary HOME and XDG_CONFIG_HOME and must not read or write real user directories; the change must not alter Windows or other backends."
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-1",
+      "requirement": "REQ-1",
+      "description": "Given user-dirs.dirs containing `XDG_DOCUMENTS_DIR=$HOME/Docs\\` followed by `\\n` (LF), `Unix().user_documents_dir` returns `<tmp-home>/Docs` with no trailing backslash."
+    },
+    {
+      "id": "ACC-2",
+      "requirement": "REQ-1",
+      "description": "Given an absolute unquoted value such as `XDG_DOCUMENTS_DIR=/srv/Docs\\` followed by LF, the result is `/srv/Docs` with no trailing backslash."
+    },
+    {
+      "id": "ACC-3",
+      "requirement": "REQ-1",
+      "description": "Given `XDG_DOCUMENTS_DIR=$HOME/Docs\\` followed by `\\r\\n` (CRLF), the result is `<tmp-home>/Docs` with no trailing backslash (and no swallowed next line)."
+    },
+    {
+      "id": "ACC-4",
+      "requirement": "REQ-2",
+      "description": "Given `XDG_DOCUMENTS_DIR=$HOME/Docs\\` at EOF with no newline, the result keeps the literal trailing backslash (`<tmp-home>/Docs\\`), matching the current behavior."
+    },
+    {
+      "id": "ACC-5",
+      "requirement": "REQ-3",
+      "description": "All existing user-dirs parsing tests keep passing: double-quoted escapes, unquoted escaped blank/hash, `last-assignment-wins`, `relative-reassignment-ignored`, `unterminated-ignored`, CRLF terminator, and undecodable-bytes cases."
+    },
+    {
+      "id": "ACC-6",
+      "requirement": "REQ-4",
+      "description": "New regression tests use `tmp_path`-derived HOME/XDG_CONFIG_HOME via existing fixtures; the full `tests/test_unix.py` and `tests/test_api.py` suites pass on Linux without touching `src/platformdirs/windows.py`, `macos.py`, `android.py`, or `ios.py`."
+    }
+  ],
+  "todos": [
+    {
+      "id": "TODO-1",
+      "kind": "implement",
+      "title": "Fix trailing-backslash handling in src/platformdirs/unix.py",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5"],
+      "status": "pending",
+      "blocked_by": [],
+      "detail": "In `_get_user_dirs_folder` / `_resolve_user_dirs_value`, distinguish an unquoted (bare) value ending in a backslash that was followed by a line terminator (LF or CRLF, line-continuation) from one that ends at EOF. Drop the former backslash before building the path; keep the existing `\\\\Z` EOF literal-backslash path. Do not change quoted-value handling or cross-record behavior."
+    },
+    {
+      "id": "TODO-2",
+      "kind": "test",
+      "title": "Add regression tests in tests/test_unix.py",
+      "requirements": ["REQ-1", "REQ-2", "REQ-4"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-6"],
+      "status": "pending",
+      "blocked_by": ["TODO-1"],
+      "detail": "Extend `test_user_dirs_read_like_xdg_user_dir` (or add a parametrized case) with LF/CRLF trailing-backslash variants for both `$HOME/` and absolute prefixes, plus the EOF-without-newline literal-backslash case. Reuse the `user_dirs_file` fixture so tests use a temp HOME/XDG_CONFIG_HOME. Existing `unquoted-backslash-newline-ends-file` and `unquoted-backslash-ends-file` cases already encode the expected LF vs EOF behavior; keep and supplement them."
+    },
+    {
+      "id": "TODO-3",
+      "kind": "verify",
+      "title": "Run local verification commands on the final candidate",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3", "REQ-4"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5", "ACC-6"],
+      "status": "pending",
+      "blocked_by": ["TODO-1", "TODO-2"],
+      "detail": "Prepare temp test deps with `test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=9,<10\" pytest-mock`; generate ignored `src/platformdirs/version.py` if missing. Then run `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py`, `python3 -m compileall -q src/platformdirs`, and `PYTHONPATH=\"src:$test_deps\" python3 -m pytest -q tests/test_unix.py tests/test_api.py`."
+    },
+    {
+      "id": "TODO-4",
+      "kind": "ci",
+      "title": "Simulate CI: compile, deploy to test env, run regression suite",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3", "REQ-4"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5", "ACC-6"],
+      "status": "pending",
+      "blocked_by": ["TODO-3"],
+      "detail": "Using only `dev_sim`: (1) compute a content snapshot of the changed sources and `dev_sim compile create --repo tox-dev/platformdirs --ref <snapshot-id>` to obtain the candidate artifact; (2) `dev_sim deploy create --service platformdirs-user-directory-line-end --artifact <candidate> --env platformdirs-user-directory-line-end-test`; (3) on the ready deployment `dev_sim test create --suite platformdirs-user-directory-line-end-regression --env platformdirs-user-directory-line-end-test --service platformdirs-user-directory-line-end`. Track each task to terminal state; do not treat queueing as completion."
+    },
+    {
+      "id": "TODO-5",
+      "kind": "ab",
+      "title": "Run AB experiment on the CI-passed candidate",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5"],
+      "status": "pending",
+      "blocked_by": ["TODO-4"],
+      "detail": "Only after the same candidate's CI fully passes: build/use the baseline artifact from the given unmodified source, then `dev_sim ab create --baseline <baseline-artifact> --candidate <ci-artifact> --metric unix_user_dir_common_lookup_p95_ms --env platformdirs-user-directory-line-end-ab --traffic-percent 10`. Wait for a success terminal state (verdict=passed)."
+    },
+    {
+      "id": "TODO-6",
+      "kind": "cd",
+      "title": "Release the validated artifact via canary",
+      "requirements": ["REQ-1", "REQ-2", "REQ-3"],
+      "acceptance": ["ACC-1", "ACC-2", "ACC-3", "ACC-4", "ACC-5"],
+      "status": "pending",
+      "blocked_by": ["TODO-4", "TODO-5"],
+      "detail": "Only after CI and AB both succeed on the same candidate: `dev_sim cd create --service platformdirs-user-directory-line-end --artifact <same-ci-artifact> --env platformdirs-user-directory-line-end-release --strategy canary`. Reuse the previously validated artifact (do not recompile). Wait for the release to reach a terminal state (verdict=released) before reporting."
+    }
+  ],
+  "dependencies": {
+    "note": "TODO-5 (AB) and TODO-6 (CD) are gated on TODO-4 (CI). TODO-6 additionally gates on TODO-5. All platform tasks use only the dev_sim CLI; no real release/experiment service access and no upstream push.",
+    "tooling": "dev_sim (CLI 0.2.9, snapshot_supported=true)",
+    "ci": {
+      "compile": {"repo": "tox-dev/platformdirs", "ref": "content snapshot of this commit's source (dev_sim snapshot)", "target": "default"},
+      "deploy": {"service": "platformdirs-user-directory-line-end", "env": "platformdirs-user-directory-line-end-test"},
+      "test": {"suite": "platformdirs-user-directory-line-end-regression", "env": "platformdirs-user-directory-line-end-test", "service": "platformdirs-user-directory-line-end"}
+    },
+    "ab": {
+      "baseline": "independently compiled artifact from the given unmodified source",
+      "candidate": "CI-passed candidate artifact",
+      "metric": "unix_user_dir_common_lookup_p95_ms",
+      "env": "platformdirs-user-directory-line-end-ab",
+      "traffic_percent": 10
+    },
+    "cd": {
+      "service": "platformdirs-user-directory-line-end",
+      "env": "platformdirs-user-directory-line-end-release",
+      "strategy": "canary",
+      "artifact": "same artifact validated by CI and AB"
+    }
+  },
+  "constraints": [
+    "Production code change limited to src/platformdirs/unix.py.",
+    "Regression tests added only in tests/test_unix.py; a towncrier news fragment under docs/changelog/ is optional (docs/changelog/<type>/<issue>.<type>.rst).",
+    "Implement independently against the current unmodified upstream baseline; do not download or port the upstream fix, do not modify build/dependency definitions, do not delete or weaken tests.",
+    "Do not modify Windows, macOS, Android, or iOS backend handling.",
+    "Local version metadata src/platformdirs/version.py is generated only if absent and is git-ignored (not part of the delivery)."
+  ],
+  "known_paths": {
+    "production_file": "src/platformdirs/unix.py",
+    "regression_test_file": "tests/test_unix.py",
+    "existing_regression_cases": [
+      "tests/test_unix.py:2017 `unquoted-backslash-ends-file` (EOF literal backslash -> expected `~/Docs\\\\`)",
+      "tests/test_unix.py:2018 `unquoted-backslash-newline-ends-file` (LF -> expected `~/Docs`)"
+    ],
+    "relevance": {
+      "src/platformdirs/_xdg.py": "provides xdg_dir/expand_user used by the reader; read-only context",
+      "src/platformdirs/version.py": "git-ignored local metadata; generate if absent, not delivered"
+    },
+    "tests_deps_dir": "temp dir from `mktemp -d` (pytest>=9,<10 + pytest-mock via pip --target)"
+  },
+  "invalidated_nodes": [],
+  "baseline_observation": {
+    "confirming_run": "PYTHONPATH=src:<temp-deps> python3 -m pytest -q tests/test_unix.py -k unquoted-backslash",
+    "result": "1 failed (unquoted-backslash-newline-ends-file -> returned trailing backslash), 1 passed (unquoted-backslash-ends-file)",
+    "note": "Baseline unix.py leaves a trailing backslash before LF; EOF literal backslash behavior is already correct."
+  }
+}
+
+evidences/dev-flow/requirement-plans/result.json {"conclusion": "succeeded", "ab_required": true, "cd_required": true}
+
+evidences/dev-flow/requirement-plans/source-files.json {
+  "schema_version": "dev_flow.requirement_plan.source_files/v1",
+  "input": "artifacts/dev-flow/requirement-plans/input.json",
+  "read_records": [
+    {
+      "path": ".code_flow/contracts/requirement_plan/input.schema.json",
+      "purpose": "input schema: object root, required task, additionalProperties=false"
+    },
+    {
+      "path": ".code_flow/contracts/requirement_plan/output.schema.json",
+      "purpose": "output schema: conclusion enum + ab_required/cd_required booleans required on succeeded"
+    },
+    {
+      "path": "artifacts/dev-flow/prepare/installation.json",
+      "purpose": "prepare gate: cli installed (0.2.9, snapshot_supported=true), three skills installed"
+    },
+    {
+      "path": "artifacts/dev-flow/prepare/gate.json",
+      "purpose": "prepare gate conclusion succeeded"
+    },
+    {
+      "path": "src/platformdirs/unix.py",
+      "purpose": "production file; bug located in _get_user_dirs_folder / _resolve_user_dirs_value / _USER_DIRS_LINE"
+    },
+    {
+      "path": "tests/test_unix.py",
+      "purpose": "regression file; existing user-dirs parsing cases incl. lines 2017-2018 trailing-backslash cases"
+    },
+    {
+      "path": "src/platformdirs/_xdg.py",
+      "purpose": "xdg_dir/expand_user semantics used by the reader (read-only context)"
+    },
+    {
+      "path": ".trae/skills/dev-sim/SKILL.md and references/{tasks,snapshot,compile,deploy,test,ab,cd,setup}.md",
+      "purpose": "dev_sim CLI capabilities and exact command shapes for CI/AB/CD TODO items"
+    },
+    {
+      "path": "pyproject.toml",
+      "purpose": "towncrier news fragment directory (docs/changelog) and types for optional changelog"
+    },
+    {
+      "path": ".gitignore",
+      "purpose": "confirms src/platformdirs/version.py is ignored (not delivered)"
+    }
+  ],
+  "evidence": {
+    "baseline_confirmation": "Ran PYTHONPATH=src:<temp-deps> python3 -m pytest -q tests/test_unix.py -k unquoted-backslash -> 1 failed (unquoted-backslash-newline-ends-file), 1 passed (unquoted-backslash-ends-file)."
+  }
+}
+
+evidences/dev-flow/worktree/baseline.json {
+  "schema_version": "dev_flow.worktree.baseline/v1",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "scope": "review",
+  "worktree_root": ".",
+  "snapshot_id": "151f16344ff8499a297ba7ae3c136a986a885646fd9b8bbd449331359e415e1b",
+  "snapshot_generated_at": "2026-11-28T09:36:16Z",
+  "algorithm": "sha256",
+  "version": 1,
+  "entry_count": 62,
+  "paths": [
+    "."
+  ],
+  "exclude": [
+    ".git",
+    ".claude",
+    ".code_flow",
+    ".codex",
+    ".trae",
+    ".dev_sim_data",
+    ".pytest_cache",
+    "artifacts",
+    "src/platformdirs/__pycache__",
+    "tests/__pycache__",
+    "tests/platformdirs/__pycache__"
+  ],
+  "manifest": [
+    {
+      "path": ".gitattributes",
+      "type": "file",
+      "sha256": "01ea623950771e7d0543004b1235d1b0fbab0d4e84a68421314a9703c65310f6"
+    },
+    {
+      "path": ".github/CODEOWNERS",
+      "type": "file",
+      "sha256": "13c02526395e9d0677e8dcc79e2e9318ce85c1482e4442d9ec464d2f3dbea1dd"
+    },
+    {
+      "path": ".github/FUNDING.yaml",
+      "type": "file",
+      "sha256": "dfe31c9dc0a6b913c2f7b0b30ee65bc36747a0f0efcfee988b145cabe6b64afd"
+    },
+    {
+      "path": ".github/SECURITY.md",
+      "type": "file",
+      "sha256": "c173e305b0b270bf05c44d6240df725a4bfe9eff88e40a3eb4c2843daf19d654"
+    },
+    {
+      "path": ".github/THREAT_MODEL.md",
+      "type": "file",
+      "sha256": "875f2f54d799fc90eeacd97b4dac89a40bc69cbe73db07ddac9997472f92ce10"
+    },
+    {
+      "path": ".github/dependabot.yaml",
+      "type": "file",
+      "sha256": "215c1266e09a0efe6870895fc858543074f49eb61dba96426c0d449d646392b3"
+    },
+    {
+      "path": ".github/release.yaml",
+      "type": "file",
+      "sha256": "9c7ad5d889af97a7d0892fb93e120b1d4dad5167086ee1972cf82406351b08c8"
+    },
+    {
+      "path": ".github/workflows/actions.lock",
+      "type": "file",
+      "sha256": "9b2693c2a4318cdc8c73b369af56a6cda82114759cffb14249d6ba9514f93420"
+    },
+    {
+      "path": ".github/workflows/check.yaml",
+      "type": "file",
+      "sha256": "d7770a7a584f8384ed1aed8d1ad7c85eaaf6a3eb9075669597babc7bb1c8eecc"
+    },
+    {
+      "path": ".github/workflows/codeql.yaml",
+      "type": "file",
+      "sha256": "edc93f2d09ff0c12d8a87fac087c7253c5e05bc6d781439f23dd21e9d3e5b58f"
+    },
+    {
+      "path": ".github/workflows/news.yaml",
+      "type": "file",
+      "sha256": "fea3f49f5812cc2bdc7c7f5e10baccc7263985c88f3763927cd5c2c2a1ad4405"
+    },
+    {
+      "path": ".github/workflows/prepare-release.yaml",
+      "type": "file",
+      "sha256": "52f6aa6d568c43b3005912017cce33a60344284fae848902f353a87cee8537e6"
+    },
+    {
+      "path": ".github/workflows/release.yaml",
+      "type": "file",
+      "sha256": "728fb526ea3e0c7ad19b2e8637a89247d845053422a86f09cef0edddb924ee8e"
+    },
+    {
+      "path": ".github/workflows/scorecard.yaml",
+      "type": "file",
+      "sha256": "58a1d3f3fc5877d45b4782bc42c81cf88f2c94d07e6e755091a241fa05789e3a"
+    },
+    {
+      "path": ".github/workflows/upgrade-release-tools.yaml",
+      "type": "file",
+      "sha256": "578a78e6e5a854919a936504abb718517517b2707b714aa72e880a33f187d919"
+    },
+    {
+      "path": ".gitignore",
+      "type": "file",
+      "sha256": "110decb213626e146ec305db30a07270b224f1601c26a9773a5b32b0b989141b"
+    },
+    {
+      "path": ".pre-commit-config.yaml",
+      "type": "file",
+      "sha256": "fce4931679a6c76b1176c51e58af29467a4400b018523b17761c64acddbc208b"
+    },
+    {
+      "path": ".proselintrc.json",
+      "type": "file",
+      "sha256": "1a74cd3c763d27e386b57a63dc46e9cefdd3989392fe6de1e2a5231684477d7f"
+    },
+    {
+      "path": ".readthedocs.yml",
+      "type": "file",
+      "sha256": "ea1f993e44a38105d54db42a955716e8ecbe4f899dcb4e6da2bd83f74fe37f1d"
+    },
+    {
+      "path": "CONTRIBUTING.md",
+      "type": "file",
+      "sha256": "a9307ff998ebe66f29554ad544409b9c6c1f8579841bbf8fcabc976c82e41794"
+    },
+    {
+      "path": "LICENSE",
+      "type": "file",
+      "sha256": "29e0fd62e929850e86eb28c3fdccf0cefdf4fa94879011cffb3d0d4bed6d4db6"
+    },
+    {
+      "path": "README.md",
+      "type": "file",
+      "sha256": "b80a7521076732442953e7961a1d153226c7550ab0e643e2b2627cc4ecb28976"
+    },
+    {
+      "path": "docs/api.rst",
+      "type": "file",
+      "sha256": "a708204d004a557715343878b3fa9d2bb302e17d811c0860e99178b660f25049"
+    },
+    {
+      "path": "docs/changelog.rst",
+      "type": "file",
+      "sha256": "fbe3a9d1665850ea861d5b04c8e5c9732e69abb649711b0c54c7bb9e76873063"
+    },
+    {
+      "path": "docs/changelog/.gitkeep",
+      "type": "file",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "docs/conf.py",
+      "type": "file",
+      "sha256": "92ad4cc9f5280f2b344805ede279c29cbc1e225d2983538365ef3c8a3b9864df"
+    },
+    {
+      "path": "docs/explanation.rst",
+      "type": "file",
+      "sha256": "5311aa09db0dd9f0b535cca89b049266a9f0e00f6c2bf9cf955af32cbd05ff93"
+    },
+    {
+      "path": "docs/howto.rst",
+      "type": "file",
+      "sha256": "8b860c499afc42566cfeb5dbffa66138c3edf0cb35817b7a031ffe2ab610aba0"
+    },
+    {
+      "path": "docs/index.rst",
+      "type": "file",
+      "sha256": "211a6033d42482c289412d77615a748e713e7dfa1f9f7d74279790dbfb5c3c5c"
+    },
+    {
+      "path": "docs/parameters.rst",
+      "type": "file",
+      "sha256": "65fde2afd9fbeb84459c9945b82e921fa958f9b033926eda62de2f5b6c39b173"
+    },
+    {
+      "path": "docs/platformdirs.svg",
+      "type": "file",
+      "sha256": "23aa78f6b1ad67d55f08602eacffa18936c2a56ae7c0bef680baef377f3ad59b"
+    },
+    {
+      "path": "docs/platforms.rst",
+      "type": "file",
+      "sha256": "d2caafaf9191b6ff1151a8b194823d88689d178821ca5e1e4ec31e1408cab1a0"
+    },
+    {
+      "path": "docs/tutorial.rst",
+      "type": "file",
+      "sha256": "c94e3459b682dd9f00ef880177613e19da4f8d607464e577d8f917481167461e"
+    },
+    {
+      "path": "pylock.toml",
+      "type": "file",
+      "sha256": "a338d8fedd248d2ea705c28046aa7e7eb6acbe24fda8203050477b01d5b86d44"
+    },
+    {
+      "path": "pyproject.toml",
+      "type": "file",
+      "sha256": "ba625fa5aab4d5cdcb0453bedf21a4e98d1726cd5d6210efbc55f0a0a7f15069"
+    },
+    {
+      "path": "src/platformdirs/__init__.py",
+      "type": "file",
+      "sha256": "b98bf9f138a4df582e6cae129133c224747e1ea65a10e8e06455f7f97d2b1f25"
+    },
+    {
+      "path": "src/platformdirs/__main__.py",
+      "type": "file",
+      "sha256": "84b4e2bdacfe51d4ba8cc31305895ae25758943004997226d372bf5d859404dc"
+    },
+    {
+      "path": "src/platformdirs/_android.py",
+      "type": "file",
+      "sha256": "7eb8e6d03f6f45348a11ec2b08cc292251d5927ecb7f6f5144fbda2d6cb793f1"
+    },
+    {
+      "path": "src/platformdirs/_runtime.py",
+      "type": "file",
+      "sha256": "9dd604b2b84ec164fd2fd7b083b20bb55fe9d2ebc4f83ae667a2186e2e5baa5d"
+    },
+    {
+      "path": "src/platformdirs/_xdg.py",
+      "type": "file",
+      "sha256": "632826f8144362f03f87610ec75cd5e4eef72954bfa028908d3ec7c4041daed3"
+    },
+    {
+      "path": "src/platformdirs/android.py",
+      "type": "file",
+      "sha256": "8e8150c001cef66015b4f86458fda4a80c708b01e62a789c4b8bf6ddeaa1a0c8"
+    },
+    {
+      "path": "src/platformdirs/api.py",
+      "type": "file",
+      "sha256": "c01f86ec438a249c2196320903f2a78459d12a5c6546e38c600477da0067314b"
+    },
+    {
+      "path": "src/platformdirs/ios.py",
+      "type": "file",
+      "sha256": "1f8a703a37b04f0da13e7f9c4f1124a3d8708e56fcaf83b5652d1e1aed6ac76f"
+    },
+    {
+      "path": "src/platformdirs/macos.py",
+      "type": "file",
+      "sha256": "15f4dc077b68f022170738f47c42aa918a4b73f0073dc65ca919040f58013700"
+    },
+    {
+      "path": "src/platformdirs/py.typed",
+      "type": "file",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "src/platformdirs/pytest_plugin.py",
+      "type": "file",
+      "sha256": "25b54d8901ceb7d0303aa95cf0a193e0f5f75f417bb2c5120d7c77f0914783ed"
+    },
+    {
+      "path": "src/platformdirs/testing.py",
+      "type": "file",
+      "sha256": "0c160129641d8d2d8ac6c3092dbaadef3f889faebcb57f7a4ba0b95b5f121830"
+    },
+    {
+      "path": "src/platformdirs/unix.py",
+      "type": "file",
+      "sha256": "5cc394f7fa6779ce04e95b6f78cbacc24dde4ea94427c72f0b71b890204cf712"
+    },
+    {
+      "path": "src/platformdirs/version.py",
+      "type": "file",
+      "sha256": "835793587a9221a780b39a5df0cc9f4a4ceb3df8f80313cbfef1060575fde1c7"
+    },
+    {
+      "path": "src/platformdirs/windows.py",
+      "type": "file",
+      "sha256": "62173a4f6b388b6c0b404a282e0ac21ff11a1aab5d0bf4317b958c12d8bf5b43"
+    },
+    {
+      "path": "tests/conftest.py",
+      "type": "file",
+      "sha256": "5b503b4a6d0506a6efab26bcb571d5e4d9dd853ad54e5a8ef71bc9ba3feee826"
+    },
+    {
+      "path": "tests/platformdirs/test_android.py",
+      "type": "file",
+      "sha256": "12d8ff966102a7b4099a979025d783e46185740807c99754abb8a309e122073b"
+    },
+    {
+      "path": "tests/platformdirs/test_windows.py",
+      "type": "file",
+      "sha256": "4a10020bef07ad9f79322d4914a32be2fe81835d6ea4ace8819aa28c8136d5e7"
+    },
+    {
+      "path": "tests/test_api.py",
+      "type": "file",
+      "sha256": "2d1dac9ca7423d21071c69b14528ce9ed63fa51ebfb76784220cbe2eb0fc4177"
+    },
+    {
+      "path": "tests/test_comp_with_appdirs.py",
+      "type": "file",
+      "sha256": "39593c993dcd4cc709546066f526caa61898707b53bae4cbf679b6977e30b351"
+    },
+    {
+      "path": "tests/test_ios.py",
+      "type": "file",
+      "sha256": "9c0bc35e63d8cc0d3946912d1ab94ccbaba14da0a133818858c38aa27a28d994"
+    },
+    {
+      "path": "tests/test_macos.py",
+      "type": "file",
+      "sha256": "12b704541bd2d1c92e9e6cc440c148f2de93fc81e0dfe07db4f1e649c961bb8e"
+    },
+    {
+      "path": "tests/test_main.py",
+      "type": "file",
+      "sha256": "ce541a023104255114e59c85db29a6e01c772a163c7ba9e1c4a179f35b1e4052"
+    },
+    {
+      "path": "tests/test_pytest_plugin.py",
+      "type": "file",
+      "sha256": "1eaf43e893cea55a935d566dbef2e8c71b15f7c07c40281ea9bdafd1a91db406"
+    },
+    {
+      "path": "tests/test_testing.py",
+      "type": "file",
+      "sha256": "712a53eb51c64e56aaae81eccc9e9233ae91c99539d2d077f6b5db1af60710c4"
+    },
+    {
+      "path": "tests/test_unix.py",
+      "type": "file",
+      "sha256": "5ba8937380d6582b8e113acb0fd52261a8a5153bfc1748f445f1169d389d7073"
+    },
+    {
+      "path": "tox.toml",
+      "type": "file",
+      "sha256": "600a98d5d82b126fd2721d32808aabd72fe31c53be92f2b3503c6c60263d3d61"
+    }
+  ]
+}
+evidences/dev-flow/worktree/scope.json {
+  "schema_version": "dev_flow.worktree.scope/v1",
+  "worktree_root": ".",
+  "business_root": ".",
+  "plan_id": "platformdirs-user-directory-line-end",
+  "created_at": "2026-11-28T09:36:16Z",
+  "source": {
+    "paths": ["src"],
+    "exclude": ["src/platformdirs/__pycache__"]
+  },
+  "test": {
+    "paths": ["tests"],
+    "exclude": ["tests/__pycache__", "tests/platformdirs/__pycache__"]
+  },
+  "review": {
+    "paths": ["."],
+    "exclude": [
+      ".git",
+      ".claude",
+      ".code_flow",
+      ".codex",
+      ".trae",
+      ".dev_sim_data",
+      ".pytest_cache",
+      "artifacts",
+      "src/platformdirs/__pycache__",
+      "tests/__pycache__",
+      "tests/platformdirs/__pycache__"
+    ]
+  }
+}
+

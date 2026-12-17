@@ -1,0 +1,113 @@
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..ea2eaf6 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -3,6 +3,7 @@ import re
+ import random
+ import string
+ import threading
++from unittest import mock
+ from tests import unittest, OrderedDict
+ 
+ from jmespath import parser
+@@ -295,6 +296,54 @@ class TestMergedLists(unittest.TestCase):
+ 
+ 
+ class TestParserCaching(unittest.TestCase):
++    def setUp(self):
++        # The parse cache is class-level and shared across Parser
++        # instances and tests, so clear it for deterministic eviction
++        # ordering assertions.
++        parser.Parser.purge()
++
++    def test_cache_max_size(self):
++        self.assertEqual(parser.Parser._MAX_SIZE, 512)
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++        self.assertLessEqual(
++            len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
++    def test_cache_evicts_oldest_entries_in_fifo_order(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        cache = parser.Parser._CACHE
++        # Parse one more expression than the cache can hold so that the
++        # first (oldest) entry is evicted.
++        for i in range(max_size + 1):
++            p.parse('foo%s' % i)
++        self.assertEqual(len(cache), max_size)
++        # The oldest entry (foo0) is evicted, the next oldest (foo1) is
++        # retained, and the newest entry (foo{max_size}) is present.
++        self.assertNotIn('foo0', cache)
++        self.assertIn('foo1', cache)
++        self.assertIn('foo%s' % max_size, cache)
++        # Inserting one more entry evicts exactly one entry, keeping the
++        # cache at capacity rather than clearing it wholesale.
++        p.parse('foo%s' % (max_size + 1))
++        self.assertEqual(len(cache), max_size)
++        self.assertNotIn('foo1', cache)
++        self.assertIn('foo%s' % (max_size + 1), cache)
++
++    def test_cache_hit_does_not_reorder_entries(self):
++        p = parser.Parser()
++        expressions = ['bar%s' % i for i in range(20)]
++        for expression in expressions:
++            p.parse(expression)
++        order_before = list(parser.Parser._CACHE.keys())
++        # Hit entries across the insertion order, including the oldest
++        # and a middle entry.
++        p.parse('bar10')
++        p.parse('bar5')
++        p.parse('bar0')
++        self.assertEqual(list(parser.Parser._CACHE.keys()), order_before)
++
+     def test_compile_lots_of_expressions(self):
+         # We have to be careful here because this is an implementation detail
+         # that should be abstracted from the user, but we need to make sure we
+@@ -348,6 +397,45 @@ class TestParserCaching(unittest.TestCase):
+ 
+         self.assertEqual(errors, [])
+ 
++    def _assert_eviction_race_returns_without_caching(self, expression, exc):
++        cache = parser.Parser._CACHE
++        # Fill the shared cache to capacity so parse() enters the eviction
++        # path, without paying for 512 parses.  The exact entry values are
++        # irrelevant; only the capacity matters for triggering eviction.
++        cache.clear()
++        for i in range(parser.Parser._MAX_SIZE):
++            cache['stale%s' % i] = object()
++        p = parser.Parser()
++        # Inject the race at the eviction boundary: make eviction raise the
++        # exception a concurrent modification would produce.
++        with mock.patch.object(
++                parser.Parser, '_free_cache_entries', side_effect=exc):
++            result = p.parse(expression)
++        # The caller still receives a normally parsed result...
++        self.assertIsInstance(result, parser.ParsedResult)
++        self.assertEqual(result.expression, expression)
++        # ...but the raced eviction is skipped and the result is not
++        # written back into the cache.
++        self.assertNotIn(expression, cache)
++
++    def test_eviction_race_oldest_key_already_deleted(self):
++        # Another thread removed the oldest key between reading it and
++        # deleting it; the eviction degrades to a no-op (KeyError).
++        self._assert_eviction_race_returns_without_caching(
++            'race_key_deleted', KeyError('stale0'))
++
++    def test_eviction_race_cache_resized_during_iteration(self):
++        # The cache changed size while the oldest key was being fetched;
++        # the eviction degrades to a no-op (RuntimeError).
++        self._assert_eviction_race_returns_without_caching(
++            'race_cache_resized', RuntimeError('dictionary changed size'))
++
++    def test_eviction_race_cache_already_empty(self):
++        # The cache became empty between the size check and eviction; the
++        # eviction degrades to a no-op (StopIteration).
++        self._assert_eviction_race_returns_without_caching(
++            'race_cache_empty', StopIteration())
++
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):

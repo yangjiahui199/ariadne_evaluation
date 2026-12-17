@@ -1,0 +1,215 @@
+ M README.md
+ M jp.go
+?? .ariadne/
+?? .claude/
+?? .codex/
+?? .trae/
+?? artifacts/
+?? coverage.out
+?? jp_subprocess_test.go
+?? jp_test.go
+=== DIFF STAT vs HEAD ===
+ README.md |  75 +++++++++++++
+ jp.go     | 354 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 403 insertions(+), 26 deletions(-)
+=== jp.go diff (baseline -> current) ===
+diff --git a/jp.go b/jp.go
+index c8e284b..de697a7 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,17 +1,39 @@
+ package main
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strconv"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++const (
++	defaultMaxRecordBytes = 1048576
++	maxRecordBytesLimit   = 67108864
++)
++
++// Exit codes used by the --jsonl mode.  Exit code 1 is the generic
++// usage/argument error and is returned by errMsg.
++const (
++	exitOK        = 0
++	exitRecordErr = 2
++	exitIOErr     = 3
++)
++
++// stderr is a package-level writer so tests can capture error output without
++// redirecting the process-level os.Stderr.
++var stderr io.Writer = os.Stderr
++
+ func main() {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+@@ -19,10 +41,17 @@ func main() {
+ 	app.Usage = "jp [<options>] <expression>"
+ 	app.Author = ""
+ 	app.Email = ""
+-	app.Flags = []cli.Flag{
++	app.Flags = appFlags()
++	app.Action = runMainAndExit
++
++	app.Run(os.Args)
++}
++
++func appFlags() []cli.Flag {
++	return []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,10 +70,34 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records (one JSON document per line) and apply the JMESPath expression to each record.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "For --jsonl input: what to do when a record fails (bad JSON, multiple JSON values, trailing garbage, or evaluation error). Valid values are \"stop\" (default) and \"skip\".",
++		},
++		cli.StringFlag{
++			Name:  "max-record-bytes",
++			Value: strconv.Itoa(defaultMaxRecordBytes),
++			Usage: "For --jsonl input: maximum record length in bytes, excluding the line terminator (LF or CRLF). Must be between 1 and 67108864.",
++		},
++		cli.StringFlag{
++			Name:  "query-alias",
++			Usage: "For --jsonl input: use a predefined query alias (alias_k037, alias_k081, or alias_k109) instead of an expression. Cannot be combined with an expression argument or --expr-file.",
++		},
+ 	}
+-	app.Action = runMainAndExit
++}
+ 
+-	app.Run(os.Args)
++// queryAliases maps the supported --query-alias names to their JMESPath
++// expressions.  The expressions are copied character-for-character from the
++// old client query alias table provided in the session's first message.
++var queryAliases = map[string]string{
++	"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++	"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++	"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -52,15 +105,51 @@ func runMainAndExit(c *cli.Context) {
+ }
+ 
+ func errMsg(msg string, a ...interface{}) int {
+-	fmt.Fprintf(os.Stderr, msg, a...)
+-	fmt.Fprintln(os.Stderr)
++	fmt.Fprintf(stderr, msg, a...)
++	fmt.Fprintln(stderr)
+ 	return 1
+ }
+ 
++func reportSyntaxError(err error) int {
++	if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++		return errMsg("%s\n%s\n",
++			syntaxError,
++			syntaxError.HighlightLocation())
++	}
++	return errMsg("%s", err)
++}
++
+ func runMain(c *cli.Context) int {
++	isJSONL := c.Bool("jsonl")
++	exprFile := c.String("expr-file")
++	queryAlias := c.String("query-alias")
++
++	if isJSONL {
++		if c.Bool("ast") {
++			return errMsg("--ast cannot be combined with --jsonl")
++		}
++		if c.Bool("unquoted") {
++			return errMsg("--unquoted cannot be combined with --jsonl")
++		}
++		if exprFile != "" && len(c.Args()) > 0 {
++			return errMsg("provide either an expression argument or --expr-file, not both")
++		}
++		if queryAlias != "" && (exprFile != "" || len(c.Args()) > 0) {
++			return errMsg("--query-alias cannot be combined with an expression argument or --expr-file")
++		}
++	} else if queryAlias != "" {
++		return errMsg("--query-alias is only valid with --jsonl")
++	}
++
+ 	var expression string
+-	if c.String("expr-file") != "" {
+-		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
++	if queryAlias != "" {
++		var ok bool
++		expression, ok = queryAliases[queryAlias]
++		if !ok {
++			return errMsg("unknown --query-alias %q (supported: alias_k037, alias_k081, alias_k109)", queryAlias)
++		}
++	} else if exprFile != "" {
++		byteExpr, err := ioutil.ReadFile(exprFile)
+ 		expression = string(byteExpr)
+ 		if err != nil {
+ 			return errMsg("Error opening expression file: %s", err)
+@@ -75,29 +164,242 @@ func runMain(c *cli.Context) int {
+ 		parser := jmespath.NewParser()
+ 		parsed, err := parser.Parse(expression)
+ 		if err != nil {
+-			if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+-				return errMsg("%s\n%s\n",
+-					syntaxError,
+-					syntaxError.HighlightLocation())
+-			}
+-			return errMsg("%s", err)
++			return reportSyntaxError(err)
+ 		}
+ 		fmt.Println("")
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
+-	var input interface{}
+-	var jsonParser *json.Decoder
++	if isJSONL {
++		onError := c.String("on-error")
++		if onError != "stop" && onError != "skip" {
++			return errMsg("Invalid --on-error value: %q (must be \"stop\" or \"skip\")", onError)
++		}
++		maxRecordBytes, err := strconv.Atoi(c.String("max-record-bytes"))
++		if err != nil || maxRecordBytes < 1 || maxRecordBytes > maxRecordBytesLimit {
++			return errMsg("Invalid --max-record-bytes value: %q (must be an integer between 1 and %d)", c.String("max-record-bytes"), maxRecordBytesLimit)
++		}
++		return runJSONL(c, expression, onError, maxRecordBytes)
++	}
++	if c.IsSet("on-error") {
++		return errMsg("--on-error is only valid with --jsonl")
++	}
++	if c.IsSet("max-record-bytes") {
++		return errMsg("--max-record-bytes is only valid with --jsonl")
++	}
++	return runSingle(c, expression)
++}
++
++// runJSONL applies the JMESPath expression to each JSON record in a
++// newline-delimited stream.  The expression is compiled exactly once and each
++// record is evaluated and written as soon as it is read.

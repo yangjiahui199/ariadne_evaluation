@@ -1,0 +1,285 @@
+<<< BEGIN context-061 >>>
+Source: tests/test_arguments.py, lines 281-560 (baseline 06b2a678741131fd577ce170e23e5ca0aeba0309)
+
+    An exposed option is the exception, since it already refuses them.
+    """
+    spec = form.format(decl=decl)
+
+    if cls is click.Option:
+        with pytest.raises(TypeError, match="Could not determine name"):
+            cls([spec])
+        return
+
+    with pytest.warns(DeprecationWarning, match="not a valid Python identifier"):
+        param = cls([spec])
+
+    assert not param.name.isidentifier()
+
+
+@pytest.mark.parametrize(("cls", "form"), PARAM_KINDS)
+@pytest.mark.parametrize(
+    "char",
+    [
+        pytest.param("\N{ZERO WIDTH JOINER}", id="zero-width-joiner"),
+        pytest.param("\N{ZERO WIDTH NON-JOINER}", id="zero-width-non-joiner"),
+    ],
+)
+def test_parameter_name_identifier_check_follows_the_unicode_table(cls, form, char):
+    """Python 3.13 allows unicode zero-width joiner and non-joiner in identifiers."""
+    name = f"a{char}b"
+    assert name.isidentifier() == (sys.version_info >= (3, 13))
+    decl = form.format(decl=name)
+
+    if name.isidentifier():
+        assert cls([decl]).name == name
+        return
+
+    if cls is click.Option:
+        with pytest.raises(TypeError, match="Could not determine name"):
+            cls([decl])
+        return
+
+    with pytest.warns(DeprecationWarning, match="not a valid Python identifier"):
+        assert cls([decl]).name == name
+
+
+@pytest.mark.parametrize(
+    ("decorator", "decl", "argv"),
+    [
+        pytest.param(click.argument, "ﬁ", ["value"], id="argument"),
+        pytest.param(click.option, "--ﬁ", ["--ﬁ", "value"], id="option"),
+    ],
+)
+def test_parameter_name_is_not_nfkc_normalized(runner, decorator, decl, argv):
+    """``str.isidentifier()`` is not the test for "can be a parameter name".
+
+    Python normalizes an identifier written in source to NFKC, so the ligature
+    "fi" compiles to the two letters. ``_parse_decls`` runs no normalization,
+    so the name keeps the ligature and only ``**kwargs`` can carry it.
+    """
+
+    @click.command()
+    @decorator(decl)
+    def cmd(**kwargs):
+        click.echo(repr(kwargs))
+
+    name = cmd.params[0].name
+    assert name == "ﬁ"
+    assert name.isidentifier()
+    assert unicodedata.normalize("NFKC", name) == "fi"
+
+    result = runner.invoke(cmd, argv)
+    assert not result.exception
+    assert result.output == "{'ﬁ': 'value'}\n"
+
+
+def test_argument_name_keeps_its_normalization_form(runner):
+    """A composed and a decomposed declaration are two distinct arguments.
+
+    Both render as ``café`` and both are valid identifiers, so the pair
+    coexists on one command with nothing on screen to tell them apart.
+    """
+    decomposed = "cafe\N{COMBINING ACUTE ACCENT}"
+    composed = unicodedata.normalize("NFC", decomposed)
+
+    @click.command()
+    @click.argument(composed)
+    @click.argument(decomposed)
+    def cmd(**kwargs):
+        click.echo(repr(sorted(kwargs)))
+
+    assert [p.name for p in cmd.params] == [composed, decomposed]
+
+    result = runner.invoke(cmd, ["one", "two"])
+    assert not result.exception
+    assert result.output == f"['{decomposed}', '{composed}']\n"
+
+
+def test_argument_name_case_transform_can_collide(runner):
+
+    @click.command()
+    @click.argument("Foo-Bar")
+    @click.argument("foo_bar")
+    def cmd(**kwargs):
+        click.echo(repr(kwargs))
+
+    with pytest.warns(UserWarning, match="is used by an argument"):
+        result = runner.invoke(cmd, ["one", "two"], catch_exceptions=False)
+
+    assert result.output == "{'foo_bar': 'two'}\n"
+
+
+def test_argument_name_can_collide_with_an_option(runner):
+
+    @click.command()
+    @click.option("--foo-bar")
+    @click.argument("Foo-Bar", required=False)
+    def cmd(**kwargs):
+        click.echo(repr(kwargs))
+
+    assert [p.name for p in cmd.params] == ["foo_bar", "foo_bar"]
+
+    with pytest.warns(UserWarning, match="is used by an argument"):
+        result = runner.invoke(
+            cmd, ["--foo-bar", "from-option", "from-argument"], catch_exceptions=False
+        )
+
+    assert result.output == "{'foo_bar': 'from-argument'}\n"
+
+
+def test_argument_has_no_auto_envvar(runner):
+    """An argument reads only the envvars it names, never a derived one."""
+
+    @click.command()
+    @click.argument("Foo-Bar", required=False)
+    def cmd(**kwargs):
+        click.echo(repr(kwargs))
+
+    result = runner.invoke(
+        cmd, [], auto_envvar_prefix="TEST", env={"TEST_FOO_BAR": "foo"}
+    )
+    assert not result.exception
+    assert result.output == "{'foo_bar': None}\n"
+
+
+@pytest.mark.parametrize(
+    ("env", "expect"),
+    [
+        pytest.param({"ArG": "foo"}, "'foo'", id="exact"),
+        pytest.param({"ARG": "foo"}, "None", id="upper"),
+        pytest.param({"arg": "foo"}, "None", id="lower"),
+    ],
+)
+def test_argument_explicit_envvar_case_sensitivity(runner, env, expect):
+    """An argument matches its named envvar exactly, like an option does.
+
+    And loses the distinction on Windows, like an option does.
+    """
+
+    @click.command()
+    @click.argument("arg", envvar="ArG", required=False)
+    def cmd(arg):
+        click.echo(repr(arg))
+
+    result = runner.invoke(cmd, [], env=env)
+    assert not result.exception
+    if ENV_NAMES_ARE_CASE_INSENSITIVE:
+        expect = "'foo'"
+    assert result.output == f"{expect}\n"
+
+
+def test_bytes_args(runner, monkeypatch):
+    @click.command()
+    @click.argument("arg")
+    def from_bytes(arg):
+        assert isinstance(arg, str), (
+            "UTF-8 encoded argument should be implicitly converted to Unicode"
+        )
+
+    # Simulate empty locale environment variables
+    monkeypatch.setattr(sys, "getfilesystemencoding", lambda: "utf-8")
+    monkeypatch.setattr(sys, "getdefaultencoding", lambda: "utf-8")
+    # sys.stdin.encoding is readonly, needs some extra effort to patch.
+    stdin = mock.Mock(wraps=sys.stdin)
+    stdin.encoding = "utf-8"
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    runner.invoke(
+        from_bytes,
+        ["Something outside of ASCII range: 林".encode()],
+        catch_exceptions=False,
+    )
+
+
+def test_file_args(runner, tmp_path):
+    @click.command()
+    @click.argument("input", type=click.File("rb"))
+    @click.argument("output", type=click.File("wb"))
+    def inout(input, output):
+        while True:
+            chunk = input.read(1024)
+            if not chunk:
+                break
+            output.write(chunk)
+
+    hello = tmp_path / "hello.txt"
+    result = runner.invoke(inout, ["-", str(hello)], input="Hey!")
+    assert result.output == ""
+    assert result.exit_code == 0
+    assert hello.read_bytes() == b"Hey!"
+
+    result = runner.invoke(inout, [str(hello), "-"])
+    assert result.output == "Hey!"
+    assert result.exit_code == 0
+
+
+def test_path_allow_dash(runner):
+    @click.command()
+    @click.argument("input", type=click.Path(allow_dash=True))
+    def foo(input):
+        click.echo(input)
+
+    result = runner.invoke(foo, ["-"])
+    assert result.output == "-\n"
+    assert result.exit_code == 0
+
+
+def test_file_atomics(runner, tmp_path):
+    @click.command()
+    @click.argument("output", type=click.File("wb", atomic=True))
+    def inout(output):
+        output.write(b"Foo bar baz\n")
+        output.flush()
+        with open(output.name, "rb") as f:
+            old_content = f.read()
+            assert old_content == b"OLD\n"
+
+    foo = tmp_path / "foo.txt"
+    foo.write_bytes(b"OLD\n")
+    result = runner.invoke(inout, [str(foo)], input="Hey!", catch_exceptions=False)
+    assert result.output == ""
+    assert result.exit_code == 0
+    assert foo.read_bytes() == b"Foo bar baz\n"
+
+
+def test_stdout_default(runner):
+    @click.command()
+    @click.argument("output", type=click.File("w"), default="-")
+    def inout(output):
+        output.write("Foo bar baz\n")
+        output.flush()
+
+    result = runner.invoke(inout, [])
+    assert not result.exception
+    assert result.output == "Foo bar baz\n"
+    assert result.stdout == "Foo bar baz\n"
+    assert not result.stderr
+
+
+@pytest.mark.parametrize(
+    ("nargs", "value", "expect"),
+    [
+        (2, "", None),
+        (2, "a", "Takes 2 values but 1 was given."),
+        (2, "a b", ("a", "b")),
+        (2, "a b c", "Takes 2 values but 3 were given."),
+        (-1, "a b c", ("a", "b", "c")),
+        (-1, "", ()),
+    ],
+)
+def test_nargs_envvar(runner, nargs, value, expect):
+    if nargs == -1:
+        param = click.argument("arg", envvar="X", nargs=nargs)
+    else:
+        param = click.option("--arg", envvar="X", nargs=nargs)
+
+    @click.command()
+    @param
+    def cmd(arg):
+        return arg
+
+    result = runner.invoke(cmd, env={"X": value}, standalone_mode=False)
+
+    if isinstance(expect, str):
+
+<<< END context-061 >>>

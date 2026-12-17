@@ -1,0 +1,146 @@
+diff --git a/simplejson/_speedups.c b/simplejson/_speedups.c
+index 361da86..ad9100e 100644
+--- a/simplejson/_speedups.c
++++ b/simplejson/_speedups.c
+@@ -138,6 +138,11 @@ typedef struct {
+     PyObject *JSON_attr_sort;         /* "sort" */
+     PyObject *JSON_attr_encoded_json; /* "encoded_json" */
+     PyObject *JSON_attr_add_note;     /* "add_note" (PEP 678, 3.11+) */
++    /* Interned Decimal method names used to canonicalize non-finite
++     * Decimal values (NaN / sNaN / ±Infinity) under the float policy. */
++    PyObject *Decimal_is_finite;      /* "is_finite" */
++    PyObject *Decimal_is_nan;         /* "is_nan" */
++    PyObject *Decimal_is_signed;      /* "is_signed" */
+     PyObject *RawJSONType;
+     PyObject *JSONDecodeError;
+ } _speedups_state;
+@@ -429,6 +434,8 @@ static PyObject *
+ encoder_long_to_str(PyObject *obj);
+ static PyObject *
+ encoder_encode_float(PyEncoderObject *s, PyObject *obj);
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj);
+ static int
+ encoder_accumulate_newline_indent(PyEncoderObject *s, _speedups_state *state,
+                                   JSON_Accu *rval, Py_ssize_t indent_level);
+@@ -1062,7 +1069,7 @@ encoder_stringify_key(PyEncoderObject *s, PyObject *key)
+         return encoder_long_to_str(key);
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(key, (PyTypeObject *)s->Decimal)) {
+-        return PyObject_Str(key);
++        return encoder_encode_decimal(s, key);
+     }
+     if (s->skipkeys) {
+         Py_INCREF(Py_None);
+@@ -2830,6 +2837,66 @@ encoder_encode_float(PyEncoderObject *s, PyObject *obj)
+     }
+ }
+ 
++/* Call the no-arg Decimal method `name` on `obj` and store its truth value
++ * in *truth. Returns 0 on success, -1 on error. */
++static int
++decimal_method_truth(PyObject *obj, PyObject *name, int *truth)
++{
++    PyObject *method = PyObject_GetAttr(obj, name);
++    PyObject *res;
++    if (method == NULL)
++        return -1;
++    res = PyObject_CallNoArgs(method);
++    Py_DECREF(method);
++    if (res == NULL)
++        return -1;
++    *truth = PyObject_IsTrue(res);
++    Py_DECREF(res);
++    if (*truth < 0)
++        return -1;
++    return 0;
++}
++
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj)
++{
++    /* Return the JSON representation of a Decimal, applying the same
++     * non-finite policy as floats to NaN / sNaN / ±Infinity. sNaN
++     * canonicalizes to the plain NaN token, matching float('nan'). */
++    _speedups_state *state = get_speedups_state(s->module_ref);
++    int truth;
++
++    if (decimal_method_truth(obj, state->Decimal_is_finite, &truth) < 0)
++        return NULL;
++    if (truth)
++        return PyObject_Str(obj);
++
++    if (!s->allow_or_ignore_nan) {
++        PyErr_SetString(PyExc_ValueError,
++            "Out of range decimal values are not JSON compliant");
++        return NULL;
++    }
++    if (s->allow_or_ignore_nan & JSON_IGNORE_NAN) {
++        return _encoded_const(state, Py_None);
++    }
++
++    /* JSON_ALLOW_NAN is set. Determine the canonical special token. */
++    if (decimal_method_truth(obj, state->Decimal_is_nan, &truth) < 0)
++        return NULL;
++    if (truth) {
++        Py_INCREF(state->JSON_NaN);
++        return state->JSON_NaN;
++    }
++    if (decimal_method_truth(obj, state->Decimal_is_signed, &truth) < 0)
++        return NULL;
++    if (truth) {
++        Py_INCREF(state->JSON_NegInfinity);
++        return state->JSON_NegInfinity;
++    }
++    Py_INCREF(state->JSON_Infinity);
++    return state->JSON_Infinity;
++}
++
+ static PyObject *
+ encoder_encode_string(PyEncoderObject *s, PyObject *obj)
+ {
+@@ -3090,7 +3157,7 @@ encoder_listencode_obj(PyEncoderObject *s, JSON_Accu *rval, PyObject *obj, Py_ss
+         Py_LeaveRecursiveCall();
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(obj, (PyTypeObject *)s->Decimal)) {
+-        PyObject *encoded = PyObject_Str(obj);
++        PyObject *encoded = encoder_encode_decimal(s, obj);
+         if (encoded != NULL)
+             rv = _steal_accumulate(state, rval, encoded);
+     }
+@@ -3746,6 +3813,9 @@ reset_speedups_state_constants(_speedups_state *state)
+     Py_CLEAR(state->JSON_attr_sort);
+     Py_CLEAR(state->JSON_attr_encoded_json);
+     Py_CLEAR(state->JSON_attr_add_note);
++    Py_CLEAR(state->Decimal_is_finite);
++    Py_CLEAR(state->Decimal_is_nan);
++    Py_CLEAR(state->Decimal_is_signed);
+     Py_CLEAR(state->RawJSONType);
+     Py_CLEAR(state->JSONDecodeError);
+ }
+@@ -3851,6 +3921,15 @@ init_speedups_state(_speedups_state *state, PyObject *module)
+     state->JSON_attr_add_note = JSON_InternFromString("add_note");
+     if (state->JSON_attr_add_note == NULL)
+         return -1;
++    state->Decimal_is_finite = JSON_InternFromString("is_finite");
++    if (state->Decimal_is_finite == NULL)
++        return -1;
++    state->Decimal_is_nan = JSON_InternFromString("is_nan");
++    if (state->Decimal_is_nan == NULL)
++        return -1;
++    state->Decimal_is_signed = JSON_InternFromString("is_signed");
++    if (state->Decimal_is_signed == NULL)
++        return -1;
+ 
+     (void)module;
+     return 0;
+@@ -3938,6 +4017,9 @@ speedups_traverse(PyObject *m, visitproc visit, void *arg)
+     Py_VISIT(state->JSON_attr_asdict);
+     Py_VISIT(state->JSON_attr_sort);
+     Py_VISIT(state->JSON_attr_encoded_json);
++    Py_VISIT(state->Decimal_is_finite);
++    Py_VISIT(state->Decimal_is_nan);
++    Py_VISIT(state->Decimal_is_signed);
+     Py_VISIT(state->RawJSONType);
+     Py_VISIT(state->JSONDecodeError);
+     return 0;

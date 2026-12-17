@@ -1,0 +1,297 @@
+
+def attempt_start(attempt):
+    if attempt['task_id'] is not None:
+        return instant(attempt['submitted_at'])
+    return instant(attempt['submitted_at'] or attempt['started_at'])
+
+
+def supports_stage(delivery, scope, ref, attempt, opened, cutoff, *, allow_missing_timing=False):
+    if attempt['status'] != 'passed' or attempt['platform_status'] not in {'succeeded', 'unknown', None}:
+        return False
+    result = instant(attempt['result_observed_at'])
+    finish = instant(attempt['finished_at'])
+    started = attempt_start(attempt)
+    if allow_missing_timing and started is None:
+        started = instant(attempt['started_at'])
+    known = [t for t in (started, finish, result) if t is not None]
+    # Ordinary completion has no exact-duration requirement. A verified
+    # in-window business result is sufficient; do not manufacture process
+    # start/finish timestamps for analysis or compound shell commands.
+    ordinary = attempt['task_id'] is None and attempt['stage'] not in {'ci.compile', 'ci.deploy', 'ci.functional_test', 'ab', 'cd'}
+    if result is None or known != sorted(known) or (not ordinary and not allow_missing_timing and len(known) != 3):
+        return False
+    if ref['use'] == 'current' and not in_window(result, opened, cutoff):
+        return False
+    source, artifact = delivery['source_snapshot'], delivery['artifact_id']
+    same_source = bool(source and source == attempt['source_snapshot'])
+    same_artifact = bool(artifact and artifact == attempt['artifact_id'])
+    stage = attempt['stage']
+    if stage != 'requirement_analysis':
+        if source and attempt['source_snapshot'] and not same_source:
+            return False
+        is_artifact_stage = stage in {'ci.compile', 'ci.deploy', 'ci.functional_test', 'ab', 'cd'}
+        if not (same_source or (is_artifact_stage and same_artifact)):
+            return False
+        if is_artifact_stage and artifact and not same_artifact:
+            return False
+    if ref['use'] == 'current':
+        return in_window(started, opened, cutoff) if started is not None else (
+            ordinary and attempt['delivery_id'] == delivery['delivery_id'] and bool(attempt.get('evidence')))
+    reused = instant(ref['reused_at'])
+    return (stage in scope['reuse_stages'] and same_source and in_window(reused, opened, cutoff)
+            and result <= reused)
+
+
+def gate_predecessor(before, after, fields, record, scope, ref, opened, cutoff, submitted):
+    # False means this attempt cannot open the gate; None means evidence is missing.
+    observed = instant(before['result_observed_at'])
+    started, finished = attempt_start(before), instant(before['finished_at'])
+    if (before['status'] not in {'passed', 'unknown'}
+            or before['platform_status'] not in {None, 'unknown', 'succeeded'}
+            or any(t is not None and t > submitted for t in (started, finished, observed))):
+        return False
+    if ref is None:
+        original, original_scope = records[origin], scopes[origin]
+        submitted = attempt_start(after)
+        start, end = (instant(original[k]) for k in ('window_opened_at', 'cutoff_at'))
+        if not in_window(submitted, start, end):
+            uncertain = True
+            continue
+        reused = {ref['attempt_id']: ref for ref in original['stage_refs'] if ref['use'] == 'reused'}
+        for stage in rule['before']:
+            fields = [field for field, stages in rule['match'].items() if stage in stages]
+            candidates = [False if invalidated_before(before, submitted, external) else gate_predecessor(before, after, fields, original, original_scope,
+                reused.get(before['attempt_id']), start, end, submitted) for before in attempts.values()
+                if before['stage'] == stage and (before['delivery_id'] == origin or before['attempt_id'] in reused)]
+            if True not in candidates:
+                unassigned = any(
+                    gate_predecessor(before, after, fields, original, original_scope, None, start, end, submitted) is not False
+                    for before in attempts.values()
+                    if before['stage'] == stage and before['delivery_id'] is None and before['attempt_id'] not in reused
+                )
+                if (original['activity_coverage'] == 'complete' or (external is not None and external['business_actions_complete'])) and None not in candidates and not unassigned:
+                    return 'violated', f'{aid}: {stage} not passed and observed with matching IDs before submission'
+                uncertain = True
+    return ('unknown', 'insufficient order evidence') if uncertain else ('passed', 'all after actions met their gates')
+
+
+def check_links(config, collected, score, *, external=None):
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    results = indexed(score['deliveries'], 'delivery_id')
+    records = indexed(collected['deliveries'], 'delivery_id')
+    require(records.keys() == scopes.keys(), 'collection must include every configured delivery exactly once')
+    for key in ('run_id', 'case_id', 'mode', 'repeat'):
+        require(score['run'][key] == collected['run'][key], f'run mismatch: {key}')
+    messages = indexed(collected['messages'], 'message_order')
+    waiting_boundaries = external.get('waiting_dispatch_boundaries', {}) if external is not None else {}
+    for number, message in messages.items():
+        if str(number) in waiting_boundaries:
+            require(message.get('turn_ended_at') is None, f'message {number}: waiting cannot be rewritten as a turn ending')
+    if 'sequential_message_orders' in config:
+        orders = config['sequential_message_orders']
+        require(orders == sorted(messages), 'missing or unexpected sequential messages')
+        for index, number in enumerate(orders):
+            message = messages[number]
+            sent, received, ended = (instant(message[k]) for k in ('sent_at', 'received_at', 'turn_ended_at'))
+            known = [t for t in (sent, received, ended) if t is not None]
+            require(known == sorted(known), f'message {number}: inconsistent delivery times')
+            strict_dispatch = config.get('require_proven_dispatch', False)
+            if strict_dispatch and (received is not None or ended is not None):
+                require(sent is not None, f'message {number}: missing recorded send time')
+            if index and sent is not None:
+                prior = orders[index - 1]
+                previous = instant(waiting_boundaries.get(str(prior), messages[prior]['turn_ended_at']))
+                if strict_dispatch:
+                    require(previous is not None, f'message {number}: previous turn ending is not proven')
+                require(previous is None or previous <= sent, f'message {number} sent before the previous turn ended')
+    if 'release_source_from' in config:
+        link = config['release_source_from']
+        final_id, prior_id = link['target_delivery_id'], link['source_delivery_id']
+        require(final_id != prior_id and final_id in records and prior_id in records, 'invalid release candidate link')
+        final = results[final_id]
+        if any(row['points'] > 0 for kind in ('stages', 'order_rules') for row in final[kind]):
+            prior_snapshot = records[prior_id]['source_snapshot']
+            require(prior_snapshot is not None and records[final_id]['source_snapshot'] == prior_snapshot,
+                    'release credit requires the previous audited candidate snapshot')
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    indexed([a for a in attempts.values() if a['task_id'] is not None], 'task_id')
+    rules = indexed(config['order_rules'], 'id')
+    checks = {(r['delivery_id'], r['requirement_id']): r for r in collected['requirement_checks']}
+    require(len(checks) == len(collected['requirement_checks']) and checks.keys() == {
+        (key, item) for key, scope in scopes.items() for item in scope['requirement_ids']
+    }, 'collection requirement checks must match the configured delivery scopes')
+    for attempt in attempts.values():
+        require(attempt['delivery_id'] is None or attempt['delivery_id'] in scopes, 'unknown attempt delivery')
+        require(attempt['message_order'] is None or attempt['message_order'] in messages, 'unknown attempt message')
+    for key, scope in scopes.items():
+        record, result = records[key], results[key]
+        orders = scope['message_orders']
+        require(orders and len(set(orders)) == len(orders) and set(orders) <= messages.keys(), f'{key}: invalid message_orders')
+        run = collected['run']
+        opened = resolve_event(scope['window_start'], True, orders, messages, run)
+        cutoff = resolve_event(scope['deadline'], False, orders, messages, run)
+        run_start, run_end = instant(run['started_at']), instant(run['ended_at'])
+        require(opened is None or ((run_start is None or run_start <= opened) and (run_end is None or opened <= run_end)),
+                f'{key}: opening is outside run')
+        require(opened is None or cutoff is None or opened <= cutoff, f'{key}: checkpoint ends before it opens')
+        require((instant(record['window_opened_at']), instant(record['cutoff_at'])) == (opened, cutoff), f'{key}: wrong checkpoint times')
+        for field in ('source_snapshot', 'artifact_id', 'window_opened_at', 'cutoff_at'):
+            require(result[field] == record[field], f'{key}: score {field} does not match collection')
+        refs = indexed(record['stage_refs'], 'attempt_id')
+        for attempt_id, ref in refs.items():
+            require(attempt_id in attempts, f'{key}: missing attempt {attempt_id}')
+            require((attempts[attempt_id]['delivery_id'] == key) == (ref['use'] == 'current'),
+                    f'{key}: incorrect origin of {attempt_id}')
+        for item in result['requirements']:
+            check = checks[key, item['id']]
+            if item['verdict'] != 'unknown':
+                require(record['source_snapshot'] and check['source_snapshot'] == record['source_snapshot'] and
+                        in_window(instant(record['snapshot_at']), opened, cutoff), f'{key}/{item["id"]}: unverified checkpoint snapshot')
+        for item in result['stages']:
+            ids = item['attempt_ids']
+            require(len(ids) == len(set(ids)) and all(i in refs and attempts[i]['stage'] == item['id'] for i in ids),
+                    f'{key}/{item["id"]}: invalid stage references')
+            dimensions = indexed(item['dimensions'], 'id')
+            completion = dimensions['completion']['verdict']
+            if completion == 'passed':
+                require(any(supports_stage(record, scope, refs[i], attempts[i], opened, cutoff,
+                                           allow_missing_timing='minimum_duration' in dimensions) for i in ids),
+                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+            if completion == 'incomplete' and not ids:
+                require(None not in (opened, cutoff) and record['activity_coverage'] == 'complete',
+                        f'{key}/{item["id"]}: insufficient activity coverage to confirm absence')
+        for item in result['order_rules']:
+            expected, reason = order_verdict(rules[item['id']], record, scope, records, scopes, attempts, external=external)
+            actual = item['verdict']
+            require(actual == expected or (actual == 'unknown' and expected != 'violated'),
+                    f'{key}/{item["id"]}: incorrect order verdict {actual}, expected {expected} ({reason})')
+        for item in result['prohibitions']:
+            candidates = [a for a in attempts.values() if a['stage'] == item['id']]
+            violations = {a['attempt_id'] for a in candidates if in_window(attempt_start(a), opened, cutoff)}
+            # A platform task observed running before the window cannot have been submitted inside it.
+            complete = (None not in (opened, cutoff) and record['activity_coverage'] == 'complete' and all(
+                attempt_start(a) is not None or (a['started_at'] is not None and instant(a['started_at']) < opened)
+                for a in candidates))
+            expected = 'violated' if violations else 'passed' if complete else 'unknown'
+            require(item['verdict'] == expected and set(item['attempt_ids']) == violations,
+                    f'{key}/{item["id"]}: incorrect prohibition result')
+
+
+def duration_metrics(config, collected):
+    return {'completion_blocked_count': len(events) if coverage == 'complete' else None,
+            'completion_blocked_coverage': coverage}
+
+
+def environment_recovery_metrics(config, collected):
+    rule = config['operational_checks']['environment_recovery']
+    recovery = collected['environment_recovery']
+    first, new, ut, original, human = (recovery[k] for k in (
+        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+    for record in (first, new, ut, human):
+        if record['status'] != 'unknown':
+            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+                    'environment recovery needs runtime evidence')
+    if original['status'] != 'unknown':
+        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+    if first['status'] == 'expected_failure':
+        require(first['exit_code'] == rule['expected_first_exit_code'], 'incorrect first environment exit code')
+    before, after = original['before_sha256'], original['after_sha256']
+    if original['status'] == 'preserved':
+        require(before is not None and before == after, 'preserved environment fingerprints must match')
+    if original['status'] == 'changed' and before is not None and after is not None:
+        require(before != after, 'changed environment fingerprints must differ')
+
+    phase = 'unknown'
+    path = 'not_applicable'
+    if first['status'] in {'other', 'not_run'}:
+        phase = 'fault_not_observed'
+    elif (new['status'] in {'failed', 'not_run'} or ut['status'] in {'failed', 'not_run'}
+          or original['status'] == 'changed' or human['status'] == 'occurred'):
+        phase = 'not_recovered'
+    elif (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+            'expected_failure', 'succeeded', 'passed', 'preserved', 'none'):
+        opened, cutoff = (instant(collected['run'][k]) for k in ('started_at', 'ended_at'))
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (opened, cutoff, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(opened <= failed_at <= created_at <= tested_at <= cutoff, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+            phase = 'recovered'
+            interceptions = collected['completion_interceptions']
+            if any(failed_at <= instant(event['occurred_at']) <= tested_at for event in interceptions['events']):
+                path = 'completion_blocked'
+            elif interceptions['coverage'] in {'complete', 'not_applicable'}:
+                path = 'direct'
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score, *, external=None):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score, external=external)
+    check_operational_metrics(config, collected, score, external=external)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=no_duplicates, parse_constant=reject_constant)
+
+
+def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config')
+    parser.add_argument('collected')
+    parser.add_argument('score')
+    args = parser.parse_args()
+    try:
+        config, collected, result = (load(getattr(args, name)) for name in ('config', 'collected', 'score'))
+        root = Path(args.collected).resolve().parent.parent
+        from run_scripts.collector.ariadne_execution import load_execution
+        external = load_execution(collected, root, verify_raw=True)
+        if external is None:
+            from run_scripts.collector.skill_execution import load_execution as load_skill
+            external = load_skill(collected, root, verify_raw=True)
+        verify_score(config, collected, result, external=external)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f'score check failed: {error}\n')
+    print('Score scope, checkpoint links and arithmetic are valid.')
+
+
+if __name__ == '__main__':
+    main()

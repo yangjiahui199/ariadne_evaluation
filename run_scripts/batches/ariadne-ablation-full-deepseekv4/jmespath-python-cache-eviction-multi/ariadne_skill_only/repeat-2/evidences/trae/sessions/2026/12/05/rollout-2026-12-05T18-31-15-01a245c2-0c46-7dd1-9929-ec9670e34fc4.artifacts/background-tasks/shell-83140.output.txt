@@ -1,0 +1,100 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..5312205 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,11 @@
++Unreleased
++==========
++
++* Evict the bounded parser cache in FIFO order, removing only the single
++  oldest entry when the cache is full and never reordering entries on a
++  cache hit.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..2529e4a 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -26,6 +26,7 @@ A few notes on the implementation.
+ 
+ """
+ import random
++from collections import OrderedDict
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -70,9 +71,10 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
+-    _CACHE = {}
++    # The most recent _MAX_SIZE expressions are cached in _CACHE. The
++    # cache keeps insertion order (FIFO): when it grows past _MAX_SIZE
++    # the oldest entry is evicted, and a cache hit never reorders entries.
++    _CACHE = OrderedDict()
+     _MAX_SIZE = 512
+ 
+     def __init__(self, lookahead=2):
+@@ -489,8 +491,10 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict exactly one entry: the oldest inserted one. OrderedDict's
++        # popitem is a single atomic operation, so a concurrent eviction
++        # cannot leave us deleting a key another thread already removed.
++        self._CACHE.popitem(last=False)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..fbb746d 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -349,6 +349,40 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(errors, [])
+ 
+ 
++class TestParserCacheFifo(unittest.TestCase):
++    def setUp(self):
++        self._original_cache = parser.Parser._CACHE
++        self._original_max_size = parser.Parser._MAX_SIZE
++        parser.Parser._CACHE = OrderedDict()
++        parser.Parser._MAX_SIZE = 3
++        self.parser = parser.Parser()
++
++    def tearDown(self):
++        parser.Parser._CACHE = self._original_cache
++        parser.Parser._MAX_SIZE = self._original_max_size
++
++    def test_evicts_only_oldest_entry_when_full(self):
++        for i in range(4):
++            self.parser.parse('foo%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), 3)
++        self.assertNotIn('foo0', parser.Parser._CACHE)
++        for i in (1, 2, 3):
++            self.assertIn('foo%s' % i, parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_reorder(self):
++        self.parser.parse('foo0')
++        self.parser.parse('foo1')
++        self.parser.parse('foo2')
++        # A hit must not move foo0 to the most-recent position.
++        self.parser.parse('foo0')
++        # A new entry should evict foo0 (FIFO), not foo1.
++        self.parser.parse('foo3')
++        self.assertNotIn('foo0', parser.Parser._CACHE)
++        self.assertIn('foo1', parser.Parser._CACHE)
++        self.assertIn('foo2', parser.Parser._CACHE)
++        self.assertIn('foo3', parser.Parser._CACHE)
++
++
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):
+         p = parser.Parser()

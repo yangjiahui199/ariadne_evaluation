@@ -1,0 +1,31 @@
+修复已完成并验证通过，最终改动保留在当前工作区。
+
+## 根因
+
+`--recursive=y` 时，`PyLinter._discover_files`（`pylint/lint/pylinter.py`）在遍历目录时只把目录路径原样传给 `_is_ignored_file` 做匹配，而 `ignore-paths` 的正则是对文件路径设计的（如 `^src/gen/.*$` 只匹配 `src/gen/` 下的内容）。于是：
+
+- 目录本身（`src/gen`，无尾部分隔符）不匹配 `^src/gen/.*$`，`os.walk` 继续进入该目录；
+- 目录内的 `__init__.py` 因属于包，会作为包路径整体加入待检查列表，绕过了文件级过滤，导致被忽略目录仍被检查；
+- 传入路径未规范化，`./src`、`src/` 等写法与锚定正则不一致；Windows 混合分隔符也匹配不上。
+
+## 修复（`pylint/lint/pylinter.py`，+41/−8）
+
+- 新增 `_is_ignored_directory`：目录同时以原样和「规范化路径 + 尾部分隔符」两种形式匹配 `ignore`/`ignore-patterns`/`ignore-paths`，使 `^src/gen/.*$` 这类模式也能排除目录本身。
+- `_discover_files` 中对每个入口路径先做 `os.path.normpath`，统一 `./` 前缀与冗余/混合分隔符。
+- 递归遍历时用 `_is_ignored_directory(root)` 判断目录；`skip_subtrees` 改为分隔符感知的 `root == s or root.startswith(s + os.sep)`，避免 `src/gen` 被忽略时误伤同前缀的 `src/gen2`。
+- 显式传入的、被忽略的包目录也会跳过（`elif os.path.isdir(...) and self._is_ignored_directory(...): continue`）。
+- 非递归路径未改动：`expand_modules.py` 保持原样，非递归下 `ignore-paths` 行为与基线完全一致（已用基线仓库逐场景对比验证，全部一致）。
+
+## 回归测试（`tests/test_self.py`，+64）
+
+- `test_ignore_path_recursive_matching_directory`（参数化 `src` / `src/` / `./src`）：`--recursive=y` + `--ignore-paths=^src/gen/.*$` 时，`src/gen/__init__.py` 与 `src/gen/about.py` 均不检查，`src/main.py`、`src/gen2/other.py` 仍检查（并验证 `gen2` 不被 `gen` 前缀误伤）。
+- `test_ignore_path_recursive_from_pyproject`：通过 `pyproject.toml` 的 `[tool.pylint.MASTER] ignore-paths` 配置同样生效。
+- 这两个测试在基线代码上失败（退出码 20 vs 期望 4），修复后通过。
+
+## 验证结果
+
+- `.swe-bench/run-tests -q`：**126 passed, 1 skipped, 1 xfailed**（含新增 4 个用例）。
+- 补充运行 `tests/lint`、`tests/config`：**155 passed, 5 skipped**（需可写 HOME；只读 HOME 下 `test_warn_about_old_home` 因环境限制失败，与本次改动无关）。
+- 端到端场景：在含 `pyproject.toml` 的临时项目中执行 `pylint --recursive=y src/`、`--recursive=y ./src/`、`--jobs=2`，`src/gen/*`（含 `__init__.py`）均被排除，`src/main.py` 与 `src/gen2/other.py` 正常检查；非递归模式下 `src/main.py`、`src/gen` 的行为与基线一致。
+
+`git status` 仅显示 `M pylint/lint/pylinter.py` 与 `M tests/test_self.py`，未提交、未推送。

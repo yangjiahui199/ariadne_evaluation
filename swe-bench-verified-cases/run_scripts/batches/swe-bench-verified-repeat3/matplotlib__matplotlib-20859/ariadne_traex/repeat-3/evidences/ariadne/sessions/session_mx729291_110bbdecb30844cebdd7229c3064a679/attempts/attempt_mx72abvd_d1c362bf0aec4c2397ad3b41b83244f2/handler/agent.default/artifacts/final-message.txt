@@ -1,0 +1,83 @@
+已完成修复并验证。
+
+## 根因
+
+`Legend.__init__` 的父级类型检查只接受 `Axes` 或 `Figure`（`lib/matplotlib/legend.py:433-441`），而 `SubFigure` 继承自 `FigureBase`，并不是 `Figure`，因此 `subfig.legend()`（入口 `FigureBase.legend`，`lib/matplotlib/figure.py:941`）构造 `Legend(self, ...)` 时抛出 `TypeError`。
+
+## 修复前复现证据
+
+使用 issue 原始代码运行，得到与 issue 完全一致的堆栈：
+
+```
+File ".../lib/matplotlib/figure.py", line 1068, in legend
+    l = mlegend.Legend(self, handles, labels, *extra_args,
+File ".../lib/matplotlib/legend.py", line 441, in __init__
+    raise TypeError("Legend needs either Axes or Figure as parent")
+TypeError: Legend needs either Axes or Figure as parent
+```
+
+## 修复方案与依据
+
+采用 issue 建议的 `FigureBase` 方向，但先做了独立验证：
+
+- `SubFigure` 已具备 legend 所需的全部能力：`transSubfigure`（子图相对变换）、`bbox`（显示坐标下的子图区域，用于 `loc` 锚定）、`legends` 列表（`get_children`/`draw` 会绘制）以及 `axes` 列表（自动收集句柄时仅限本 subfigure）。
+- 对本仓库既有约定：`FigureBase._set_artist_props`、`text`、`add_artist`、`suptitle` 均把 SubFigure 上的艺术家 `set_figure(self)`，因此 legend 也使用 `self.set_figure(parent)`，保持 `get_figure()` 返回所属 SubFigure。
+- 对 `Figure`，`parent.figure is parent`，行为与原来完全一致；`Axes` 分支未改动。
+
+最终修改（仅 `lib/matplotlib/legend.py`）：
+
+```diff
+-        parent : `~matplotlib.axes.Axes` or `.Figure`
++        parent : `~matplotlib.axes.Axes` or `.FigureBase`
+...
+-        from matplotlib.figure import Figure
++        from matplotlib.figure import FigureBase
+...
+-        elif isinstance(parent, Figure):
++        elif isinstance(parent, FigureBase):
++            # FigureBase allows more than a Figure; e.g.,
++            # SubFigure inherits from FigureBase (and not Figure).
+             self.isaxes = False
+             self.set_figure(parent)
+         else:
+-            raise TypeError("Legend needs either Axes or Figure as parent")
++            raise TypeError("Legend needs either Axes or FigureBase as parent")
+```
+
+## 修复后验证
+
+复现脚本（`MPLBACKEND=Agg`）通过，且每个 subfigure 拥有自己的 legend 并落在各自 bbox 内：
+
+```
+repro OK: Legend parent: SubFigure
+legend figure is subfig: True
+subfig.legends: True
+fig.legends: []
+subfig 0 bbox=(0.0, 0.0, 400.0, 400.0) legend_extent=(298.3, 367.9, 94.75, 25.1)
+subfig 1 bbox=(400.0, 0.0, 400.0, 400.0) legend_extent=(698.2, 367.9, 94.9, 25.1)
+figure legend: ['a', 'b'] True
+axes legend: ['a'] True
+after remove: []
+nested: [1, 1] [True, True]
+```
+
+同时验证了：Figure 级 legend 仍汇总全部 Axes、Axes 级 legend 不受影响、嵌套 SubFigure legend、显式 handles/labels 与 `loc`、`leg.remove()`。
+
+本地测试（`.swe-bench/run-tests`）：
+
+- `lib/matplotlib/tests/test_legend.py`：**79 passed, 19 skipped**
+- `lib/matplotlib/tests/test_figure.py`（含全部 SubFigure 测试）：**167 passed, 32 skipped**
+- 跳过项均为环境缺少 PDF/SVG 转换工具或 TeX，与本次修改无关。
+
+## 最终工作区证据
+
+```
+$ git status --short
+ M lib/matplotlib/legend.py
+
+$ git diff --stat
+ lib/matplotlib/legend.py | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+```
+
+未修改任何测试文件，最终源码修改保留在当前仓库工作区。

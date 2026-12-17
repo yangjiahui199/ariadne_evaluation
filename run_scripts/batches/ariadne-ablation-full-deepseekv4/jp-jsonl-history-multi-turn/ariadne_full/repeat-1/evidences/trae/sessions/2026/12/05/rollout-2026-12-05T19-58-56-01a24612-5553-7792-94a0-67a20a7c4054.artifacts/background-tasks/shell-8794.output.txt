@@ -1,0 +1,213 @@
+ jp.go | 132 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 113 insertions(+), 19 deletions(-)
+=== STATUS ===
+ M jp.go
+?? .ariadne/
+?? .claude/
+?? .codex/
+?? .trae/
+?? artifacts/
+?? jp_test.go
+=== DIFF jp.go ===
+diff --git a/jp.go b/jp.go
+index c8e284b..19c84ce 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,13 +1,16 @@
+ package main
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+@@ -21,8 +24,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,6 +44,10 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records (one JSON document per line) and write one compact JSON result per line.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -57,6 +64,14 @@ func errMsg(msg string, a ...interface{}) int {
+ 	return 1
+ }
+ 
++// errOut mirrors errMsg but writes to an arbitrary writer so the JSONL and
++// legacy cores can be exercised with injected writers in tests.
++func errOut(w io.Writer, msg string, a ...interface{}) int {
++	fmt.Fprintf(w, msg, a...)
++	fmt.Fprintln(w)
++	return 1
++}
++
+ func runMain(c *cli.Context) int {
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+@@ -86,47 +101,126 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
+-	var input interface{}
+-	var jsonParser *json.Decoder
++	var input io.Reader
+ 	if c.String("filename") != "" {
+ 		f, err := os.Open(c.String("filename"))
+ 		if err != nil {
+ 			return errMsg("Error opening input file: %s", err)
+ 		}
+-		jsonParser = json.NewDecoder(f)
+-
++		defer f.Close()
++		input = f
+ 	} else {
+-		jsonParser = json.NewDecoder(os.Stdin)
++		input = os.Stdin
+ 	}
+-	if err := jsonParser.Decode(&input); err != nil {
+-		errMsg("Error parsing input json: %s\n", err)
++	if c.Bool("jsonl") {
++		return runJSONL(expression, input, os.Stdout, os.Stderr)
++	}
++	return runLegacy(expression, input, os.Stdout, os.Stderr, c.Bool("compact"), c.Bool("unquoted"))
++}
++
++// runLegacy preserves the pre-JSONL single-document behavior: decode one JSON
++// value, evaluate the expression once and print the result (compact, indented
++// or unquoted) followed by a newline.
++func runLegacy(expression string, input io.Reader, output, errOutput io.Writer, compact, unquoted bool) int {
++	var data interface{}
++	jsonParser := json.NewDecoder(input)
++	if err := jsonParser.Decode(&data); err != nil {
++		errOut(errOutput, "Error parsing input json: %s\n", err)
+ 		return 2
+ 	}
+-	result, err := jmespath.Search(expression, input)
++	result, err := jmespath.Search(expression, data)
+ 	if err != nil {
+ 		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+-			return errMsg("%s\n%s\n",
++			return errOut(errOutput, "%s\n%s\n",
+ 				syntaxError,
+ 				syntaxError.HighlightLocation())
+ 		}
+-		return errMsg("Error evaluating JMESPath expression: %s", err)
++		return errOut(errOutput, "Error evaluating JMESPath expression: %s", err)
+ 	}
+ 	converted, isString := result.(string)
+-	if c.Bool("unquoted") && isString {
+-		os.Stdout.WriteString(converted)
++	if unquoted && isString {
++		output.Write([]byte(converted))
+ 	} else {
+ 		var toJSON []byte
+-		if c.Bool("compact") {
++		if compact {
+ 			toJSON, err = json.Marshal(result)
+ 		} else {
+ 			toJSON, err = json.MarshalIndent(result, "", "  ")
+ 		}
+ 		if err != nil {
+-			errMsg("Error marshalling result to JSON: %s\n", err)
++			errOut(errOutput, "Error marshalling result to JSON: %s\n", err)
+ 			return 3
+ 		}
+-		os.Stdout.Write(toJSON)
++		output.Write(toJSON)
+ 	}
+-	os.Stdout.WriteString("\n")
++	output.Write([]byte("\n"))
+ 	return 0
+ }
++
++// runJSONL reads newline-delimited JSON records from input and writes one
++// compact JSON result per input record, in input order. The expression is
++// compiled exactly once before any input is consumed. Blank lines are skipped
++// but still counted in the physical line number used for error reporting.
++func runJSONL(expression string, input io.Reader, output, errOutput io.Writer) int {
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errOut(errOutput, "%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errOut(errOutput, "Error compiling JMESPath expression: %s", err)
++	}
++
++	reader := bufio.NewReader(input)
++	writer := bufio.NewWriter(output)
++	lineNum := 0
++	for {
++		line, readErr := reader.ReadBytes('\n')
++		if len(line) > 0 {
++			lineNum++
++			line = trimLineEnding(line)
++			if len(bytes.TrimSpace(line)) > 0 {
++				var data interface{}
++				if err := json.Unmarshal(line, &data); err != nil {
++					errOut(errOutput, "Error parsing input json on line %d: %s", lineNum, err)
++					return 2
++				}
++				result, err := compiled.Search(data)
++				if err != nil {
++					if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++						return errOut(errOutput, "%s\n%s\n",
++							syntaxError,
++							syntaxError.HighlightLocation())
++					}
++					return errOut(errOutput, "Error evaluating JMESPath expression: %s", err)
++				}
++				toJSON, err := json.Marshal(result)
++				if err != nil {
++					errOut(errOutput, "Error marshalling result to JSON: %s", err)
++					return 3
++				}
++				writer.Write(toJSON)
++				writer.WriteByte('\n')
++				writer.Flush()
++			}
++		}
++		if readErr != nil {
++			break
++		}
++	}
++	return 0
++}
++
++// trimLineEnding removes a single trailing '\n' and a single trailing '\r' so
++// LF and CRLF line endings (and a final line without a newline) are handled
++// uniformly without leaking '\r' into the parsed JSON.
++func trimLineEnding(b []byte) []byte {
++	if len(b) > 0 && b[len(b)-1] == '\n' {
++		b = b[:len(b)-1]
++	}
++	if len(b) > 0 && b[len(b)-1] == '\r' {
++		b = b[:len(b)-1]
++	}
++	return b
++}

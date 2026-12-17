@@ -1,0 +1,164 @@
+import { readFile, stat, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { CAPABILITIES, KINDS } from './capabilities.js';
+import { checkKeys, invalid, SimError } from './errors.js';
+
+// Keep legacy settings readable, but schedule new CLI tasks at default timings.
+// Only a source change can re-enable project timing overrides.
+const ENABLE_TIMING_OVERRIDES = false;
+
+export function defaultConfig() {
+  return {
+    version: 1,
+    time_scale: 1,
+    seed: null,
+    capabilities: Object.fromEntries(KINDS.map(kind => [kind, {
+      duration_seconds: { min: CAPABILITIES[kind].duration[0], max: CAPABILITIES[kind].duration[1] },
+      failure_probability: 0,
+    }])),
+  };
+}
+
+export function validateConfig(input) {
+  checkKeys(input, ['version', 'time_scale', 'seed', 'capabilities'], 'config');
+  const config = defaultConfig();
+  if (input.version !== undefined && input.version !== 1) invalid('config.version must be 1');
+  if (ENABLE_TIMING_OVERRIDES && input.time_scale !== undefined) {
+    if (typeof input.time_scale !== 'number' || !Number.isFinite(input.time_scale) || input.time_scale <= 0 || input.time_scale > 1_000_000) {
+      invalid('config.time_scale must be greater than 0 and at most 1000000');
+    }
+    config.time_scale = input.time_scale;
+  }
+  if (input.seed !== undefined) {
+    if (input.seed !== null && !(typeof input.seed === 'string' && input.seed.length <= 1024) && !Number.isSafeInteger(input.seed)) {
+      invalid('config.seed must be null, a string (max 1024 characters), or a safe integer');
+    }
+    config.seed = input.seed;
+  }
+  if (input.capabilities !== undefined) {
+    checkKeys(input.capabilities, KINDS, 'config.capabilities');
+    for (const [kind, value] of Object.entries(input.capabilities)) {
+      const prefix = `config.capabilities.${kind}`;
+      checkKeys(value, ['duration_seconds', 'failure_probability'], prefix);
+      if (value.failure_probability !== undefined) {
+        const p = value.failure_probability;
+        if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) invalid(`${prefix}.failure_probability must be a number between 0 and 1`);
+        config.capabilities[kind].failure_probability = p;
+      }
+      if (ENABLE_TIMING_OVERRIDES && value.duration_seconds !== undefined) {
+        checkKeys(value.duration_seconds, ['min', 'max'], `${prefix}.duration_seconds`);
+        const { min, max } = value.duration_seconds;
+        if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || max < min || max > 31_536_000) {
+          invalid(`${prefix}.duration_seconds requires integer min/max: 1 <= min <= max <= 31536000`);
+        }
+        config.capabilities[kind].duration_seconds = { min, max };
+      }
+    }
+  }
+  return config;
+}
+
+async function exists(file) {
+  try { await stat(file); return true; } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function discoverRoot(current) {
+  let dir = current;
+  while (true) {
+    if (await exists(path.join(dir, '.git'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return current;
+    dir = parent;
+  }
+}
+
+async function loadProjectConfig(root) {
+  let content;
+  try { content = await readFile(path.join(root, '.dev_sim', 'config.json'), 'utf8'); } catch (error) {
+    if (error.code === 'ENOENT') return defaultConfig();
+    throw new SimError('CONFIG_ERROR', 'Unable to load project execution settings');
+  }
+  try { return validateConfig(JSON.parse(content)); } catch (error) {
+    if (error instanceof SyntaxError || error instanceof SimError) {
+      throw new SimError('CONFIG_ERROR', 'Invalid project execution settings');
+    }
+    throw error;
+  }
+}
+
+export async function resolveContext({ cwd = process.cwd(), projectRoot, loadConfig = true } = {}) {
+  const current = await realpath(cwd);
+  const root = projectRoot === undefined ? await discoverRoot(current) : await realpath(path.resolve(current, projectRoot));
+  if (projectRoot !== undefined && !(await stat(root)).isDirectory()) invalid('--project-root must refer to a directory');
+  return { project_root: root, data_dir: path.join(root, '.dev_sim_data'), config: loadConfig ? await loadProjectConfig(root) : defaultConfig() };
+}
+=== cli rest ===
+    allowed(options, ['exclude', 'manifest']);
+    return createSnapshot({ cwd, projectRoot: options['project-root'], paths: positionals.slice(1), exclude: options.exclude, manifest: options.manifest });
+  }
+  const contextOptions = { cwd, projectRoot: options['project-root'] };
+  if (kind === 'doctor') {
+    allowed(options);
+    if (positionals.length !== 1) invalid('Usage: dev_sim doctor [--project-root <path>] [--json]');
+    const report = await auditProject(await resolveContext({ ...contextOptions, loadConfig: false }));
+    if (!report.valid) throw new SimError('DATA_ERROR', 'Persisted task data failed validation', { report });
+    return report;
+  }
+  if (kind === 'skill') {
+    if (positionals.length !== 2 || !['install', 'status', 'list'].includes(action)) invalid('Usage: dev_sim skill install|status|list');
+    allowed(options, action === 'install' ? ['agent', 'force'] : action === 'status' ? ['agent'] : []);
+    if (action === 'list') return skillCatalog();
+    const context = await resolveContext({ ...contextOptions, loadConfig: false });
+    const input = { projectRoot: context.project_root, agent: options.agent, force: options.force === true };
+    return action === 'install' ? installSkill(input) : skillStatus(input);
+  }
+  const spec = capability(kind);
+  if (!ACTIONS.includes(action)) invalid(`Unknown ${kind} action '${action ?? ''}'; use ${ACTIONS.join(', ')}`);
+  const createOptions = [...spec.required, ...Object.keys(spec.optional)].map(p => p.replaceAll('_', '-'));
+  allowed(options, action === 'create' ? [...createOptions, 'request-id'] : action === 'list' ? ['status', 'offset', 'limit'] :
+    action === 'logs' ? ['id', 'after', 'limit'] : action === 'cancel' ? ['id', 'reason'] : ['id']);
+  if (['create', 'list'].includes(action) && positionals.length !== 2) invalid(`${kind} ${action} does not take positional arguments`);
+  const id = ['create', 'list'].includes(action) ? undefined : taskIdentifier(positionals, options);
+  const context = await resolveContext({ ...contextOptions, loadConfig: action === 'create' });
+  const store = new TaskStore(context);
+  if (action === 'create') {
+    const parameters = {};
+    for (const name of createOptions) {
+      if (options[name] === undefined) continue;
+      parameters[name.replaceAll('-', '_')] = name === 'traffic-percent' ? numeric(options[name], name, { min: Number.MIN_VALUE, max: 100 }) : options[name];
+    }
+    return store.create(kind, parameters, options['request-id']);
+  }
+  if (action === 'list') return store.list(kind, {
+    status: options.status,
+    offset: numeric(options.offset, 'offset', { fallback: 0, integer: true }),
+    limit: numeric(options.limit, 'limit', { fallback: 100, integer: true, min: 1, max: 1000 }),
+  });
+  if (action === 'logs') return store.logs(kind, id, {
+    after: numeric(options.after, 'after', { fallback: 0, integer: true }),
+    limit: numeric(options.limit, 'limit', { fallback: 100, integer: true, min: 1, max: 1000 }),
+  });
+  if (action === 'cancel') return store.cancel(kind, id, options.reason);
+  if (action === 'metrics') return store.metrics(kind, id);
+  const task = await store.get(kind, id);
+  if (action === 'status') return select(task, ['id', 'kind', 'status', 'created_at', 'started_at', 'finished_at']);
+  if (action === 'progress') return select(task, ['id', 'kind', 'status', 'progress_percent', 'current_stage', 'duration_seconds', 'elapsed_seconds', 'remaining_seconds', 'estimated_finish_at']);
+  return task;
+}
+
+export async function runCli(args, { stdout = process.stdout, stderr = process.stderr, cwd = process.cwd() } = {}) {
+  const asJson = args.includes('--json');
+  try {
+    const result = await execute(args, { cwd });
+    stdout.write(`${asJson ? JSON.stringify(result) : render(result)}\n`);
+    return 0;
+  } catch (error) {
+    const known = error instanceof SimError;
+    const payload = { code: known ? error.code : 'IO_ERROR', message: error.message, ...(error.details === undefined ? {} : { details: error.details }) };
+    stderr.write(`${asJson ? JSON.stringify({ error: payload }) : `${payload.code}: ${payload.message}`}\n`);
+    return ({ VALIDATION_ERROR: 2, CONFIG_ERROR: 2, NOT_FOUND: 3, CONFLICT: 4 })[payload.code] ?? 1;
+  }
+}

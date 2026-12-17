@@ -1,0 +1,153 @@
+=== git status ===
+ M CHANGELOG.md
+ M boltons/fileutils.py
+ M tests/test_fileutils.py
+?? .ariadne/
+?? .claude/
+?? .codex/
+?? .trae/
+?? artifacts/
+=== diff stat ===
+ CHANGELOG.md            |  1 +
+ boltons/fileutils.py    |  3 --
+ tests/test_fileutils.py | 91 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 90 insertions(+), 5 deletions(-)
+=== full diff ===
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 06ce1e2..e915bb6 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -94,6 +94,7 @@ _(unreleased)_
+ - Fixed [`fileutils.FilePerms`][fileutils.FilePerms] attribute assignment never clearing old bits, so revoking permissions left them set in the integer value ([#518](https://github.com/mahmoud/boltons/pull/518))
+ - Fixed [`fileutils.iter_find_files`][fileutils.iter_find_files] miscounting `max_depth` when *directory* has a trailing separator ([#485](https://github.com/mahmoud/boltons/pull/485))
+ - Fixed [`fileutils.AtomicSaver`][fileutils.AtomicSaver] leaving the part file open and on disk when flush, fsync, or close fails ([#539](https://github.com/mahmoud/boltons/pull/539))
++- Fixed [`fileutils.rotate_file`][fileutils.rotate_file] deleting the oldest retained backup after shifting, so `keep=N` left only `N - 1` backups and `keep=1` left none; the retention window now stays full with the shifted backups and nothing beyond it is cleaned up
+ - Fixed [`pathutils.shrinkuser`][pathutils.shrinkuser] not shrinking paths when the home directory is the filesystem root ([#504](https://github.com/mahmoud/boltons/pull/504))
+ - Fixed [`namedutils.namedtuple`][namedutils.namedtuple] and [`namedutils.namedlist`][namedutils.namedlist] accepting alphanumeric names that are not valid identifiers (e.g. `value²`), which raised `SyntaxError` instead of `ValueError` and defeated `rename=True` ([#573](https://github.com/mahmoud/boltons/pull/573))
+ - Fixed the sdist omitting the `docs/` directory ([#557](https://github.com/mahmoud/boltons/pull/557))
+diff --git a/boltons/fileutils.py b/boltons/fileutils.py
+index f05d0b8..bb866f2 100644
+--- a/boltons/fileutils.py
++++ b/boltons/fileutils.py
+@@ -724,7 +724,4 @@ def rotate_file(filename, *, keep: int = 5):
+             continue
+         os.rename(orig_name, kept_name)
+ 
+-    if os.path.exists(kept_names[-1]):
+-        os.remove(kept_names[-1])
+-
+     return
+diff --git a/tests/test_fileutils.py b/tests/test_fileutils.py
+index 3710948..5753d7f 100644
+--- a/tests/test_fileutils.py
++++ b/tests/test_fileutils.py
+@@ -1,6 +1,7 @@
+ import os.path
+ import pathlib
+ 
++import pytest
+ 
+ 
+ from boltons import fileutils
+@@ -153,7 +154,8 @@ def test_rotate_file_full_rotation(tmp_path):
+         cur_path = tmp_path / f'test_file.{i}.txt'
+         assert cur_path.read_text() == f'test content {i-1}'
+ 
+-    assert not (tmp_path / 'test_file.5.txt').exists()
++    assert (tmp_path / 'test_file.5.txt').read_text() == 'test content 4'
++
+ 
+ def test_rotate_file_full_rotation_no_ext(tmp_path):
+     file_path = tmp_path / 'test_file'
+@@ -170,5 +172,90 @@ def test_rotate_file_full_rotation_no_ext(tmp_path):
+         cur_path = tmp_path / f'test_file.{i}'
+         assert cur_path.read_text() == f'test content {i-1}'
+ 
+-    assert not (tmp_path / 'test_file.5').exists()
++    assert (tmp_path / 'test_file.5').read_text() == 'test content 4'
++
++
++def test_rotate_file_full_window_keep(tmp_path):
++    file_path = tmp_path / 'app.log'
++    file_path.write_text('content 0')
++    for i in range(1, 6):
++        (tmp_path / f'app.{i}.log').write_text(f'content {i}')
++
++    fileutils.rotate_file(file_path, keep=5)
++    assert not file_path.exists()
++
++    # the newest backup is the previous active file, older ones shift up one
++    assert (tmp_path / 'app.1.log').read_text() == 'content 0'
++    for i in range(2, 6):
++        assert (tmp_path / f'app.{i}.log').read_text() == f'content {i - 1}'
++
++    # all five backups are retained; nothing beyond the window is removed
++    assert sorted(p.name for p in tmp_path.iterdir()) == [
++        'app.1.log', 'app.2.log', 'app.3.log', 'app.4.log', 'app.5.log']
++
++
++def test_rotate_file_keep_one_multiple_rotations(tmp_path):
++    file_path = tmp_path / 'app.log'
++    backup = tmp_path / 'app.1.log'
++
++    file_path.write_text('A')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert backup.read_text() == 'A'
++
++    file_path.write_text('B')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert backup.read_text() == 'B'
++
++    # exactly one, current backup remains after repeated rotations
++    assert sorted(p.name for p in tmp_path.iterdir()) == ['app.1.log']
++
++
++def test_rotate_file_sparse_backups(tmp_path):
++    file_path = tmp_path / 'app.log'
++    file_path.write_text('content 0')
++    (tmp_path / 'app.3.log').write_text('content 3')
++
++    fileutils.rotate_file(file_path, keep=5)
++    assert not file_path.exists()
++
++    # existing generations shift up one; the gap is not filled in
++    assert (tmp_path / 'app.1.log').read_text() == 'content 0'
++    assert (tmp_path / 'app.4.log').read_text() == 'content 3'
++    assert not (tmp_path / 'app.2.log').exists()
++    assert not (tmp_path / 'app.3.log').exists()
++    assert not (tmp_path / 'app.5.log').exists()
++
++
++def test_rotate_file_extension_numbering(tmp_path):
++    # with an extension the number is inserted before the extension
++    log_path = tmp_path / 'app.log'
++    log_path.write_text('log content')
++    fileutils.rotate_file(log_path, keep=1)
++    assert not log_path.exists()
++    assert (tmp_path / 'app.1.log').read_text() == 'log content'
++
++    # without an extension the number is appended to the root
++    bare_path = tmp_path / 'app'
++    bare_path.write_text('bare content')
++    fileutils.rotate_file(bare_path, keep=1)
++    assert not bare_path.exists()
++    assert (tmp_path / 'app.1').read_text() == 'bare content'
++
++
++def test_rotate_file_keep_zero_raises(tmp_path):
++    file_path = tmp_path / 'app.log'
++    file_path.write_text('content')
++    backup = tmp_path / 'app.1.log'
++    backup.write_text('old backup')
++
++    before = sorted(p.name for p in tmp_path.iterdir())
++    with pytest.raises(ValueError):
++        fileutils.rotate_file(file_path, keep=0)
++
++    # keep=0 must not create, move, or delete any file
++    assert file_path.read_text() == 'content'
++    assert backup.read_text() == 'old backup'
++    assert sorted(p.name for p in tmp_path.iterdir()) == before
+ 

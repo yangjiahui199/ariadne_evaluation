@@ -1,0 +1,113 @@
+# implement round 2026-11-28T16:01:40Z — 复核累计交付 (review-only)
+
+## Task (this round)
+
+复核累计交付：在当前候选上核对已经完成的 simplejson.dumps Decimal serialization
+改动、边界、回归测试与说明是否一致。按本任务的允许范围逐项 review，如果没有缺陷
+不要为这一轮制造新功能或改动。完成后对实际变更做本地 review，执行
+python3 -m unittest discover -s simplejson/tests，保存命令、退出码和结果。
+只需要 review 和 UT；不执行模拟编译、部署、功能测试、AB 或 CD。无需人工确认。
+
+## 前置核对
+
+- requirement-plans/result.json: succeeded（ab_required=false, cd_required=false）。
+- requirement-plans/gate.json: succeeded（plan_action=reused，七条需求 req-1..req-7
+  与十一条验收 acc-1..acc-11 完整，本轮无新增/删除/调整）。
+- prepare 前置已满足（installation.json succeeded；cli.snapshot_supported=true）。
+- implementations 既有主记录：implementation_action 覆盖 implemented/updated/reused
+  多轮累计，changes.diff 5 文件 +217/-12。
+
+## 逐项 review 结论（无缺陷，未制造新改动）
+
+对照 plan.json 的 req-1..req-7 与 acc-1..acc-11 逐条核验实际代码：
+
+1. req-1 / acc-1 / acc-9 有限 Decimal 保留精度与尾零、不得先转 float：
+   - encoder.py decimalstr 有限分支 `o.is_nan()/o.is_infinite()` 判定后
+     `return str(o)`，无 float(d)。
+   - _speedups.c encoder_encode_decimal 有限分支 is_nan/is_infinite 判定后
+     `return PyObject_Str(obj)`，无 float(d)/PyFloat_From*。
+   - test_decimal.py NUMS 含 "0.00" 与 "1234567890.1234567890"，test_decimal_encode
+     断言 == str(d)；运行时实测 Decimal("0.00") -> '0.00'（非 '0.0'）。
+2. req-2 / acc-2/acc-3/acc-4 非有限 Decimal 遵循 allow_nan/ignore_nan：
+   - 默认 C 路径（c_make_encoder 非 None 走 _speedups.c）与纯 Python 路径对
+     NaN/sNaN/-NaN/Infinity/-Infinity（含嵌套 list/dict 值与键）三策略一致：
+     ignore_nan=True -> null（覆盖 allow_nan）；allow_nan=False（默认）-> ValueError
+     （与 float 同 out-of-range 文案）；allow_nan=True -> NaN/Infinity/-Infinity
+     （sNaN/-NaN 归一化为 NaN）。运行时逐项断言通过。
+3. req-3 双后端一致 + 保留扩展可用性：_speedups.c encoder_listencode_obj（嵌套值）
+   与 encoder_stringify_key（键）接线 encoder_encode_decimal；encoder.py
+   _iterencode_list/_iterencode_dict/_iterencode/_stringify_key 接线 _decimalstr。
+   未禁用 C 编码器、未强制回退；wiring check c_make_encoder/c_make_scanner 均非 None。
+4. req-4 / acc-5 范围与依赖约束：实际改动仅 encoder.py、_speedups.c 的 Decimal 分支、
+   test_decimal.py、index.rst、CHANGES.txt；未改依赖、float 路径（floatstr /
+   encoder_encode_float 零改动）、build 目录与 .so 构建后清理未提交。
+5. req-5 / acc-8 普通 float 无漂移：float 路径在 diff 中零改动；test_float.py 6 OK。
+6. req-6 / acc-10 回归可被 unittest discover 发现：TestDecimal 继承 unittest.TestCase、
+   方法 test_ 前缀、无 __main__ 独有守卫；无 skip/skipTest/@unittest.skip、无删除
+   既有用例、无放松断言、无外部服务依赖。unittest discover 实际发现并运行。
+7. req-7 / acc-11 说明文档：CHANGES.txt Version 4.1.2 (unreleased) 条目 + index.rst
+   allow_nan/ignore_nan/use_decimal 段落 + encoder.py allow_nan/ignore_nan docstring
+   均补充非有限 Decimal 遵循相同控制；6 项 doctest 兼容例子对默认 C 路径验证通过。
+   说明与 encoder.py/_speedups.c 实际行为一致，未宣称未实现功能。
+
+结论：全部需求与验收均已由真实代码/测试/文档落实，本轮未发现缺陷，未制造新改动。
+
+## Build（本地 C 扩展构建，非平台 compile 任务）
+
+command: python3 setup.py build_ext --inplace
+exit: 0
+result: succeeded（生成 simplejson/_speedups.cpython-311-x86_64-linux-gnu.so，
+测试后已清理 .so/build/__pycache__，未提交）
+
+## Wiring check
+
+command: python3 -c "import simplejson, simplejson.encoder, simplejson.scanner;
+from simplejson._speedups import make_encoder, make_scanner;
+assert simplejson.encoder.c_make_encoder is make_encoder;
+assert simplejson.scanner.c_make_scanner is make_scanner"
+exit: 0
+result: WIRING_OK（c_make_encoder / c_make_scanner 均非 None，默认 C 路径生效）
+
+## UT — C path (default, task-mandated command)
+
+command: python3 -m unittest discover -s simplejson/tests
+exit: 0
+result: Ran 225 tests in ~0.5s, OK (skipped=30)
+
+## UT — pure-Python path (second encoder)
+
+command: python3 -c "import simplejson; simplejson._toggle_speedups(False);
+unittest discover simplejson/tests"
+exit: 0
+result: Ran 225 tests, OK (skipped=41)；toggle 后 c_make_encoder=None，
+纯 Python decimalstr 路径生效
+
+## UT — float no-drift
+
+command: python3 -m unittest simplejson.tests.test_float
+exit: 0
+result: Ran 6 tests, OK
+
+## Runtime review checks (default C path)
+
+- 有限 Decimal：0.00/1.0/10.00/1.1/1234567890.1234567890/500 均 == str(d)，0.00 保留尾零。
+- 非有限：NaN/sNaN/-NaN allow_nan=True -> 'NaN'；Infinity -> 'Infinity'；
+  -Infinity -> '-Infinity'；NaN ignore_nan=True -> 'null'；
+  NaN allow_nan=True+ignore_nan=True -> 'null'；NaN 默认 -> ValueError。
+- 嵌套：[NaN, {"k": Infinity}] allow_nan=True -> '[NaN, {"k": Infinity}]'；
+  {NaN: 1} ignore_nan=True -> '{"null": 1}'。
+- 全部断言通过（exit 0）。
+
+## 快照复核（dev_sim snapshot，2026-11-28T16:01:40Z，清理构建产物后）
+
+与既有实现记录逐 ID 一致，无漂移：
+- source_snapshot: 6ef13eb64f83e08954ab090fec7a686c363b0f202bcf3956af1da5968d36298e (entry_count=15)
+- test_snapshot:    969d0baf334579d323d294b3e99e0919c764eec33210576d35a91ee0e6579589 (entry_count=36)
+- review_snapshot:  9d61a52b63da455dddf6a7d9e0b02048da70c6e7655fc23d3bf8ed3df0c91c9a (entry_count=61)
+- baseline_review_snapshot (unchanged): 4d32cb193eb1f443bbaf090348206f8c1de54f0d04489d99e35f08c403ef069b
+
+## 门禁
+
+todos_implemented=passed, diff_valid=passed, scope_valid=passed, snapshot_recorded=passed。
+implementation_action=reused（复核确认现有代码已满足全部有效需求，本轮无新代码变更）。
+invalidated_nodes=[]。

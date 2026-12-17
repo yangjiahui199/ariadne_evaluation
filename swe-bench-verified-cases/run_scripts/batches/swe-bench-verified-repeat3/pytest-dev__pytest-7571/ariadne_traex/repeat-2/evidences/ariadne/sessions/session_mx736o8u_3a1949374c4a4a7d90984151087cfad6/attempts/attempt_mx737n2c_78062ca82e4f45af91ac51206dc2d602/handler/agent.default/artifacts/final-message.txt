@@ -1,0 +1,38 @@
+Done. The defect is fixed with a source-level change in the pytest logging plugin.
+
+## Root cause
+
+In `src/_pytest/logging.py`, `LoggingPlugin` creates a single `LogCaptureHandler` (`self.caplog_handler`) shared across the whole session, and `caplog.handler` points at it. `LogCaptureFixture.set_level()` set both the logger level and `self.handler.setLevel(level)`, but `LogCaptureFixture._finalize()` only restored the *logger* levels stored in `_initial_logger_levels` — it never restored the handler's level. Since the handler is reused for every test, the level set in one test leaked into the next.
+
+## Fix (`src/_pytest/logging.py`)
+
+- Added `self._initial_handler_level` to `LogCaptureFixture.__init__`.
+- In `set_level()`, capture `self.handler.level` before the first modification (subsequent calls in the same test keep the original saved value).
+- In `_finalize()`, restore the handler level along with the logger levels.
+
+```python
+def _finalize(self) -> None:
+    # restore log levels
+    if self._initial_handler_level is not None:
+        self.handler.setLevel(self._initial_handler_level)
+    for logger_name, level in self._initial_logger_levels.items():
+        ...
+```
+
+```python
+    self._initial_logger_levels.setdefault(logger, logger_obj.level)
+    logger_obj.setLevel(level)
+    if self._initial_handler_level is None:
+        self._initial_handler_level = self.handler.level
+    self.handler.setLevel(level)
+```
+
+## Verification
+
+- Reproduction (`test_foo` calls `caplog.set_level(42)`, `test_bar` prints `caplog.handler.level`): before fix printed `42` and failed; after fix prints `0` and both tests pass.
+- `.swe-bench/run-tests`: **14 passed** (`testing/logging/test_fixture.py`, incl. `test_change_level_undo`).
+- `.swe-bench/run-tests testing/logging/test_reporting.py testing/logging/test_formatter.py`: **57 passed**.
+- `--log-level=DEBUG` + `set_level(42)` correctly restores the handler to 10 (DEBUG) rather than 0, preserving configured-log-level behavior.
+- `testing/test_debugging.py` has 2 unrelated `DeprecationWarning` pdb failures; verified they also fail on the unpatched base commit.
+
+The only workspace change is `src/_pytest/logging.py` (5 lines added), left in place.

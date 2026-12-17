@@ -1,0 +1,63 @@
+total 28
+drwxr-xr-x 2 root root 4096 Dec  6 18:29 .
+drwxr-xr-x 4 root root 4096 Dec  6 17:46 ..
+-rw-r--r-- 1 root root 3439 Dec  6 18:29 doc_review.md
+-rw-r--r-- 1 root root 6698 Dec  6 19:06 review.md
+-rw-r--r-- 1 root root  342 Dec  6 19:06 ut_discover.log
+-rw-r--r-- 1 root root  347 Dec  6 19:06 ut_discover_result.txt
+---UT RESULT---
+command: python3 -m unittest discover -s simplejson/tests
+cwd: /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/simplejson-decimal-nonfinite-multi/ariadne_full/repeat-1/workspace
+exit_code: 0
+result_tail:
+----------------------------------------------------------------------
+Ran 229 tests in 0.577s
+
+OK (skipped=30)
+---UT LOG tail---
+.................................................................................sss............................................................................................sssssssssssssssssssss...ssssss.......................
+----------------------------------------------------------------------
+Ran 229 tests in 0.577s
+
+OK (skipped=30)
+---REVIEW MD head---
+# Decimal 序列化累计交付 — CI 收尾复核 Review
+
+本轮为复核（CI 收尾）：只做本地规则 review 与单元测试，不新增功能或改动。结论：
+**未发现缺陷**，改动范围、边界行为、回归测试、说明文档四者一致。
+
+范围：`simplejson/encoder.py`（纯 Python 编码器）、`simplejson/_speedups.c`（C 编码器
+Decimal 分支）、`simplejson/tests/test_decimal.py`（回归）、`CHANGES.txt` / `index.rst`
+/ `simplejson/__init__.py`（use_decimal 参数说明与 docstring）。
+Python 3.11.2；C 扩展 `.so`（16:22）晚于 `_speedups.c`（15:15），接线正确
+（`simplejson.encoder.c_make_encoder is _speedups.make_encoder` 且非 None）。
+
+## 1. 代码改动逐项核对
+
+### encoder.py（纯 Python 后端）
+- 新增 `decimalstr(o, allow_nan, ignore_nan)` 闭包（`encoder.py:380`）：`is_finite()` 为真
+  直接 `str(o)`（保留全精度与已有尾零，**不先转 float**）；非有限按
+  `is_nan()`（sNaN 归 NaN）→ `'NaN'`、`is_signed()` → `'-Infinity'`、否则 `'Infinity'`，
+  随后套用与 `floatstr` 一致的三态策略（`ignore_nan`→`'null'`，
+  `not allow_nan`→`ValueError`）。判定链顺序 `is_finite → is_nan → is_signed` 正确：
+  sNaN 与 NaN 均被 `is_nan()` 命中归 `NaN`，`-Infinity` 命中 `is_signed()`，`+Infinity`
+  落入 else 分支。
+- `_make_iterencode` 新增形参 `_decimalstr`（`encoder.py:470`），四处 Decimal 分支全部
+  由 `str(...)` 改为 `_decimalstr(...)`：`_iterencode_list` 值（`:573`）、
+  `_stringify_key` 键（`:633`）、`_iterencode_dict` 值（`:705`）、`_iterencode` 顶层
+  （`:781`）。`floatstr` 与 float 分支**未改动**（普通 float 无漂移的保证）。
+
+### _speedups.c（C 后端）
+- 新增 `encoder_encode_decimal()`（`_speedups.c:2836`），前向声明补在 `:431`。
+  判定链与纯 Python 完全一致：`is_finite` → 非有限则 `!allow_or_ignore_nan` 抛
+  `ValueError` / `JSON_IGNORE_NAN` 返回 `_encoded_const(Py_None)`（即 `"null"`）
+  → `is_nan`→`JSON_NaN` → `is_signed`→`JSON_NegInfinity` → 否则 `JSON_Infinity`；
+  有限走 `PyObject_Str`。
+- 两处 Decimal 分支改为调用该函数：`encoder_stringify_key`（`:1067`，键位）与
+  `encoder_listencode_obj`（`:3158`，值位）。
+- 引用的 `state->JSON_NaN/JSON_Infinity/JSON_NegInfinity/JSON_s_null`、
+  `JSON_ALLOW_NAN`(1)/`JSON_IGNORE_NAN`(2) 位域、`s->allow_or_ignore_nan` 均为既有
+  符号，语义与 `encoder_encode_float` 一致（0=拒绝、含 IGNORE 位=null、仅 ALLOW 位=token）。
+- 与 float 路径对比（`encoder_encode_float` `:2790`）：策略分支顺序一致，错误信息
+  `"Out of range float values are not JSON compliant"` 与 C float 分支一致，与纯 Python
+  `floatstr`/`decimalstr`（带 `repr(o)`）的差异仅在于是否附取值，属两后端既有差异，

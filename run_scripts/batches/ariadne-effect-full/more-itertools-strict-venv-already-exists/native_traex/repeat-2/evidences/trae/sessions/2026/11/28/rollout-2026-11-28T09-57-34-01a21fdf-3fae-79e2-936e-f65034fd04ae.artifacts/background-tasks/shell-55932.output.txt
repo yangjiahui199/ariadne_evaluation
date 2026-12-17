@@ -1,0 +1,96 @@
+  546 collect.py
+   93 run_support.py
+  639 total
+"""Shared postprocessing modes and ablation evidence checks.
+
+Neither execution runner imports this module or shares execution code with the
+other runner. Only collectors and evaluators use the combined mode registry.
+"""
+
+import json
+from run_scripts.runner.run import RunError, contained, obj, require
+
+EFFECTIVENESS_MODES = {'ariadne_traex', 'traex_skill', 'native_traex', 'code_traex'}
+ABLATION_MODES = {'ariadne_full', 'ariadne_no_objective_completion',
+                  'ariadne_summary_only_context', 'ariadne_skill_only'}
+MODES = EFFECTIVENESS_MODES | ABLATION_MODES
+ABLATION_EVIDENCE_FILES = ('ablation.json', 'cli-invocations.jsonl',
+                           'runtime-starts.jsonl', 'ariadne-installation.json')
+
+
+def cli_response_accepted(row, repeat):
+    """Keep an abnormal exit separate from a verified terminal CLI response."""
+    code = row.get('exit_code')
+    if type(code) is not int:
+        return False
+    if code in {0, 1}:
+        return row.get('accepted') is True
+    if code < 0 or row.get('command') != 'submit':
+        return False
+    # Recheck raw evidence for abnormal exits. Older invocation records marked
+    # these responses accepted=false; they remain usable without rewriting logs.
+    try:
+        path = contained(repeat, row['stdout_path'])
+        if not path.is_file() or path.is_symlink():
+            return False
+        data = obj(path)
+        result = data.get('result')
+        if data.get('command') != 'submit' or not isinstance(result, dict):
+            return False
+        terminal = {'success', 'failed', 'canceled'}
+        turn = result.get('turn')
+        return (isinstance(row.get('session_id'), str) and bool(row['session_id'])
+                and result.get('session_id') == row['session_id']
+                and result.get('status') in terminal and result.get('latest_session_status') in terminal
+                and isinstance(turn, dict) and turn.get('session_id') == row['session_id']
+                and isinstance(turn.get('turn_id'), str) and bool(turn['turn_id']))
+    except (RunError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def validate_completion_mode(report, repeat):
+    """Check accepted CLI flags, with compatibility for archived older runs."""
+    if report['run']['mode'] not in ABLATION_MODES:
+        return
+    interceptions = report.get('completion_interceptions')
+    if interceptions is None:
+        return
+    path = repeat/'evidences/cli-invocations.jsonl'
+    direct = path.is_file() and not path.is_symlink()
+    if not direct:
+        path = repeat/'evidences/runtime-starts.jsonl'
+    if not path.is_file() or path.is_symlink():
+        return  # Missing proof remains unknown under the case's evidence rules.
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    if not rows:
+        return
+    mode = report['run']['mode']
+    if direct:
+        require(all(isinstance(row, dict) and row.get('schema_version') == 'ariadne.ablation.cli-invocation.v1'
+                    and row.get('mode') == mode and cli_response_accepted(row, repeat)
+                    and row.get('command') in {'start', 'submit'}
+                    and isinstance(row.get('cli_options'), list) and row['cli_options']
+                    and row['cli_options'][0] == row['command'] for row in rows),
+                'ablation CLI evidence does not match an accepted start/submit')
+        if isinstance(report.get('messages'), list):
+            complete = (len(rows) == len(report['messages']) + 1 and rows[0]['command'] == 'start'
+                        and all(row['command'] == 'submit' for row in rows[1:])
+                        and isinstance(rows[0].get('session_id'), str)
+                        and all(row.get('session_id') == rows[0]['session_id'] for row in rows))
+            if not complete:
+                require(interceptions['coverage'] in {'partial', 'unknown'},
+                        'incomplete CLI evidence cannot prove Completion coverage or inapplicability')
+                return
+        settings = {'--no-objective-runtime' not in row['cli_options'] for row in rows}
+    else:
+        require(all(isinstance(row, dict) and row.get('schema_version') == 'ariadne.ablation.startup.v1'
+                    and row.get('mode') == mode for row in rows), 'ablation startup evidence does not match collected run')
+        require(all(type(row.get('objective_runtime_enabled')) is bool for row in rows),
+                'invalid Objective/Completion startup evidence')
+        settings = {row['objective_runtime_enabled'] for row in rows}
+    require(len(settings) == 1, 'inconsistent Objective/Completion startup evidence')
+    if settings == {False}:
+        require(interceptions['coverage'] == 'not_applicable' and not interceptions['events'],
+                'disabled Completion must be not_applicable with no interception events')
+    else:
+        require(interceptions['coverage'] != 'not_applicable', 'enabled Completion cannot be marked not_applicable')

@@ -1,0 +1,53 @@
+=== HEAD parser.py random usage ===
+28:import random
+=== changes.diff (implementations) head ===
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..5a16e9c 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,24 @@
++Unreleased
++==========
++
++* Change the parser cache eviction to a FIFO single-entry policy: when the
++  bounded cache (default maximum 512) overflows, only the oldest inserted
++  entry is evicted (never a bulk clear).  Cache hits are pure FIFO, not LRU:
++  a hit returns the cached ``ParsedResult`` directly and never promotes or
++  reorders the entry, so a hit does not adjust its priority and insertion
++  order is decided solely by each expression's first parse.  Eviction is
++  race-safe: if the entry to evict was already removed, the cache changes
++  during iteration, or the cache is already empty, eviction skips gracefully
++  by returning the freshly parsed result directly, without writing that
++  result back or propagating the race, so the cache cannot grow past its
++  bound because of eviction contention and concurrent contention never
++  changes the parsed result.  The cache is only an optimization.  For
++  example, parsing the same expression twice returns the identical cached
++  object (``p.parse(expr) is first``) without re-parsing, and concurrent
++  parsers sharing the cache each return a result equal to a fresh parse of
++  the same expression.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..e150789 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -82,6 +80,39 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse an expression, returning a cached result when possible.
++
++        ``parse`` uses a class-level bounded cache (``_CACHE``) with a
++        default maximum of 512 entries (``_MAX_SIZE``).  When the cache is

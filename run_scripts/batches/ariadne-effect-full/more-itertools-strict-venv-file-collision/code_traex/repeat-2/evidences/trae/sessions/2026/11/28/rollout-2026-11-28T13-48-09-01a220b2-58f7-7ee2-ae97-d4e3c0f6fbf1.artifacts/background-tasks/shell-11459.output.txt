@@ -1,0 +1,157 @@
+diff --git a/more_itertools/more.py b/more_itertools/more.py
+index 0f3d107..ad4c789 100755
+--- a/more_itertools/more.py
++++ b/more_itertools/more.py
+@@ -1565,7 +1565,7 @@ def split_when(iterable, pred, maxsplit=-1):
+     yield buf
+ 
+ 
+-def split_into(iterable, sizes):
++def split_into(iterable, sizes, *, strict=False):
+     """Yield a list of sequential items from *iterable* of length 'n' for each
+     integer 'n' in *sizes*.
+ 
+@@ -1597,6 +1597,25 @@ def split_into(iterable, sizes):
+     from a table, multiple columns represent elements of the same feature
+     (e.g. a point represented by x,y,z) but, the format is not the same for
+     all columns.
++
++    If *strict* is ``True``, then a :exc:`ValueError` is raised when the
++    remaining items of *iterable* are not enough to fill the current chunk.
++    Chunks already yielded are unaffected, a chunk size of ``0`` still yields
++    an empty list, and a ``None`` in *sizes* still yields all remaining items.
++    Leftover items of *iterable* after all of *sizes* are processed are not
++    checked:
++
++        >>> list(split_into([1,2,3,4,5,6], [1,2,3], strict=True))
++        [[1], [2, 3], [4, 5, 6]]
++
++        >>> list(split_into([1,2,3,4,5,6,7], [2,3,3], strict=True))
++        Traceback (most recent call last):
++        ...
++        ValueError: iterable of length 2 is not enough to fill a chunk of size 3
++
++        >>> list(split_into([1,2,3,4], [0, None, 99], strict=True))
++        [[], [1, 2, 3, 4]]
++
+     """
+     # convert the iterable argument into an iterator so its contents can
+     # be consumed by islice in case it is a generator
+@@ -1607,7 +1626,13 @@ def split_into(iterable, sizes):
+             yield list(it)
+             return
+         else:
+-            yield list(islice(it, size))
++            chunk = list(islice(it, size))
++            if strict and len(chunk) < size:
++                raise ValueError(
++                    'iterable of length {} is not enough to fill a chunk of '
++                    'size {}'.format(len(chunk), size)
++                )
++            yield chunk
+ 
+ 
+ def padded(iterable, fillvalue=None, n=None, next_multiple=False):
+diff --git a/more_itertools/more.pyi b/more_itertools/more.pyi
+index dea9abc..20ef3f0 100644
+--- a/more_itertools/more.pyi
++++ b/more_itertools/more.pyi
+@@ -300,7 +300,10 @@ def split_when(
+     maxsplit: int = ...,
+ ) -> Iterator[list[_T]]: ...
+ def split_into(
+-    iterable: Iterable[_T], sizes: Iterable[int | None]
++    iterable: Iterable[_T],
++    sizes: Iterable[int | None],
++    *,
++    strict: bool = ...,
+ ) -> Iterator[list[_T]]: ...
+ @overload
+ def padded(
+diff --git a/tests/test_more.py b/tests/test_more.py
+index f4304eb..05a1d51 100644
+--- a/tests/test_more.py
++++ b/tests/test_more.py
+@@ -1701,6 +1701,82 @@ class SplitIntoTests(TestCase):
+         sizes_actual = list(sizes)
+         self.assertEqual(sizes_actual, sizes_expected)
+ 
++    def test_strict_keyword_only(self):
++        """``strict`` must be passed as a keyword argument; a positional
++        third argument is a ``TypeError``."""
++        iterable = [1, 2, 3]
++        sizes = [1, 2]
++        with self.assertRaises(TypeError):
++            list(mi.split_into(iterable, sizes, True))
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)),
++            [[1], [2, 3]],
++        )
++
++    def test_strict_insufficient_raises_value_error(self):
++        """When ``strict=True`` and the remaining items are not enough for a
++        chunk, a ``ValueError`` is raised at that chunk and the partial chunk
++        is not yielded; already-yielded full chunks are unaffected."""
++        iterable = [1, 2, 3, 4, 5, 6, 7]
++        sizes = [2, 3, 3]
++        gen = mi.split_into(iterable, sizes, strict=True)
++        self.assertEqual(next(gen), [1, 2])
++        self.assertEqual(next(gen), [3, 4, 5])
++        with self.assertRaises(ValueError):
++            next(gen)
++
++    def test_strict_empty_iterable_raises(self):
++        """With ``strict=True`` an empty iterable and a nonzero chunk size
++        raises ``ValueError`` on the first chunk."""
++        with self.assertRaises(ValueError):
++            list(mi.split_into([], [2], strict=True))
++
++    def test_strict_zero_size_yields_empty(self):
++        """A chunk size of ``0`` still yields an empty list in strict mode."""
++        self.assertEqual(
++            list(mi.split_into([1, 2, 3], [0, 3], strict=True)),
++            [[], [1, 2, 3]],
++        )
++
++    def test_strict_none_yields_remaining_and_ignores_rest(self):
++        """A ``None`` in strict mode still yields all remaining items and
++        ignores subsequent ``sizes``."""
++        self.assertEqual(
++            list(mi.split_into([1, 2, 3, 4, 5], [2, None, 100], strict=True)),
++            [[1, 2], [3, 4, 5]],
++        )
++
++    def test_strict_extra_input_not_checked(self):
++        """In strict mode, leftover items after ``sizes`` are exhausted are
++        allowed and are not consumed."""
++        iterable = [1, 2, 3, 4, 5, 6]
++        sizes = [2, 2]
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=True)),
++            [[1, 2], [3, 4]],
++        )
++
++    def test_strict_lazy_consumption(self):
++        """In strict mode iteration stays lazy and consumes only as many
++        items as the current chunk needs."""
++        iterable = (i for i in range(10))
++        sizes = [2, 3]
++        gen = mi.split_into(iterable, sizes, strict=True)
++        self.assertEqual(next(gen), [0, 1])
++        self.assertEqual(next(gen), [2, 3, 4])
++        self.assertEqual(list(iterable), [5, 6, 7, 8, 9])
++
++    def test_strict_default_false_matches_legacy(self):
++        """Omitting ``strict`` or passing ``strict=False`` keeps the legacy
++        default behavior unchanged."""
++        iterable = [1, 2, 3, 4, 5, 6, 7]
++        sizes = [2, 3, 4, 5]
++        expected = [[1, 2], [3, 4, 5], [6, 7], []]
++        self.assertEqual(list(mi.split_into(iterable, sizes)), expected)
++        self.assertEqual(
++            list(mi.split_into(iterable, sizes, strict=False)), expected
++        )
++
+ 
+ class PaddedTest(TestCase):
+     """Tests for ``padded()``"""

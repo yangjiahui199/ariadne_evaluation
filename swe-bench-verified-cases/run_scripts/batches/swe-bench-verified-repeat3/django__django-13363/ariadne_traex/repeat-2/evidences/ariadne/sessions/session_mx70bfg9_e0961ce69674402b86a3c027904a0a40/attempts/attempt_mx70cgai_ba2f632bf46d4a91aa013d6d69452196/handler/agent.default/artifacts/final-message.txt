@@ -1,0 +1,35 @@
+修复完成，最终改动仅保留在 Django 源码中。
+
+## 问题根因
+
+`django/db/models/functions/datetime.py` 中 `TruncDate.as_sql()` 和 `TruncTime.as_sql()` 虽然继承了 `TruncBase`（含 `TimezoneMixin` 的 `tzinfo` 支持），却绕过了 `get_tzname()`，无条件使用 `timezone.get_current_timezone_name()`，导致调用者传入的 `tzinfo` 被丢弃。
+
+## 修改内容
+
+`django/db/models/functions/datetime.py:292-307`（2 处）：
+
+```python
+# TruncDate
+sql = connection.ops.datetime_cast_date_sql(lhs, self.get_tzname())
+
+# TruncTime
+sql = connection.ops.datetime_cast_time_sql(lhs, self.get_tzname())
+```
+
+`TimezoneMixin.get_tzname()` 本身已实现正确语义：
+- `USE_TZ=False` → 返回 `None`（默认行为不变）
+- `tzinfo is None` → 返回 `get_current_timezone_name()`（默认行为不变）
+- 传入 `tzinfo` → 返回 `timezone._get_timezone_name(self.tzinfo)`，使该时区真正参与数据库端的 `datetime_cast_date/time` 转换
+
+## 验证（`.swe-bench/run-tests`）
+
+| 测试范围 | 结果 |
+|---|---|
+| `db_functions.datetime.test_extract_trunc`（目标套件，79 项） | 全部通过（2 skipped，为后端特性跳过） |
+| `db_functions.datetime` + `timezones`（163 项） | 全部通过 |
+| 全量 `db_functions`（303 项） | 全部通过 |
+| 临时非默认 tzinfo 场景验证（全局 UTC、传入 `America/New_York`） | 5 项全部通过后已删除临时文件 |
+
+临时验证覆盖了：全局 UTC 下 `TruncDate(tzinfo=NY)` 得到 `2015-06-15`（默认仍为 `2015-06-16`）、`TruncTime(tzinfo=NY)` 得到 `22:30`/`23:30`（默认仍为 UTC 时间）、按非默认时区日期分组聚合 `Count` 正确、以及非 pytz 的固定偏移 `tzinfo` 同样生效。
+
+未修改任何既有测试；工作区最终仅含 `django/db/models/functions/datetime.py` 的源码改动（+2/−4）。

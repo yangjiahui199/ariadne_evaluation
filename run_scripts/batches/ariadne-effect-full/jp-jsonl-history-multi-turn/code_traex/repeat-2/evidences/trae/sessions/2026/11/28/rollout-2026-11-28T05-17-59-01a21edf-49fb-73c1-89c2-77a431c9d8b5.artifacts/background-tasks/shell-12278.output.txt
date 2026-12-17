@@ -1,0 +1,150 @@
+diff --git a/jp.go b/jp.go
+index c8e284b..ba9a81d 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,13 +1,16 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+@@ -21,8 +24,22 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
++		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Process newline-delimited JSON records, one record per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "How to handle a per-record error in --jsonl mode: \"stop\" (default) or \"skip\".",
++		},
++		cli.IntFlag{
++			Name:  "max-record-bytes",
++			Value: 1048576,
++			Usage: "Maximum record size in bytes for --jsonl mode (1..67108864).",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -44,7 +61,9 @@ func main() {
+ 	}
+ 	app.Action = runMainAndExit
+ 
+-	app.Run(os.Args)
++	if err := app.Run(os.Args); err != nil {
++		os.Exit(1)
++	}
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -58,6 +77,39 @@ func errMsg(msg string, a ...interface{}) int {
+ }
+ 
+ func runMain(c *cli.Context) int {
++	jsonl := c.Bool("jsonl")
++	if !jsonl {
++		if c.IsSet("on-error") {
++			return errMsg("Error: --on-error is only valid in --jsonl mode.")
++		}
++		if c.IsSet("max-record-bytes") {
++			return errMsg("Error: --max-record-bytes is only valid in --jsonl mode.")
++		}
++	}
++	onError := c.String("on-error")
++	if onError != "stop" && onError != "skip" {
++		return errMsg("Error: invalid value %q for --on-error: must be \"stop\" or \"skip\".", onError)
++	}
++	maxRecordBytes := c.Int("max-record-bytes")
++	if maxRecordBytes < 1 || maxRecordBytes > 67108864 {
++		return errMsg("Error: invalid value %d for --max-record-bytes: must be between 1 and 67108864.", maxRecordBytes)
++	}
++	if jsonl {
++		// --jsonl accepts exactly one expression source: a positional argument
++		// or -e/--expr-file, but never both.
++		if c.String("expr-file") != "" && len(c.Args()) > 0 {
++			return errMsg("Error: --expr-file and a positional expression cannot be used together.")
++		}
++		// --ast and --unquoted conflict with --jsonl's per-line compact JSON
++		// output. --unquoted conflicts only when it is actually enabled, so an
++		// explicit --unquoted=false keeps --jsonl working unchanged.
++		if c.Bool("ast") {
++			return errMsg("Error: --ast cannot be used together with --jsonl.")
++		}
++		if c.Bool("unquoted") {
++			return errMsg("Error: --unquoted cannot be used together with --jsonl.")
++		}
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+@@ -86,6 +138,9 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if jsonl {
++		return runJSONL(c, expression)
++	}
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -130,3 +185,171 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++// runJSONL handles the --jsonl mode: read newline-delimited JSON records one
++// line at a time, apply the compiled expression to each, and write one compact
++// JSON line per record in input order. The expression is compiled exactly once
++// before any input is read.
++func runJSONL(c *cli.Context, expression string) int {
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg("%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errMsg("Error compiling JMESPath expression: %s", err)
++	}
++	var reader io.Reader
++	if c.String("filename") != "" {
++		f, err := os.Open(c.String("filename"))
++		if err != nil {
++			errMsg("Error opening input file: %s\n", err)
++			return 3
++		}
++		defer f.Close()
++		reader = f
++	} else {
++		reader = os.Stdin
++	}
++	return processJSONL(compiled, reader, os.Stdout, os.Stderr, c.String("on-error") == "skip", c.Int("max-record-bytes"))
++}
++
++// processJSONL processes newline-delimited JSON records from in. Each record is
++// written as one compact JSON line to out in input order, including null
++// results. Blank lines are skipped but still advance the physical line number.
++// It supports LF, CRLF and a final line without a trailing newline. Empty input
++// produces no output and returns 0.
++//
++// Each record's byte length (excluding the LF or CRLF terminator) is checked
++// against maxRecordBytes before it is parsed or classified as blank: exactly

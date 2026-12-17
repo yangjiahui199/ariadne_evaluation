@@ -1,0 +1,30 @@
+修复完成。以下是根因、改动和验证结果。
+
+## 根因
+
+迁移序列化器 `django/db/migrations/serializer.py` 中的 `TypeSerializer`（负责序列化“类引用”）使用 `self.value.__name__` 生成路径，只保留类名，丢弃了外层类：
+
+```python
+return "%s.%s" % (module, self.value.__name__), {"import %s" % module}
+```
+
+因此 `Thing.State` 被写成 `test1.models.State`。同一文件中的 `EnumSerializer`（枚举成员）和 `Field.deconstruct()`（字段路径）在 base commit 中已使用 `__qualname__`，所以字段内部类（`Outer.Inner`）的引用路径本身已正确，剩余缺陷集中在类引用序列化这一条路径上。
+
+## 修改
+
+1. `django/db/migrations/serializer.py:272`：`TypeSerializer` 改用 `__qualname__`，统一支持任意嵌套类引用（包括 Model 内定义的 enum/Choices 类作为字段参数）：
+   ```python
+   return "%s.%s" % (module, self.value.__qualname__), {"import %s" % module}
+   ```
+2. `tests/migrations/test_writer.py`：`test_deconstruct_class_arguments` 的期望值随行为变化更新（局部类现在输出完整 qualname，含 `<locals>`），这是该通用修复的直接结果，而非对测试特判。
+
+## 验证
+
+- `.swe-bench/run-tests`：`migrations.test_writer` 46 个测试全部通过。
+- 扩展回归：`migrations` + `model_fields` 共 841 个测试全部通过（2 个既有 skip）。
+- 端到端验证：
+  - 嵌套字段：`Outer.Inner(max_length=20)` 序列化为 `...models.Outer.Inner(max_length=20)`（base 已正确）。
+  - 嵌套 enum 类：`Thing.State` 序列化为 `test1.models.Thing.State`（修复前为 `test1.models.State`）；使用真实模块 `migrations.test_writer.WriterTests.NestedEnum` 生成 `import migrations.test_writer` + `migrations.test_writer.WriterTests.NestedEnum`，执行可正确解析回原类。
+  - 嵌套 enum 成员输出保持原样：`migrations.test_writer.WriterTests.NestedEnum['A']`。
+
+改动已保留在工作区（`git status` 仅显示上述两个文件），全程离线完成。

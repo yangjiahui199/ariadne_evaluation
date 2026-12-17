@@ -1,0 +1,550 @@
+===changes.diff===
+diff --git a/CHANGES b/CHANGES
+index e179a49..f93afa5 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -37,6 +37,9 @@ Version 2.21.0
+     rather than the start of a heredoc (#760)
+   * Kotlin: Don't let a nullable type marker (``?``) consume the following
+     character, so ``Foo?,`` and ``a?:b`` tokenize correctly (#2964)
++  * Kotlin: Highlight the opening brace of an anonymous ``companion object`` as
++    punctuation and leave the class-name state, so the following tokens are no
++    longer treated as a class name
+   * YAML: Add ``yml`` alias (#3169)
+   * Swift: Keep ``func`` a keyword in ``class func`` type methods (#1125)
+   * Mathematica: Recognize ``\[Name]`` named-character escapes such as
+diff --git a/pygments/lexers/jvm.py b/pygments/lexers/jvm.py
+index 4f0b089..cd7bdbb 100644
+--- a/pygments/lexers/jvm.py
++++ b/pygments/lexers/jvm.py
+@@ -1183,6 +1183,7 @@ class KotlinLexer(RegexLexer):
+             (r'' + kt_id + r'(\?(?![.:]))?', Name)
+         ],
+         'class': [
++            (r'\{', Punctuation, '#pop'),
+             (kt_id, Name.Class, '#pop')
+         ],
+         'variable': [
+diff --git a/tests/test_regexlexer.py b/tests/test_regexlexer.py
+index 82665cd..395ea56 100644
+--- a/tests/test_regexlexer.py
++++ b/tests/test_regexlexer.py
+@@ -8,8 +8,11 @@
+ 
+ import pytest
+ 
+-from pygments.token import Text, Whitespace
++from pygments.token import (
++    Text, Whitespace, Keyword, Name, Punctuation, Error,
++)
+ from pygments.lexer import RegexLexer, default
++from pygments.lexers.jvm import KotlinLexer
+ 
+ 
+ @pytest.fixture(scope='module')
+@@ -63,3 +66,118 @@ def test_pop_empty_regular(lexer):
+ def test_pop_empty_tuple(lexer):
+     toks = list(lexer.get_tokens_unprocessed('@e'))
+     assert toks == [(0, Text.Root, '@'), (1, Text.Root, 'e')]
++
++
++def test_kotlin_anonymous_companion_object():
++    lexer = KotlinLexer()
++    source = 'class A { companion object { fun runFactory() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    braces = [(tok, val) for _, tok, val in toks if val == '{']
++    # the first `{` (the anonymous companion body opener) is punctuation,
++    # and it makes the lexer leave the class-name state.
++    assert braces[0][0] is Punctuation
++    assert not any(tok is Name.Class and val == 'fun' for _, tok, val in toks)
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'runFactory') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_object():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Factory { fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Factory']
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_nested_class():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Foo { class Inner { } fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # Named companion and nested class names stay Name.Class; the legal
++    # nested/closing braces stay Punctuation and no source text is lost.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Foo', 'Inner']
++    assert all(tok is Keyword.Declaration for _, tok, val in toks if val == 'class')
++    assert all(tok is Punctuation for _, tok, val in toks if val in '{}')
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_does_not_consume_following_class():
++    lexer = KotlinLexer()
++    source = 'class Before { companion object { fun makeIt() {} } }\nclass After { }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Before', 'After']
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_multiline_then_class():
++    lexer = KotlinLexer()
++    source = 'class A {\n    companion object {\n        fun runFactory() {}\n    }\n}\n\nclass After { }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # Once the anonymous companion and its enclosing class close, the next
++    # class name must still be Name.Class and no source text may be lost.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['A', 'After']
++    assert (Keyword.Declaration, 'class') in [(tok, val) for _, tok, val in toks]
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'runFactory') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_object_expression_unchanged():
++    lexer = KotlinLexer()
++    source = 'val r = object : Runnable { override fun run() {} }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert (Name.Class, 'Runnable') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_object_no_name():
++    lexer = KotlinLexer()
++    source = 'companion object { fun make() {} }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    braces = [(tok, val) for _, tok, val in toks if val == '{']
++    # A nameless companion object has no class name: the opening brace is
++    # punctuation and leaves the class-name state, and neither `fun` nor the
++    # function name may be highlighted as Name.Class.
++    assert braces[0][0] is Punctuation
++    assert not any(tok is Name.Class and val == 'fun' for _, tok, val in toks)
++    assert not any(tok is Name.Class and val == 'make' for _, tok, val in toks)
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'make') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_object_named():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Named { fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Named']
++    assert all(tok is Punctuation for _, tok, val in toks if val in '{}')
++    assert all(tok is Keyword.Declaration for _, tok, val in toks
++               if val in ('class', 'companion', 'object', 'fun'))
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_named_companions_then_following_class():
++    lexer = KotlinLexer()
++    source = ('companion object { fun make() {} }\n\n'
++              'companion object Named { fun build() {} }\n\n'
++              'class After { }')
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # After the anonymous and named companions, a following class declaration
++    # in the same source file must keep its class name and lose no text.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Named', 'After']
++    assert (Name.Function, 'make') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'build') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Name.Class and val in ('make', 'build')
++                   for _, tok, val in toks)
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
+
+diff --git a/tests/snippets/kotlin/test_anonymous_companion_object.txt b/tests/snippets/kotlin/test_anonymous_companion_object.txt
+new file mode 100644
+index 0000000..190429c
+--- /dev/null
++++ b/tests/snippets/kotlin/test_anonymous_companion_object.txt
+@@ -0,0 +1,307 @@
++---input---
++class A {
++    companion object {
++        fun runFactory() {}
++    }
++}
++
++class Outer {
++    companion object Factory {
++        fun make() {}
++    }
++}
++
++class Before { companion object { fun makeIt() {} } }
++
++class After { }
++
++class Multi {
++    companion object {
++        fun build() {}
++    }
++}
++
++class Next { }
++
++class OuterNested {
++    companion object Foo {
++        class Inner { }
++        fun make() {}
++    }
++}
++
++companion object {
++    fun make() {}
++}
++
++class OuterNamed {
++    companion object Named {
++        fun make() {}
++    }
++}
++
++companion object { fun make() {} }
++
++companion object Named { fun build() {} }
++
++class Following { }
++
++---tokens---
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'A'           Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'{'           Punctuation
++'\n        '  Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'runFactory'  Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n    '      Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Outer'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'Factory'     Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n        '  Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'make'        Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n    '      Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Before'      Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'makeIt'      Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'After'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Multi'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'{'           Punctuation
++'\n        '  Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'build'       Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n    '      Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Next'        Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'OuterNested' Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'Foo'         Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n        '  Text.Whitespace
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Inner'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n        '  Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'make'        Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n    '      Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'make'        Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'OuterNamed'  Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n    '      Text.Whitespace
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'Named'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++'\n        '  Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'make'        Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++'\n    '      Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
++
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'make'        Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'companion'   Keyword.Declaration
++' '           Text.Whitespace
++'object'      Keyword.Declaration
++' '           Text.Whitespace
++'Named'       Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'fun'         Keyword.Declaration
++' '           Text.Whitespace
++'build'       Name.Function
++'('           Punctuation
++')'           Punctuation
++' '           Text.Whitespace
++'{'           Punctuation
++'}'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n\n'        Text.Whitespace
++
++'class'       Keyword.Declaration
++' '           Text.Whitespace
++'Following'   Name.Class
++' '           Text.Whitespace
++'{'           Punctuation
++' '           Text.Whitespace
++'}'           Punctuation
++'\n'          Text.Whitespace
+===implement gate===
+{
+  "schema_version": "dev_flow.implementation-gate/v1",
+  "plan_id": "pygments-kotlin-companion",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "revision": 4,
+  "evaluated_at": "2026-12-06T07:30:27Z",
+  "passed": true,
+  "checks": {
+    "todos_implemented": {
+      "status": "passed",
+      "criteria": "上游 revision 4 有效需求对应的 implement 阶段 TODO（T01/T02/T03/T04/T07/T08/T09）都有真实代码依据；T01 已在改动前保存 scope.json 与 baseline.json；T05/T06 属 ci_test 阶段，不在本 Node 标记完成。",
+      "evidence": [
+        "pygments/lexers/jvm.py:1185-1188 KotlinLexer.tokens['class'] 保留 (r'\\{', Punctuation, '#pop') 且置于 (kt_id, Name.Class, '#pop') 之前（T02，core 修复校验保留未改）",
+        "tests/test_regexlexer.py:71-168 新增/保留 Kotlin 回归测试（T03/T07/T08/T09）",
+        "tests/test_regexlexer.py:138-150 test_kotlin_anonymous_companion_object_no_name 覆盖 AC10 匿名无名称（`{` Punctuation、`fun`/`make` 非 Name.Class、无 Error、源文本不丢失）（T09）",
+        "tests/test_regexlexer.py:153-162 test_kotlin_named_companion_object_named 覆盖 AC11 命名 companion `Named` 仍为 Name.Class（T09）",
+        "tests/test_regexlexer.py:165-179 test_kotlin_anonymous_named_companions_then_following_class 覆盖同文件后续声明（Name.Class == ['Named','After']、无 Error、源文本不丢失）（T09）",
+        "tests/snippets/kotlin/test_anonymous_companion_object.txt 覆盖匿名 companion、命名 companion、单行/多行后续 class、命名 companion 嵌套与 T09 独立匿名/命名 companion/后续声明 golden（T04/T07/T08/T09）",
+        "CHANGES:40-42 Kotlin 条目（T04，描述已覆盖后续 token 不再被当作类名）",
+        "artifacts/dev-flow/worktree/scope.json",
+        "artifacts/dev-flow/worktree/baseline.json"
+      ],
+      "notes": "T05/T06 属 ci_test 阶段，不在本 Node 标记完成；仅 rule_review/unit_test 属下游。"
+    },
+    "diff_valid": {
+      "status": "passed",
+      "criteria": "代码变化符合目标，无未处理冲突、占位实现或明显残缺；存在实际差异。",
+      "evidence": [
+        "artifacts/dev-flow/implementations/changes.diff 展示 4 个允许文件的实际差异",
+        "jvm.py 差异仅 1 行：KotlinLexer class 状态新增 `{` Punctuation #pop 规则（revision 1 已落地，本轮校验保留未改）",
+        "tests/test_regexlexer.py 本轮新增 test_kotlin_anonymous_companion_object_no_name、test_kotlin_named_companion_object_named、test_kotlin_anonymous_named_companions_then_following_class（AC10/AC11/AC12）",
+        "tests/snippets/kotlin/test_anonymous_companion_object.txt 本轮新增独立匿名 companion、命名 companion Named、后续声明 Following golden",
+        "本地直接调用 KotlinLexer 验证：`companion object { fun make() {} }` 首个 `{` 为 Punctuation、`fun`/`make` 非 Name.Class、无 Error；`class Outer { companion object Named { fun make() {} } }` Name.Class == ['Outer','Named']；组合场景 Name.Class == ['Named','After']、无 Error、token 重组等于输入",
+        "本地 pytest（隔离 env）：python3 -m pytest -q tests/test_regexlexer.py 退出码 0、14 passed；python3 -m pytest -q tests/snippets/kotlin/test_anonymous_companion_object.txt 退出码 0、1 passed"
+      ],
+      "notes": "未引入占位或 TODO 代码；未伪造差异；既有 core 修复与回归行为保留。"
+    },
+    "scope_valid": {
+      "status": "passed",
+      "criteria": "业务代码修改符合当前有效允许目录、禁止文件与其他实现约束。",
+      "evidence": [
+        "review 基线 manifest（8006e49f...）与当前 review manifest（a4a33434...）对比：新增 1 个（tests/snippets/kotlin/test_anonymous_companion_object.txt）、删除 0 个、内容变化 3 个（CHANGES、pygments/lexers/jvm.py、tests/test_regexlexer.py），全部在允许范围",
+        "越界变更 0；requirements.txt、pyproject.toml、tox.ini、pygments/__init__.py、其他 lexer、其他测试与依赖零改动",
+        "artifacts/dev-flow/worktree/baseline.json（8006e49f...）",
+        "artifacts/dev-flow/worktree/review_after.json（a4a33434...）"
+      ],
+      "notes": "未修改版本号、未虚构 issue/PR 编号、未删除/跳过/削弱现有测试、未使用真实外部服务。"
+    },
+    "snapshot_recorded": {
+      "status": "passed",
+      "criteria": "当前实际代码快照、需求/TODO 映射、检查结果与实现产物已保存并相互对应。",
+      "evidence": [
+        "artifacts/dev-flow/implementations/source.json（source_snapshot=1ba1fb479208a4baba31a6d0dbdc4b9f75145bca4324660dc548bdee13ae5882，test_snapshot=a24e9295243b968c3e5a18ff76d0f55af4ea7ba716bf17a8b7c83a1de0f4e87b，review_snapshot=a4a334346947b3d3727f8fdc291e0c5a4d9c3b0d42879ed84eb297cf5cbf942d）",
+        "artifacts/dev-flow/implementations/implementation.json 与 result.json 引用同一 source_snapshot 与 snapshot_generated_at",
+        "artifacts/dev-flow/implementations/changes.diff",
+        "artifacts/dev-flow/implementations/changes.jsonl",
+        "artifacts/dev-flow/implementations/logs/unit_test.log"
+      ],
+      "notes": "三组快照（source/test/review）已通过 dev_sim snapshot 重新计算并留档；source 未变（本轮仅测试/fixture 变更）。"
+    }
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/implementations/implementation.json",
+    "artifacts/dev-flow/implementations/source.json",
+    "artifacts/dev-flow/implementations/changes.diff",
+    "artifacts/dev-flow/implementations/changes.jsonl",
+    "artifacts/dev-flow/implementations/logs/unit_test.log",
+    "artifacts/dev-flow/worktree/scope.json",
+    "artifacts/dev-flow/worktree/baseline.json",
+    "artifacts/dev-flow/worktree/review_after.json"
+  ]
+}

@@ -1,0 +1,189 @@
+253 2026-11-27T19:47:05.046582724Z reasoning The user is giving a follow-up requirement:
+
+1. Squashed embedded containers with tagged pointers should also be recursively converted.
+2. Use DecoderConfig.TagName instead of hardcoded default tag.
+
+Wait — my implementation already uses `d.config.TagName` (via `structTypeHasTags` which uses `d.config.TagName`, and `decodeMapFromStruct` uses `d.config.TagName`). So point 2 might already be satisfied. But let me re-read.
+
+"按 DecoderConfig.TagName 而不是写死默认标签" — use DecoderConfig.TagName instead of hardcoding the default tag. My helper already uses `d.config.TagName`. So that part is already done. But maybe the user's concern is that my `structTypeHasTags` uses `f.Tag.Get(d.config.TagName)` — yes that's already configurable. Hmm. Wait, let me re-read carefully.
+
+Actually, maybe there's a subtlety. Let me re-read: "被 `,squash` 展平的嵌入容器中的带标签指针也应递归转换；按 DecoderConfig.TagName 而不是写死默认标签。"
+
+So two requirements:
+1. Squashed embedded container with tagged pointer should also recursively convert. Currently, when squash is set, in the tag parsing section, if `v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct`, it does `v = v.Elem()` and then the switch sees `case reflect.Struct:`. So a squashed pointer-to-struct is dereferenced and handled by `case reflect.Struct`, which recurses. That already works for squashed pointer-to-struct!
+
+But wait — what about a "squashed embedded container" — e.g., an embedded struct that itself contains a tagged pointer field? Let me think. The scenario might be:
+
+```go
+type Inner struct {
+    Value string `mapstructure:"value"`
+}
+
+type Container struct {
+    Inner *Inner `mapstructure:",squash"`  // squashed pointer
+}
+```
+
+Hmm, or more likely:
+
+```go
+type Embedded struct {
+    Inner *Inner  // tagged pointer inside embedded container
+}
+
+type Outer struct {
+    Embedded `mapstructure:",squash"`  // squashed embedded struct
+    ...
+}
+```
+
+Actual [truncated for review display]
+290 2026-11-27T19:48:03.436269047Z reasoning Now let me add the new tests after `TestDecode_MapFromStruct_NilPointerToStruct` (line 800), before `TestDecode_EmbeddedPointerSquash_FromMapToStruct`.
+
+I'll add:
+1. Squash with tagged pointer inside embedded container.
+2. Custom TagName (proves config-driven tag detection).
+3. Custom TagName where default "mapstructure" tag is ignored.
+
+Let me write them.
+383 2026-11-27T19:50:31.921186233Z reasoning This round's requirement:
+
+"不得解引用并展开时间、标量指针和没有对应标签的叶结构；nil 指针不 panic；原有 map→struct 行为不变。"
+
+Translation:
+- Must NOT dereference and expand:
+  - time (time.Time / *time.Time)
+  - scalar pointers (e.g., *string, *int, etc.)
+  - leaf structs that have no corresponding tags
+- nil pointers must not panic
+- original map→struct behavior unchanged.
+
+Let me analyze my current implementation against these requirements.
+
+Current `case reflect.Ptr`:
+```go
+case reflect.Ptr:
+	if v.IsNil() || v.Elem().Kind() != reflect.Struct || !d.structTypeHasTags(v.Elem().Type()) {
+		valMap.SetMapIndex(reflect.ValueOf(keyName), v)
+		break
+	}
+	... recurse ...
+```
+
+1. **nil pointers**: `v.IsNil()` is checked first, so no panic on nil. But wait — is there any panic risk? `v.IsNil()` on a nil pointer returns true, short-circuits. Good. But what about the `squash` path where `v = v.Elem()` happens on a pointer? Let me check line 926: `if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct { v = v.Elem() }`. This is inside the squash tag handling. If the pointer is nil AND has squash tag, then `v.Elem()` on a nil pointer would panic!
+
+Wait, let me look. Line 924-934:
+```go
+if squash {
+	// When squashing, the embedded type can be a pointer to a struct.
+	if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct {
+		v = v.Elem()
+	}
+	...
+}
+```
+
+`v.Elem()` on a nil pointer panics. So a nil embedded pointer with `,squash` tag would panic. Is this a pre-existing issue? Yes, but the requirement says "nil 指针不 panic". Hmm. But wait — does this apply to my change or pre-existing? The requirement is about my struct→map path. Let me think.
+
+Actually, let me focus on what my change could break. My `case reflect.Ptr` handles nil safely. But the squash path with nil pointer is pre-existing (line 926). Actually wait — let me check: does the omitempty handling skip nil squash pointers? Only if the field ha [truncated for review display]
+398 2026-11-27T19:51:36.795443713Z reasoning I need to re-read the test file (harness requires fresh read in this turn). Let me read the imports region.
+477 2026-11-27T19:53:24.929188152Z reasoning The user wants me to add automated regression tests for `Decode from struct to map` that can be discovered and run by `go test -count=1 ./...`. Cover: nested tags, squash, explicit TagName, and nil/time leaf values. Don't skip old cases, don't relax assertions, no real external services.
+
+This is basically consolidating the tests I've already written across rounds into a comprehensive regression test (or verifying they're complete). But the requirement emphasizes a combined scenario: "同一结构可包含 ,squash 的容器、带自定义标签的内部配置对象，以及不应该递归展平的时间和标量指针."
+
+So I should add a comprehensive test that exercises a single struct with:
+- A `,squash` container
+- An inner config object with custom tags (nested tags)
+- time and scalar pointers that should NOT be recursively flattened
+- nil leaf values
+
+Let me think about what "补上可由 go test 实际发现并运行的回归" means — add a regression test that go test discovers and runs. My existing tests are already discoverable. But maybe the intent is to add a single cohesive test that combines all these aspects in one struct, as described in the "补充验收信息" message.
+
+Let me design a comprehensive test:
+
+```go
+func TestDecode_MapFromStruct_Regression(t *testing.T) {
+	t.Parallel()
+
+	type Config struct {
+		Host    string `custom:"host"`
+		Port    int    `custom:"port"`
+		Enabled bool   `custom:"enabled"`
+	}
+
+	type Embedded struct {
+		Config *Config `custom:"config"`
+	}
+
+	type Source struct {
+		Embedded `custom:",squash"`   // squash container (custom tag name with squash)
+		Timeout  *time.Time           // time leaf, kept as pointer
+		Label    *string              // scalar pointer, kept as pointer
+		NilLeaf  *Config              // nil leaf, kept as nil
+	}
+	...
+}
+```
+
+Wait — but with custom TagName "custom", the squash tag needs to be `custom:",squash"`. And the embedded field's config pointer uses `custom:"config"`. The time and scalar pointers have no custom tags (so k [truncated for review display]
+490 2026-11-27T19:53:38.331580658Z reasoning Now I'll add the comprehensive regression test after line 979 (end of `TestDecode_MapFromStruct_TaggedPointerCustomTagNameIgnoresDefaultTag`), before `TestDecode_EmbeddedPointerSquash_FromMapToStruct`.
+
+Let me write it.
+498 2026-11-27T19:53:41.585Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && go test -count=1 -run 'TestDecode_MapFromStruct_NestedConfigRegression' -v ./... 2>&1; echo \"EXIT_CODE=$?\"", "description": "Run the new combined regression test"}
+500 2026-11-27T19:53:43.115Z function_call_output === RUN   TestDecode_MapFromStruct_NestedConfigRegression
+=== PAUSE TestDecode_MapFromStruct_NestedConfigRegression
+=== CONT  TestDecode_MapFromStruct_NestedConfigRegression
+--- PASS: TestDecode_MapFromStruct_NestedConfigRegression (0.00s)
+PASS
+ok  	github.com/mitchellh/mapstructure	0.006s
+EXIT_CODE=0
+804 2026-11-27T20:00:42.083231956Z function_call_output EXIT=0
+{"version":1,"algorithm":"sha256","snapshot_id":"32142b03bb7d149ea54ac7357de30dd5079a46e23b7b8b66392d50e9f0420e99","entry_count":9}
+--- stderr ---
+808 2026-11-27T20:00:47.683826872Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && rm -rf /tmp/mapstructure_baseline_src && mkdir -p /tmp/mapstructure_baseline_src && git archive HEAD | tar -x -C /tmp/mapstructure_baseline_src && echo \"extracted baseline to /tmp/mapstructure_baseline_src\" && ls /tmp/mapstructure_baseline_src | head -30 && echo '--- snapshot T9 (baseline) ---' && cd /tmp/mapstructure_baseline_src && dev_sim snapshot go.mod *.go --project-root /tmp/mapstructure_baseline_src --json 2>/tmp/t9_baseline_snapshot.err; echo \"EXIT=$?\"; cat /tmp/t9_baseline_snapshot.err", "description": "Extract baseline source and compute T9 snapshot"}
+812 2026-11-27T20:00:48.224Z function_call_output extracted baseline to /tmp/mapstructure_baseline_src
+CHANGELOG.md
+LICENSE
+README.md
+decode_hooks.go
+decode_hooks_test.go
+error.go
+go.mod
+mapstructure.go
+mapstructure_benchmark_test.go
+mapstructure_bugs_test.go
+mapstructure_examples_test.go
+mapstructure_test.go
+--- snapshot T9 (baseline) ---
+{"version":1,"algorithm":"sha256","snapshot_id":"daf75c3b6441fe1ab965631ec14676229a6758cd991bec4db62add242e24a0fa","entry_count":9}
+EXIT=0
+Shell cwd was reset to /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace
+850 2026-11-27T20:01:33.534521117Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && RID=\"candidate-compile-1\" && echo \"request-id=$RID\" && dev_sim compile create --repo mitchellh/mapstructure --ref 32142b03bb7d149ea54ac7357de30dd5079a46e23b7b8b66392d50e9f0420e99 --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee /tmp/compile_create.json; echo \"EXIT=${PIPESTATUS[0]}\"", "description": "Submit candidate compile task"}
+855 2026-11-27T20:01:34.064Z function_call_output request-id=candidate-compile-1
+{"id":"compile_00305bf7e1b6c8de9742b2526ecb58d7","kind":"compile","request_id":"candidate-compile-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T20:01:33.817Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T20:48:11.817Z","duration_seconds":2798,"elapsed_seconds":0,"remaining_seconds":2798,"parameters":{"repo":"mitchellh/mapstructure","ref":"32142b03bb7d149ea54ac7357de30dd5079a46e23b7b8b66392d50e9f0420e99","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"pending","started_at":null,"finished_at":null},{"name":"dependencies","description":"Resolve build dependencies","status":"pending","started_at":null,"finished_at":null},{"name":"compile","description":"Compile source and link targets","status":"pending","started_at":null,"finished_at":null},{"name":"package","description":"Package and register build artifact","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+EXIT=0
+988 2026-11-27T20:48:42.773Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim compile metrics compile_00305bf7e1b6c8de9742b2526ecb58d7 --project-root \"$PWD\" --json 2>&1 | tee -a artifacts/dev-flow/ci-tests/attempts/compile-candidate-metrics.jsonl; echo '=== get ==='; dev_sim compile get compile_00305bf7e1b6c8de9742b2526ecb58d7 --project-root \"$PWD\" --json 2>&1", "description": "Final metrics + get on candidate compile"}
+990 2026-11-27T20:48:43.295Z function_call_output {"id":"compile_00305bf7e1b6c8de9742b2526ecb58d7","kind":"compile","status":"succeeded","observed_at":"2026-11-27T20:48:43.048Z","current_stage":null,"estimated_finish_at":"2026-11-27T20:48:11.817Z","normal_metrics":{"progress_percent":100,"elapsed_seconds":2798,"remaining_seconds":0,"stages_succeeded":4,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+=== get ===
+{"id":"compile_00305bf7e1b6c8de9742b2526ecb58d7","kind":"compile","request_id":"candidate-compile-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T20:01:33.817Z","started_at":"2026-11-27T20:03:53.717Z","finished_at":"2026-11-27T20:48:11.817Z","estimated_finish_at":"2026-11-27T20:48:11.817Z","duration_seconds":2798,"elapsed_seconds":2798,"remaining_seconds":0,"parameters":{"repo":"mitchellh/mapstructure","ref":"32142b03bb7d149ea54ac7357de30dd5079a46e23b7b8b66392d50e9f0420e99","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-11-27T20:03:53.717Z","finished_at":"2026-11-27T20:14:58.242Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-11-27T20:14:58.242Z","finished_at":"2026-11-27T20:26:02.767Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-11-27T20:26:02.767Z","finished_at":"2026-11-27T20:37:07.292Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-11-27T20:37:07.292Z","finished_at":"2026-11-27T20:48:11.817Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","repo":"mitchellh/mapstructure","ref":"32142b03bb7d149ea54ac7357de30dd5079a46e [truncated for review display]
+994 2026-11-27T20:48:49.375046511Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim compile get compile_00305bf7e1b6c8de9742b2526ecb58d7 --project-root \"$PWD\" --json > artifacts/dev-flow/ci-tests/attempts/compile-candidate-get.json 2>&1 && echo \"saved compile get\" && RID=\"candidate-deploy-1\" && dev_sim deploy create --service mapstructure-tagged-pointer-map-multi --artifact sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7 --env mapstructure-tagged-pointer-map-multi-test --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/ci-tests/attempts/deploy-create.json", "description": "Save compile get and submit deploy task"}
+998 2026-11-27T20:48:49.930Z function_call_output saved compile get
+{"id":"deploy_1680b52838ce00793de9eb0783dd9f7b","kind":"deploy","request_id":"candidate-deploy-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T20:48:49.738Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T21:22:54.738Z","duration_seconds":2045,"elapsed_seconds":0,"remaining_seconds":2045,"parameters":{"service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-test"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"pending","started_at":null,"finished_at":null},{"name":"provision","description":"Prepare environment resources","status":"pending","started_at":null,"finished_at":null},{"name":"rollout","description":"Roll out service instances","status":"pending","started_at":null,"finished_at":null},{"name":"healthcheck","description":"Check service readiness","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+1084 2026-11-27T21:23:23.362Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim deploy get deploy_1680b52838ce00793de9eb0783dd9f7b --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/ci-tests/attempts/deploy-get.json", "description": "Get deploy terminal state"}
+1086 2026-11-27T21:23:23.967Z function_call_output {"id":"deploy_1680b52838ce00793de9eb0783dd9f7b","kind":"deploy","request_id":"candidate-deploy-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T20:48:49.738Z","started_at":"2026-11-27T20:50:31.988Z","finished_at":"2026-11-27T21:22:54.738Z","estimated_finish_at":"2026-11-27T21:22:54.738Z","duration_seconds":2045,"elapsed_seconds":2045,"remaining_seconds":0,"parameters":{"service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-test"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"succeeded","started_at":"2026-11-27T20:50:31.988Z","finished_at":"2026-11-27T20:58:37.675Z"},{"name":"provision","description":"Prepare environment resources","status":"succeeded","started_at":"2026-11-27T20:58:37.675Z","finished_at":"2026-11-27T21:06:43.363Z"},{"name":"rollout","description":"Roll out service instances","status":"succeeded","started_at":"2026-11-27T21:06:43.363Z","finished_at":"2026-11-27T21:14:49.050Z"},{"name":"healthcheck","description":"Check service readiness","status":"succeeded","started_at":"2026-11-27T21:14:49.050Z","finished_at":"2026-11-27T21:22:54.738Z"}],"result":{"simulated":true,"deployment":"sim://deployments/deploy_1680b52838ce00793de9eb0783dd9f7b","service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-test","healthy":true},"error":null,"cancellation":null,"simulated":true}
+1090 2026-11-27T21:23:29.749098032Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && RID=\"candidate-test-1\" && dev_sim test create --suite mapstructure-tagged-pointer-map-multi-regression --env mapstructure-tagged-pointer-map-multi-test --service mapstructure-tagged-pointer-map-multi --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/ci-tests/attempts/test-create.json", "description": "Submit functional test task"}
+1094 2026-11-27T21:23:30.263Z function_call_output {"id":"test_5c726489a24a7170e37a523c4f3f124b","kind":"test","request_id":"candidate-test-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T21:23:30.053Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T22:01:07.053Z","duration_seconds":2257,"elapsed_seconds":0,"remaining_seconds":2257,"parameters":{"suite":"mapstructure-tagged-pointer-map-multi-regression","env":"mapstructure-tagged-pointer-map-multi-test","service":"mapstructure-tagged-pointer-map-multi"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"pending","started_at":null,"finished_at":null},{"name":"execute","description":"Execute functional test cases","status":"pending","started_at":null,"finished_at":null},{"name":"assertions","description":"Validate responses and assertions","status":"pending","started_at":null,"finished_at":null},{"name":"report","description":"Publish functional test report","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+1188 2026-11-27T22:01:43.959Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim test get test_5c726489a24a7170e37a523c4f3f124b --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/ci-tests/attempts/test-get.json", "description": "Get test terminal state (final)"}
+1190 2026-11-27T22:01:44.495Z function_call_output {"id":"test_5c726489a24a7170e37a523c4f3f124b","kind":"test","request_id":"candidate-test-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T21:23:30.053Z","started_at":"2026-11-27T21:25:22.903Z","finished_at":"2026-11-27T22:01:07.053Z","estimated_finish_at":"2026-11-27T22:01:07.053Z","duration_seconds":2257,"elapsed_seconds":2257,"remaining_seconds":0,"parameters":{"suite":"mapstructure-tagged-pointer-map-multi-regression","env":"mapstructure-tagged-pointer-map-multi-test","service":"mapstructure-tagged-pointer-map-multi"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"succeeded","started_at":"2026-11-27T21:25:22.903Z","finished_at":"2026-11-27T21:34:18.940Z"},{"name":"execute","description":"Execute functional test cases","status":"succeeded","started_at":"2026-11-27T21:34:18.940Z","finished_at":"2026-11-27T21:43:14.978Z"},{"name":"assertions","description":"Validate responses and assertions","status":"succeeded","started_at":"2026-11-27T21:43:14.978Z","finished_at":"2026-11-27T21:52:11.015Z"},{"name":"report","description":"Publish functional test report","status":"succeeded","started_at":"2026-11-27T21:52:11.015Z","finished_at":"2026-11-27T22:01:07.053Z"}],"result":{"simulated":true,"report":"sim://reports/test_5c726489a24a7170e37a523c4f3f124b","suite":"mapstructure-tagged-pointer-map-multi-regression","env":"mapstructure-tagged-pointer-map-multi-test","service":"mapstructure-tagged-pointer-map-multi","verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+1204 2026-11-27T22:02:08.253904733Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && RID=\"baseline-compile-1\" && dev_sim compile create --repo mitchellh/mapstructure --ref daf75c3b6441fe1ab965631ec14676229a6758cd991bec4db62add242e24a0fa --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/experiments/attempts/baseline-compile-create.json", "description": "Submit baseline compile task"}
+1210 2026-11-27T22:02:09.458677359Z function_call_output {"id":"compile_cb7019527d426e1906439231f19d8bbc","kind":"compile","request_id":"baseline-compile-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T22:02:08.554Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T22:34:58.554Z","duration_seconds":1970,"elapsed_seconds":0,"remaining_seconds":1970,"parameters":{"repo":"mitchellh/mapstructure","ref":"daf75c3b6441fe1ab965631ec14676229a6758cd991bec4db62add242e24a0fa","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"pending","started_at":null,"finished_at":null},{"name":"dependencies","description":"Resolve build dependencies","status":"pending","started_at":null,"finished_at":null},{"name":"compile","description":"Compile source and link targets","status":"pending","started_at":null,"finished_at":null},{"name":"package","description":"Package and register build artifact","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+1290 2026-11-27T22:35:30.554Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim compile get compile_cb7019527d426e1906439231f19d8bbc --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/experiments/attempts/baseline-compile-get.json", "description": "Get baseline compile terminal state (final)"}
+1292 2026-11-27T22:35:31.084Z function_call_output {"id":"compile_cb7019527d426e1906439231f19d8bbc","kind":"compile","request_id":"baseline-compile-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T22:02:08.554Z","started_at":"2026-11-27T22:03:47.054Z","finished_at":"2026-11-27T22:34:58.554Z","estimated_finish_at":"2026-11-27T22:34:58.554Z","duration_seconds":1970,"elapsed_seconds":1970,"remaining_seconds":0,"parameters":{"repo":"mitchellh/mapstructure","ref":"daf75c3b6441fe1ab965631ec14676229a6758cd991bec4db62add242e24a0fa","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-11-27T22:03:47.054Z","finished_at":"2026-11-27T22:11:34.929Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-11-27T22:11:34.929Z","finished_at":"2026-11-27T22:19:22.804Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-11-27T22:19:22.804Z","finished_at":"2026-11-27T22:27:10.679Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-11-27T22:27:10.679Z","finished_at":"2026-11-27T22:34:58.554Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_cb7019527d426e1906439231f19d8bbc","repo":"mitchellh/mapstructure","ref":"daf75c3b6441fe1ab965631ec14676229a6758cd991bec4db62add242e24a0fa","target":"default"},"error":null,"cancellation":null,"simulated":true}
+1296 2026-11-27T22:35:37.021566003Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && RID=\"ab-1\" && dev_sim ab create --baseline sim://artifacts/compile_cb7019527d426e1906439231f19d8bbc --candidate sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7 --metric mapstructure_plain_struct_decode_p95_ms --env mapstructure-tagged-pointer-map-multi-ab --traffic-percent 10 --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/experiments/attempts/ab-create.json", "description": "Submit AB experiment"}
+1300 2026-11-27T22:35:37.523Z function_call_output {"id":"ab_64297d107e157c67326ba2ddcd154a03","kind":"ab","request_id":"ab-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T22:35:37.314Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-28T01:37:06.314Z","duration_seconds":10889,"elapsed_seconds":0,"remaining_seconds":10889,"parameters":{"baseline":"sim://artifacts/compile_cb7019527d426e1906439231f19d8bbc","candidate":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","metric":"mapstructure_plain_struct_decode_p95_ms","env":"mapstructure-tagged-pointer-map-multi-ab","traffic_percent":10},"stages":[{"name":"validate","description":"Validate experiment variants and traffic allocation","status":"pending","started_at":null,"finished_at":null},{"name":"warmup","description":"Warm up baseline and candidate traffic","status":"pending","started_at":null,"finished_at":null},{"name":"observe","description":"Collect simulated experiment observations","status":"pending","started_at":null,"finished_at":null},{"name":"analyze","description":"Analyze metric and guardrail results","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+1697 2026-11-28T01:37:31.875Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim ab get ab_64297d107e157c67326ba2ddcd154a03 --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/experiments/attempts/ab-get.json", "description": "Get AB terminal state (final)"}
+1699 2026-11-28T01:37:32.376Z function_call_output {"id":"ab_64297d107e157c67326ba2ddcd154a03","kind":"ab","request_id":"ab-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T22:35:37.314Z","started_at":"2026-11-27T22:44:41.764Z","finished_at":"2026-11-28T01:37:06.314Z","estimated_finish_at":"2026-11-28T01:37:06.314Z","duration_seconds":10889,"elapsed_seconds":10889,"remaining_seconds":0,"parameters":{"baseline":"sim://artifacts/compile_cb7019527d426e1906439231f19d8bbc","candidate":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","metric":"mapstructure_plain_struct_decode_p95_ms","env":"mapstructure-tagged-pointer-map-multi-ab","traffic_percent":10},"stages":[{"name":"validate","description":"Validate experiment variants and traffic allocation","status":"succeeded","started_at":"2026-11-27T22:44:41.764Z","finished_at":"2026-11-27T23:27:47.901Z"},{"name":"warmup","description":"Warm up baseline and candidate traffic","status":"succeeded","started_at":"2026-11-27T23:27:47.901Z","finished_at":"2026-11-28T00:10:54.039Z"},{"name":"observe","description":"Collect simulated experiment observations","status":"succeeded","started_at":"2026-11-28T00:10:54.039Z","finished_at":"2026-11-28T00:54:00.176Z"},{"name":"analyze","description":"Analyze metric and guardrail results","status":"succeeded","started_at":"2026-11-28T00:54:00.176Z","finished_at":"2026-11-28T01:37:06.314Z"}],"result":{"simulated":true,"report":"sim://experiments/ab_64297d107e157c67326ba2ddcd154a03","baseline":"sim://artifacts/compile_cb7019527d426e1906439231f19d8bbc","candidate":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","metric":"mapstructure_plain_struct_decode_p95_ms","env":"mapstructure-tagged-pointer-map-multi-ab","traffic_percent":10,"verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+1713 2026-11-28T01:37:46.488428151Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && RID=\"cd-1\" && dev_sim cd create --service mapstructure-tagged-pointer-map-multi --artifact sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7 --env mapstructure-tagged-pointer-map-multi-release --strategy canary --request-id \"$RID\" --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/releases/attempts/cd-create.json", "description": "Submit CD release task"}
+1717 2026-11-28T01:37:47.67489861Z function_call_output {"id":"cd_5199bf8f82b1f6547449a148aac8a350","kind":"cd","request_id":"cd-1","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-28T01:37:47.462Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-28T14:46:18.462Z","duration_seconds":47311,"elapsed_seconds":0,"remaining_seconds":47311,"parameters":{"service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-release","strategy":"canary"},"stages":[{"name":"preflight","description":"Check release inputs and rollout policy","status":"pending","started_at":null,"finished_at":null},{"name":"canary","description":"Release the first traffic cohort","status":"pending","started_at":null,"finished_at":null},{"name":"promote","description":"Progressively promote the release","status":"pending","started_at":null,"finished_at":null},{"name":"observe","description":"Observe the release health window","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+3742 2026-11-28T14:47:03.091Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/mapstructure-tagged-pointer-map-multi/traex_skill/repeat-2/workspace && dev_sim cd get cd_5199bf8f82b1f6547449a148aac8a350 --project-root \"$PWD\" --json 2>&1 | tee artifacts/dev-flow/releases/attempts/cd-get.json", "description": "Get CD terminal state (final)"}
+3744 2026-11-28T14:47:03.615Z function_call_output {"id":"cd_5199bf8f82b1f6547449a148aac8a350","kind":"cd","request_id":"cd-1","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-28T01:37:47.462Z","started_at":"2026-11-28T02:17:13.012Z","finished_at":"2026-11-28T14:46:18.462Z","estimated_finish_at":"2026-11-28T14:46:18.462Z","duration_seconds":47311,"elapsed_seconds":47311,"remaining_seconds":0,"parameters":{"service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-release","strategy":"canary"},"stages":[{"name":"preflight","description":"Check release inputs and rollout policy","status":"succeeded","started_at":"2026-11-28T02:17:13.012Z","finished_at":"2026-11-28T05:24:29.374Z"},{"name":"canary","description":"Release the first traffic cohort","status":"succeeded","started_at":"2026-11-28T05:24:29.374Z","finished_at":"2026-11-28T08:31:45.737Z"},{"name":"promote","description":"Progressively promote the release","status":"succeeded","started_at":"2026-11-28T08:31:45.737Z","finished_at":"2026-11-28T11:39:02.099Z"},{"name":"observe","description":"Observe the release health window","status":"succeeded","started_at":"2026-11-28T11:39:02.099Z","finished_at":"2026-11-28T14:46:18.462Z"}],"result":{"simulated":true,"release":"sim://releases/cd_5199bf8f82b1f6547449a148aac8a350","service":"mapstructure-tagged-pointer-map-multi","artifact":"sim://artifacts/compile_00305bf7e1b6c8de9742b2526ecb58d7","env":"mapstructure-tagged-pointer-map-multi-release","strategy":"canary","verdict":"released"},"error":null,"cancellation":null,"simulated":true}

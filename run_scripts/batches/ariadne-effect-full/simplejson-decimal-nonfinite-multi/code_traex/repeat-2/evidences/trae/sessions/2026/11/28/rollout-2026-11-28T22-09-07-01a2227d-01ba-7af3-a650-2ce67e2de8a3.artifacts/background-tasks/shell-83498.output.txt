@@ -1,0 +1,151 @@
+{
+    /* Return the JSON string representation of None, True, False */
+    if (obj == Py_None) {
+        Py_INCREF(state->JSON_s_null);
+        return state->JSON_s_null;
+    }
+    else if (obj == Py_True) {
+        Py_INCREF(state->JSON_s_true);
+        return state->JSON_s_true;
+    }
+    else if (obj == Py_False) {
+        Py_INCREF(state->JSON_s_false);
+        return state->JSON_s_false;
+    }
+    else {
+        PyErr_SetString(PyExc_ValueError, "not a const");
+        return NULL;
+    }
+}
+
+static PyObject *
+encoder_encode_float(PyEncoderObject *s, PyObject *obj)
+{
+    /* Return the JSON representation of a PyFloat */
+    _speedups_state *state = get_speedups_state(s->module_ref);
+    double i = PyFloat_AS_DOUBLE(obj);
+    if (!Py_IS_FINITE(i)) {
+        if (!s->allow_or_ignore_nan) {
+            PyErr_SetString(PyExc_ValueError, "Out of range float values are not JSON compliant");
+            return NULL;
+        }
+        if (s->allow_or_ignore_nan & JSON_IGNORE_NAN) {
+            return _encoded_const(state, Py_None);
+        }
+        /* JSON_ALLOW_NAN is set */
+        else if (i > 0) {
+            Py_INCREF(state->JSON_Infinity);
+            return state->JSON_Infinity;
+        }
+        else if (i < 0) {
+            Py_INCREF(state->JSON_NegInfinity);
+            return state->JSON_NegInfinity;
+        }
+        else {
+            Py_INCREF(state->JSON_NaN);
+            return state->JSON_NaN;
+        }
+    }
+    /* Use a better float format here? */
+    if (PyFloat_CheckExact(obj)) {
+        return PyObject_Repr(obj);
+    }
+    else {
+        /* See #118, do not trust custom str/repr */
+        PyObject *res;
+        PyObject *tmp = PyObject_CallOneArg((PyObject *)&PyFloat_Type, obj);
+        if (tmp == NULL) {
+            return NULL;
+        }
+        res = PyObject_Repr(tmp);
+        Py_DECREF(tmp);
+        return res;
+    }
+}
+
+static PyObject *
+encoder_encode_decimal(PyEncoderObject *s, PyObject *obj)
+{
+    /* Return the JSON representation of a Decimal. Mirrors the float
+     * handling: non-finite values follow allow_nan / ignore_nan, while
+     * finite values use their exact str() so precision is preserved. */
+    _speedups_state *state = get_speedups_state(s->module_ref);
+    PyObject *r = NULL;
+    PyObject *const *target = NULL; /* one of the JSON_* constants */
+    int is_nan;
+    int is_infinite;
+    int is_signed;
+
+    r = PyObject_CallMethod(obj, "is_nan", NULL);
+    if (r == NULL)
+        return NULL;
+    is_nan = PyObject_IsTrue(r);
+    Py_DECREF(r);
+    if (is_nan < 0)
+        return NULL;
+    if (is_nan) {
+        target = &state->JSON_NaN;
+    }
+    else {
+        r = PyObject_CallMethod(obj, "is_infinite", NULL);
+        if (r == NULL)
+            return NULL;
+        is_infinite = PyObject_IsTrue(r);
+        Py_DECREF(r);
+        if (is_infinite < 0)
+            return NULL;
+        if (is_infinite) {
+            r = PyObject_CallMethod(obj, "is_signed", NULL);
+            if (r == NULL)
+                return NULL;
+            is_signed = PyObject_IsTrue(r);
+            Py_DECREF(r);
+            if (is_signed < 0)
+                return NULL;
+            target = is_signed ? &state->JSON_NegInfinity
+                               : &state->JSON_Infinity;
+        }
+    }
+
+    if (target == NULL) {
+        /* Finite Decimal: keep the exact str() representation. */
+        return PyObject_Str(obj);
+    }
+
+    if (!s->allow_or_ignore_nan) {
+        PyErr_SetString(PyExc_ValueError,
+                        "Out of range float values are not JSON compliant");
+        return NULL;
+    }
+    if (s->allow_or_ignore_nan & JSON_IGNORE_NAN) {
+        return _encoded_const(state, Py_None);
+    }
+    Py_INCREF(*target);
+    return *target;
+}
+
+static PyObject *
+encoder_encode_string(PyEncoderObject *s, PyObject *obj)
+{
+    /* Return the JSON representation of a string */
+    PyObject *encoded;
+
+    if (s->fast_encode) {
+        return py_encode_basestring_ascii(NULL, obj);
+    }
+    encoded = PyObject_CallOneArg(s->encoder, obj);
+    if (encoded != NULL &&
+#if PY_MAJOR_VERSION < 3
+        !PyString_Check(encoded) &&
+#endif /* PY_MAJOR_VERSION < 3 */
+        !PyUnicode_Check(encoded))
+    {
+        PyErr_Format(PyExc_TypeError,
+                     "encoder() must return a string, not %.80s",
+                     Py_TYPE(encoded)->tp_name);
+        Py_DECREF(encoded);
+        return NULL;
+    }
+    return encoded;
+}
+

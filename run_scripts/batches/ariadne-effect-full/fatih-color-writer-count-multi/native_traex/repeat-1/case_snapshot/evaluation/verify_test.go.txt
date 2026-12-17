@@ -1,0 +1,6 @@
+package color
+import("bytes";"errors";"strings";"testing")
+func TestBenchmarkFprintBytes(t *testing.T){ c:=New(FgCyan);c.EnableColor(); var b bytes.Buffer; n,e:=c.Fprint(&b,"雪");if e!=nil||n!=b.Len()||!strings.Contains(b.String(),"雪")||n==len("雪"){t.Fatal(n,b.String(),e)}; b.Reset();c.DisableColor();n,e=c.Fprint(&b,"雪");if e!=nil||n!=len("雪")||b.String()!="雪"{t.Fatal(n,b.String(),e)} }
+func TestBenchmarkFprintfBytes(t *testing.T){ c:=New(FgCyan);c.EnableColor(); var b bytes.Buffer; n,e:=c.Fprintf(&b,"%s=%02d","水",3); if e!=nil||n!=b.Len()||n<=len("水=03")||!strings.Contains(b.String(),"水=03"){t.Fatal(n,b.String(),e)} }
+type benchmarkWriter struct{calls,fail,bytes int; err error};func(w *benchmarkWriter)Write(p []byte)(int,error){w.calls++; if w.calls==w.fail {w.bytes++;return 1,w.err}; w.bytes+=len(p);return len(p),nil}
+func TestBenchmarkWriteErrors(t *testing.T){ c:=New(FgRed); c.EnableColor(); sentinel:=errors.New("writer stopped");for _,formatted:=range []bool{false,true}{for phase:=1;phase<=3;phase++{w:=&benchmarkWriter{fail:phase,err:sentinel}; var n int;var err error;if formatted{n,err=c.Fprintf(w,"%s","data")}else{n,err=c.Fprint(w,"data")};if err!=sentinel||n!=w.bytes||w.calls!=phase{t.Fatalf("format %t phase %d: n=%d %#v %v",formatted,phase,n,w,err)} }} }

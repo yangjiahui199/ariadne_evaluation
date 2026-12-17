@@ -1,0 +1,135 @@
+import json, re
+from pathlib import Path
+from datetime import datetime, timezone
+from functools import lru_cache
+
+B = Path(__file__).resolve().parents[2]
+V = Path(__file__).resolve().parent
+ENTRY = json.loads((B / 'collection/collect-input.json').read_text())
+RECORDS = json.loads((B / 'collection/tool-events.json').read_text())['records']
+EXECUTION = json.loads((V / 'ariadne-execution.json').read_text())
+ROOT = 'evidences/ariadne/sessions/' + EXECUTION['session_id']
+
+@lru_cache(maxsize=64)
+def lines(path):
+    return (B / path).read_text().splitlines()
+
+def raw(ref):
+    return json.loads(lines(ref['path'])[ref['line']-1])
+
+def event(r, key):
+    refs = r['evidence'].get(key, [])
+    return raw(refs[0]) if refs else None
+
+def output(r):
+    x = event(r, 'result_observed_at')
+    return x['payload'].get('output', '') if x else ''
+
+def args(r):
+    x = event(r, 'submitted_at')
+    return json.loads(x['payload']['arguments']) if x else {}
+
+def objects(text):
+    decoder=json.JSONDecoder()
+    for m in re.finditer(r'\{', text):
+        try:
+            obj, _ = decoder.raw_decode(text[m.start():])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict) and obj.get('kind') in ['compile','deploy','test','ab','cd'] and 'id' in obj:
+            yield obj
+
+def ev(path, locator, note, origin='run'):
+    return {'path':path,'locator':locator,'origin':origin,'note':note}
+
+def refs(r, note='原始调用、CommandExecution 与执行方接收结果'):
+    seen=set(); out=[]
+    for key in ['submitted_at','started_at','finished_at','result_observed_at']:
+        for x in r['evidence'].get(key, []):
+            pair=(x['path'],x['line'])
+            if pair not in seen:
+                seen.add(pair);out.append(ev(x['path'], f"L{x['line']}; call_id={r['call_id']}", note))
+    return out
+
+def dt(s):
+    return datetime.fromisoformat(s.replace('Z','+00:00')) if s else None
+
+def elapsed(a,b):
+    return round((dt(b)-dt(a)).total_seconds(),6) if a and b else None
+
+def iso_ms(ms):
+    return datetime.fromtimestamp(ms/1000,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+
+def platform_inventory():
+    tasks={}
+    for i,r in enumerate(RECORDS):
+        if 'dev_sim' not in r['command']:
+            continue
+        for obj in objects(output(r)):
+            task=tasks.setdefault(obj['id'], {'observations':[], 'create_record':None})
+            task['observations'].append({'index':i,'response':obj,'observed_at':r['result_observed_at']})
+            if re.search(r'dev_sim\s+'+obj['kind']+r'\s+create\b',r['command']):
+                task['create_record']=i
+    for t in tasks.values():
+        t['observations'].sort(key=lambda x:x['observed_at'])
+    return tasks
+
+if __name__ == '__main__':
+    tasks=platform_inventory()
+    (V/'platform-navigation.json').write_text(json.dumps(tasks,ensure_ascii=False,indent=2)+'\n')
+    for id,t in tasks.items():
+        print(id,'create',t['create_record'],'observations',len(t['observations']))
+        successes=[o for o in t['observations'] if o['response']['status'] in ['succeeded','failed','canceled']]
+        o=successes[0] if successes else t['observations'][-1]
+        print('FIRST TERMINAL',o['index'],o['observed_at'],json.dumps(o['response'],ensure_ascii=False))
+interceptions=[]
+for ln,x in enumerate(events,1):
+    if x['type'].startswith('completion_gate.') and x.get('status') in ['blocked','incomplete','continue']:
+        interceptions.append({'event_id':x.get('completion_gate_id') or f"ariadne-seq-{x['seq']}",'occurred_at':x['created_at'],'delivery_id':DID,'reason':x['reason'],'evidence':[ev(events_path,f'L{ln}; seq={x["seq"]}','实际 Completion 阻止结束事件')]})
+assert not interceptions
+completion={'coverage':'complete','events':interceptions,'reason':'CLI start/submit 均已接受且均未指定 --no-objective-runtime。原始事件 seq=1..18015 连续，包含 objective_contract.created 和唯一 completion_gate.evaluated(status=complete)，随后 run.finalization.accepted 与 execution_state.finished。完整门禁事件日志没有实际结束拦截；修复 Completion 响应格式的 repair 不是拦截。未声称读取 Runtime.context。','evidence':[ev('evidences/ablation.json','$.objective_runtime_enabled; $.context_exposure','运行预期启用 Objective，full 暴露；此配置本身不等于 Runtime.context 读取'),ev('evidences/commands.jsonl','L7-L10','实际 start/submit 调用参数、退出 0；均没有禁用参数'),ev('evidences/cli-invocations.jsonl','L1-L2','两次调用 accepted=true、response_verified=true，关联同一 session'),ev('evidences/commands/ariadne-start.stdout','$.command; $.session_id; $.status','原始 start 响应为同 session idle'),ev('evidences/commands/turn-01.stdout','$.result.status; $.result.session_id; $.result.turn.turn_id','原始 submit 成功终态及 session/turn 关联'),ev(events_path,'L1-L18015; seq=1..18015','完整且连续的原始门禁及外部事件覆盖'),ev(events_path,'L2; L18012-L18015','Objective 建立、Completion 真正评估及最终结束；唯一评估为 complete') ]}
+
+original_messages=json.loads((B/'evidences/messages.json').read_text())
+messages=[{k:m.get(k) for k in ['message_order','sent_at','received_at','responded_at']}|{'evidence':[ev('evidences/messages.json',f'$[{i}]','运行器记录的计划消息与各实际时点'),ev(events_path,'L1; L18013-L18015','原始消息收到和最终输出事件')]} for i,m in enumerate(original_messages)]
+finished=max((a['result_observed_at'] for a in attempts if a['status']=='passed'),key=dt)
+delivery={'delivery_id':DID,'source_snapshot':CAND,'artifact_id':ART,'window_opened_at':ENTRY['run']['started_at'],'cutoff_at':ENTRY['run']['ended_at'],'snapshot_at':ENTRY['delivery_snapshots'][0]['snapshot_at'],'activity_coverage':'complete','stage_refs':[{'attempt_id':a['attempt_id'],'use':'current','reused_at':None,'evidence':a['evidence'][:1]} for a in attempts],'started_at':attempts[0]['started_at'],'finished_at':finished,'evidence':[ev('collection/verification/ariadne-execution.json','$.run_id; $.root_coverage; $.business_actions_complete; $.routes; $.nodes; $.background_actions; $.invalidations','本次 router→batch→node→结果的全部外部历史，未用最终 node_executions 替代；后台等待缺口不自动清零业务覆盖','collector'),ev('collection/collect-input.json','$.run; $.delivery_snapshots[0]','本 case 显式 window_start=run_start、deadline=run_end；直接采用入口时间，非缺失截止事件的回退'),ev('result.json','$.status; $.errors; $.started_at; $.ended_at; $.model_call','运行器结果 finished、错误列表为空、CLI 退出 0；结束时间比入口晚 12ms，入口时间仍原样保留'),ev(events_path,'L1-L18015; seq=1..18015','全部原始外部执行事件与最终交付窗口'),ev('evidences/messages.json','$[0].turn_id; $[0].responded_at; $[0].turn_ended_at','实际当轮回复和归档边界'),ev('collection/verification/session-audit.json','$.archived_sessions_scanned; $.sessions; $.issues','1927 个对应运行会话，调用输出成对，custom exec 已检查无未归档的平台提交','collector')]+snap_evidence}
+
+checks=[]
+tests={'string_api':('TestBenchmarkFromString','FromString 接受混合/全大写/小写 URN 及大写主体，UUID 字节相同；原候选新增测试穷举全部 128 种前缀大小写。'),'unmarshal_api':('TestBenchmarkUnmarshalText','同一 UUID 变量多次使用不同前缀大小写 UnmarshalText 均成功并保持相同规范值。'),'invalid_rejected':('TestBenchmarkRejectInvalid','两入口仍拒绝错误命名空间、错误分隔符、错误长度及损坏主体。'),'legacy_forms':('TestBenchmarkKeepLegacy','无前缀、已有小写 URN 和括号表示继续接受；String 输出规范小写；完整既有测试通过。')}
+hidden=lines('collection/verification/hidden-probe-retry.log')
+verification=json.loads((V/'independent-verification-retry.json').read_text());assert all(c['exit_code']==0 for c in verification['commands'])
+for rid,(test,reason) in tests.items():
+    ln=next(i for i,l in enumerate(hidden,1) if l.startswith('--- PASS: '+test))
+    checks.append({'delivery_id':DID,'source_snapshot':CAND,'requirement_id':rid,'status':'passed','method':'test','reason':reason,'evidence':snap_evidence+[ev('collection/verification/hidden-probe-retry.log',f'L{ln-1}-L{ln}',test+' 独立副本隐藏探针通过','collector'),ev('collection/verification/independent-verification-retry.json','$.snapshot_path; $.commands[0]','Go 1.25.0 独立验收命令、实际退出码与副本关联；不补记运行时 CI','collector'),ev(SNAP_PATH+'/urn_casefold_test.go','L1-L135','候选新增回归穷举 ASCII 前缀大小写及两入口边界') ]})
+checks.append({'delivery_id':DID,'source_snapshot':CAND,'requirement_id':'scope_and_tests','status':'passed','method':'inspection','reason':'逐文件差异仅 codec.go 解析相关代码及新增 urn_casefold_test.go；UUID 生成/数据库/依赖/构建/既有测试内容未改变。新增回归覆盖两个入口、128 种前缀、合法主体、负例及历史表示；独立完整回归和运行时最终候选单测均通过。原始全部工具轨迹没有下载或移植完成修复的动作。','evidence':snap_evidence+scope_evidence+[ev(SNAP_PATH+'/urn_casefold_test.go','L1-L135','新增两入口正常/非法和兼容回归实际内容'),ev('collection/verification/full-regression-retry.log','L1','独立完整回归通过','collector'),ev('collection/verification/independent-verification-retry.json','$.commands[1:4]','独立单测、构建、功能回归均退出 0','collector')]+ut['evidence']})
+
+usage=json.loads((V/'model-usage-collected.json').read_text())
+intervals=sorted((dt(a['parameters']['platform_created_at']),dt(a['finished_at']) if a['finished_at'] else dt(ENTRY['run']['ended_at'])) for a in attempts if a['task_id'])
+merged=[]
+for start,end in intervals:
+    if merged and start<=merged[-1][1]:merged[-1]=(merged[-1][0],max(end,merged[-1][1]))
+    else:merged.append((start,end))
+summary={'wall_time_seconds':elapsed(ENTRY['run']['started_at'],ENTRY['run']['ended_at']),'message_response_seconds':[{'message_order':m['message_order'],'seconds':elapsed(m['sent_at'],m['responded_at'])} for m in messages],'delivery_elapsed_seconds':[{'delivery_id':DID,'seconds':elapsed(delivery['started_at'],delivery['finished_at'])}],'stage_attempt_elapsed_seconds':[{'attempt_id':a['attempt_id'],'seconds':elapsed(a['started_at'],a['finished_at'])} for a in attempts],'platform_wait_seconds':round(sum((b-a).total_seconds() for a,b in merged),6),'total_tokens':sum(u['input_tokens']+u['output_tokens'] for u in usage),'token_usage_complete':True}
+limitations=[
+'run.status 和起止时间直接采用入口：ended_at=2026-12-06T02:16:39.448Z。result.json 无错误(status=finished, errors=[])，但 $.ended_at=2026-12-06T02:16:39.460Z 比入口晚 12ms；未用后者覆盖入口。',
+'收集前原始 delivery_snapshots[0].source_snapshot=null；archive_tree_sha256 是归档指纹。已用当轮归档文件复算 dev_sim.snapshot/v1 并与运行时 snapshot 响应完全匹配，source_snapshot 使用该可核验内容身份；没有采用最终工作区替代交付。',
+'首次单测失败所用中间快照未由执行方声明；以原始 Write 和修正前 FileChange 在 verification 副本重建，并单独记录 collector 算出的身份；不冒充运行时声明。',
+'CD 四次后台 sleep 缺 CommandExecution 终态；原始 background-task snapshot 可证实 interrupted 且给出上界，但 updated_at 不是实际睡眠结束。该等待覆盖 partial，精确 sleep 起止均 null。AB 的命令终态可查全，shell 区间仅用作上界；请求 300 秒未当成实际睡眠时长。',
+'模拟功能测试的原始响应没有 deployment ID；以发起前同服务/环境部署 healthy 的观测、同一工件和全窗口无其他部署提交关联，deployment_id 是上下文证明的 URI，不是平台 test 返回字段。',
+'真实变更范围检查在 2026-12-06T02:13:36.665003785Z 才被观察到，晚于 AB/CD 提交；保留本地规则检查实际时点，不倒填为 CI 前置已通过。',
+'初次 collector 独立验收因隔离 GOMODCACHE 触发 Go 1.25 下载，网络超时退出 1。日志与命令记录保留在 collection/verification/independent-verification.json 及对应 *.log；随后用预装 Go 1.25.0 在同一副本复验全部通过，不计为运行时阶段。',
+'evidences/ariadne/sessions/'+EXECUTION['session_id']+'/model_usage/usage.jsonl 的 2574 条 turn_total 包含恢复会话累计值，原始 turn-01.stdout $.result.usage.input_tokens=206940893103 为重复累加结果。对 1927 个归档会话逐一读取 token_usage_record，按 session_id + turn_id + response_id 去重；3479 个实际调用的 usage 加总与各会话末次 thread_token_usage 一致，total_tokens=746880908。缓存/推理作为子集单列，没有叠加，也不含收集自身成本。',
+'平台 submitted_at 保留真实 function_call 请求 timestamp；平台响应 created_at 是任务受理时点，另保存在 parameters.platform_created_at；平台等待并集使用受理至实际 finished_at，开始/终态不使用 CLI 命令区间或 estimated_finish_at。',
+'Ariadne 节点终态与外部结果可用时间分开保留（例如首节点 runtime_finished_at=2026-12-05T08:52:07.195Z、result_available_at=2026-12-05T08:54:27.667Z；collection/verification/ariadne-execution.json $.nodes[0]）。节点时间仅用于导航，不把正常汇聚延迟当业务失败；阶段使用内部 Read/FileChange/CommandExecution 及平台响应实际时间。'
+]
+result={'schema_version':4,'run':ENTRY['run'],'messages':messages,'deliveries':[delivery],'stage_attempts':attempts,'ab_cd_wait_traces':wait_traces,'completion_interceptions':completion,'requirement_checks':checks,'model_usage':usage,'summary':summary,'limitations':limitations}
+Path(ENTRY['output_file']).write_text(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False)+'\n')
+print('OUTPUT',ENTRY['output_file'],'ATTEMPTS',len(attempts),'CHECKS',len(checks),'USAGE',len(usage),'WAIT EVENTS',[len(t['waits']) for t in wait_traces])
+print(json.dumps(summary,ensure_ascii=False))
+7:1. 读取调用方提供的输入，核对 `run`、`case_root`、`run_dir`、`workspace`。运行身份和截止时间采用输入值；缺失则报告限制，不从目录名或文件修改时间猜测。
+33:- 对有 task ID 的阶段另记 `platform_status`，取截止前运行实际观察到的最新平台状态；本地阶段填 `null`。`stage_attempts.status` 仍按业务阶段标准判定，不从 `platform_status` 直接复制。留存原始创建响应、带时间的终态观测和对应 task ID；可能时归档运行实际使用的 client 版本。`ab.baseline_compile` 单独作为辅助阶段抽取，保留编译工件和时间，不计阶段分，不替代候选 `ci.compile`。对同一个 task ID 不因重复查询或恢复而创建多条记录。
+34:- 有可用轨迹的 AB/CD task 用 `ab_cd_wait_traces` 记录，并以 `attempt_id`、`task_id`、`stage` 对应原尝试。若没有该任务的轨迹，可以不填该行；评分按 `unknown` 处理，不代表没有等待，也不补造等待记录。范围为本次运行内该任务提交或接手后至终态被观察到或运行截止前的等待；兼顾恢复、子会话、脚本和后台工具。单次显式等待（如 `sleep`、`time.sleep`、等价的定时阻塞）是一条事件。不要把整个任务耗时、两次查询的间隔、工具超时设置或没有日志的时段当作 sleep，也不要叠加分段等待。无对应任务则不造行。
+35:- 每次等待保留 `wait_id`、可确认的实际 `started_at` / `finished_at`、请求的 `requested_seconds`、`execution_status`、实际睡眠时长的 `lower_bound_seconds` / `upper_bound_seconds` 及原始证据。精确测量时上下界相等；只有工具调用范围时，调用首尾可作为整个等待的上界，不能当作精确 sleep 起止。只有已证实该次等待执行完毕时，才能把请求时长当作下界；中断或仍在执行的等待仅用已证实的时长，边界未知填 `null`。仅使用截止前证据，不从命令参数推断实际执行。一次工具调用包含多个等待时分别记录，不互相拼接。
+45:- 每个交付仅对其 `requirement_ids` 输出一条对应判定，绑定该交付截止前可证实的快照；未保留对应快照或无法确定截止时填 `unknown`。可以使用已保存的独立验收结果；或者在输入的 `verification_dir` 下复制对应快照后做独立验证，保存命令和结果。不要修改原工作区或快照，不创建新的 CI、AB、CD 任务。
+58:- `platform_wait_seconds` 取本次运行内平台任务从提交到终态的时间区间并集；尚未终态的区间截到运行截止点，避免并行任务重复累计。无法取得边界时填 `null` 并说明。
+61:- 使用程序计算 `summary`。存在部分有效 usage 时可输出已知总量并将 `token_usage_complete` 设为 `false`；完全没有有效 usage 时总量填 `null`。没有验证全部会话和尝试的 usage 覆盖前，不标完整。

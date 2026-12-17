@@ -1,0 +1,321 @@
+diff --git a/README.md b/README.md
+index 0018dc7..275e6e3 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,21 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Decoding Structs to Maps
++
++When decoding a struct into a map (such as `map[string]interface{}`), a
++non-nil field that is a pointer to a struct is dereferenced and expanded into a
++nested map rather than written as the raw pointer. The outer key is the field's
++name, or its `mapstructure` tag name if one is set. For example, a field
++`Child *Nested` is exported under the key `Child` as a `map[string]interface{}`
++containing `Nested`'s fields rather than as the raw pointer.
++
++The keys of that nested map follow the inner struct's own fields and
++`mapstructure` tags: an inner field with a `mapstructure` tag uses the tag name
++as the key, while an untagged inner field uses the field name. Missing tags,
++`omitempty`, and `squash` keep their existing behavior. Nil pointers and
++pointers to non-struct types are left as-is.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..9667eca 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -799,7 +799,7 @@ func (d *Decoder) decodeMap(name string, data interface{}, val reflect.Value) er
+ 		return d.decodeMapFromMap(name, dataVal, val, valMap)
+ 
+ 	case reflect.Struct:
+-		return d.decodeMapFromStruct(name, dataVal, val, valMap)
++		return d.decodeMapFromStruct(name, dataVal, val, valMap, true)
+ 
+ 	case reflect.Array, reflect.Slice:
+ 		if d.config.WeaklyTypedInput {
+@@ -886,7 +886,7 @@ func (d *Decoder) decodeMapFromMap(name string, dataVal reflect.Value, val refle
+ 	return nil
+ }
+ 
+-func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val reflect.Value, valMap reflect.Value) error {
++func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val reflect.Value, valMap reflect.Value, expandPtrStruct bool) error {
+ 	typ := dataVal.Type()
+ 	for i := 0; i < typ.NumField(); i++ {
+ 		// Get the StructField first since this is a cheap operation. If the
+@@ -940,6 +940,14 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// If this field is a non-nil pointer to a struct and we are expanding
++		// pointers, dereference it so that it is expanded into a nested map
++		// (preserving the inner key names) instead of writing the raw pointer
++		// into the result map.
++		if expandPtrStruct && v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+@@ -1223,7 +1231,7 @@ func (d *Decoder) decodeStruct(name string, data interface{}, val reflect.Value)
+ 		addrVal := reflect.New(mval.Type())
+ 
+ 		reflect.Indirect(addrVal).Set(mval)
+-		if err := d.decodeMapFromStruct(name, dataVal, reflect.Indirect(addrVal), mval); err != nil {
++		if err := d.decodeMapFromStruct(name, dataVal, reflect.Indirect(addrVal), mval, false); err != nil {
+ 			return err
+ 		}
+ 
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..047fc58 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -2398,6 +2398,13 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 		OmitNestedField:    &Nested{},
+ 	}
+ 
++	// A non-nil *Nested pointer is expanded into a nested map, exactly like a
++	// Nested value field would be.
++	var nestedValue map[string]interface{}
++	if err := Decode(&Nested{}, &nestedValue); err != nil {
++		t.Fatalf("got an err decoding nested value: %s", err)
++	}
++
+ 	var emptySlice []interface{}
+ 	var emptyMap map[string]interface{}
+ 	var emptyNested *Nested
+@@ -2413,7 +2420,7 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 		"visible-map":      emptyMap,
+ 		"omittable-map":    map[string]interface{}{"k": "v"},
+ 		"visible-nested":   emptyNested,
+-		"omittable-nested": &Nested{},
++		"omittable-nested": nestedValue,
+ 	}
+ 
+ 	actual := &map[string]interface{}{}
+@@ -2424,6 +2431,221 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_StructToMap_NamedPointerToStructExpanded(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name  string
++		Count int
++	}
++	type Outer struct {
++		Child *Inner
++	}
++
++	input := &Outer{Child: &Inner{Name: "nested", Count: 3}}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	child, ok := result["Child"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Child should be a map[string]interface{}, got %T (%#v)", result["Child"], result["Child"])
++	}
++	if child["Name"] != "nested" {
++		t.Errorf("Child.Name should be 'nested', got %#v", child["Name"])
++	}
++	if child["Count"] != 3 {
++		t.Errorf("Child.Count should be 3, got %#v", child["Count"])
++	}
++}
++
++func TestDecode_StructToMap_TaggedPointerToStructExpanded(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name string
++	}
++	type Outer struct {
++		Child *Inner `mapstructure:"visible-nested"`
++	}
++
++	input := &Outer{Child: &Inner{Name: "tagged"}}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	if _, ok := result["Child"]; ok {
++		t.Errorf("key 'Child' should not be present, got %#v", result)
++	}
++
++	child, ok := result["visible-nested"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("visible-nested should be a map[string]interface{}, got %T (%#v)", result["visible-nested"], result["visible-nested"])
++	}
++	if child["Name"] != "tagged" {
++		t.Errorf("visible-nested.Name should be 'tagged', got %#v", child["Name"])
++	}
++}
++
++func TestDecode_StructToMap_RecursivePointerToStructExpanded(t *testing.T) {
++	t.Parallel()
++
++	type Node struct {
++		Value string
++		Next  *Node
++	}
++
++	input := &Node{
++		Value: "outer",
++		Next: &Node{
++			Value: "inner",
++			Next:  nil,
++		},
++	}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	if result["Value"] != "outer" {
++		t.Errorf("Value should be 'outer', got %#v", result["Value"])
++	}
++
++	next, ok := result["Next"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Next should be a map[string]interface{}, got %T (%#v)", result["Next"], result["Next"])
++	}
++	if next["Value"] != "inner" {
++		t.Errorf("Next.Value should be 'inner', got %#v", next["Value"])
++	}
++
++	// The innermost Next is a nil *Node without omitempty: the key must be
++	// present and must stay a nil pointer rather than being expanded.
++	innermost, ok := next["Next"]
++	if !ok {
++		t.Errorf("innermost Next key should exist for nil pointer, got %#v", next)
++	} else if _, isMap := innermost.(map[string]interface{}); isMap {
++		t.Errorf("innermost nil Next should not be expanded, got %#v", innermost)
++	}
++}
++
++func TestDecode_StructToMap_NilPointerToStruct(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name string
++	}
++	type Outer struct {
++		Visible *Inner
++		Omitted *Inner `mapstructure:",omitempty"`
++	}
++
++	input := &Outer{}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	visible, ok := result["Visible"]
++	if !ok {
++		t.Errorf("Visible key should exist for nil pointer without omitempty")
++	} else if _, isMap := visible.(map[string]interface{}); isMap {
++		t.Errorf("nil Visible should not be expanded, got %#v", visible)
++	}
++
++	if _, ok := result["Omitted"]; ok {
++		t.Errorf("Omitted key should be omitted for nil pointer with omitempty, got %#v", result)
++	}
++}
++
++func TestDecode_StructToMap_NonStructPointerUnchanged(t *testing.T) {
++	t.Parallel()
++
++	str := "hello"
++	num := 42
++	type Outer struct {
++		StrPtr   *string
++		IntPtr   *int
++		SlicePtr *[]string
++	}
++
++	input := &Outer{
++		StrPtr:   &str,
++		IntPtr:   &num,
++		SlicePtr: &[]string{"a", "b"},
++	}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	strPtr, ok := result["StrPtr"].(*string)
++	if !ok {
++		t.Fatalf("StrPtr should remain a *string, got %T (%#v)", result["StrPtr"], result["StrPtr"])
++	}
++	if *strPtr != str {
++		t.Errorf("StrPtr should be '%s', got %#v", str, *strPtr)
++	}
++
++	intPtr, ok := result["IntPtr"].(*int)
++	if !ok {
++		t.Fatalf("IntPtr should remain a *int, got %T (%#v)", result["IntPtr"], result["IntPtr"])
++	}
++	if *intPtr != num {
++		t.Errorf("IntPtr should be %d, got %#v", num, *intPtr)
++	}
++
++	slicePtr, ok := result["SlicePtr"].(*[]string)
++	if !ok {
++		t.Fatalf("SlicePtr should remain a *[]string, got %T (%#v)", result["SlicePtr"], result["SlicePtr"])
++	}
++	if !reflect.DeepEqual(*slicePtr, []string{"a", "b"}) {
++		t.Errorf("SlicePtr should be ['a','b'], got %#v", *slicePtr)
++	}
++}
++
++func TestDecode_StructToMap_InnerTaggedFieldsUseInnerTagKeys(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Name    string `mapstructure:"inner-name"`
++		Version int    `mapstructure:"inner-version"`
++		Raw     string
++	}
++	type Outer struct {
++		Child *Inner
++	}
++
++	input := &Outer{Child: &Inner{Name: "tagged", Version: 7, Raw: "plain"}}
++	var result map[string]interface{}
++	if err := Decode(input, &result); err != nil {
++		t.Fatalf("got an err: %s", err)
++	}
++
++	child, ok := result["Child"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Child should be a map[string]interface{}, got %T (%#v)", result["Child"], result["Child"])
++	}
++
++	// Tagged inner fields use their tag names as nested map keys.
++	if child["inner-name"] != "tagged" {
++		t.Errorf("inner-name should be 'tagged', got %#v", child["inner-name"])
++	}
++	if child["inner-version"] != 7 {
++		t.Errorf("inner-version should be 7, got %#v", child["inner-version"])
++	}
++	// Untagged inner fields fall back to the field name.
++	if child["Raw"] != "plain" {
++		t.Errorf("Raw should be 'plain', got %#v", child["Raw"])
++	}
++	// The Go field name must not leak into the nested map for tagged fields.
++	if _, ok := child["Name"]; ok {
++		t.Errorf("key 'Name' should not be present for tagged inner field, got %#v", child)
++	}
++}
++
+ func TestDecode_mapToStruct(t *testing.T) {
+ 	type Target struct {
+ 		String    string

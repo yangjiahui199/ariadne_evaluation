@@ -1,0 +1,254 @@
+--- baseline/README.md
++++ candidate/README.md
+@@ -154,6 +154,9 @@
+ result.Map() map[string]gjson.Result
+ result.Get(path string) Result
+ result.ForEach(iterator func(key, value Result) bool)
++result.All() iter.Seq2[Result, Result]
++result.Keys() iter.Seq[Result]
++result.Values() iter.Seq[Result]
+ result.Less(token Result, caseSensitive bool) bool
+ ```
+ 
+@@ -349,6 +352,32 @@
+ 	println(value.String()) 
+ 	return true // keep iterating
+ })
++```
++
++Go 1.23 and later can iterate a result directly with `range` using the
++`All`, `Keys`, and `Values` methods. These behave the same as `ForEach`:
++objects iterate keys and values in their original order, arrays iterate
++numeric indices and values, missing values and empty containers iterate
++nothing, and any other value iterates a single entry. Breaking out of the
++range loop stops iteration immediately.
++
++```go
++result := gjson.Get(json, "programmers")
++
++// key and value of each item
++for key, value := range result.All() {
++	println(key.String(), value.String())
++}
++
++// just the keys
++for key := range result.Keys() {
++	println(key.String())
++}
++
++// just the values
++for value := range result.Values() {
++	println(value.String())
++}
+ ```
+ 
+ ## Simple Parse and Get
+--- baseline/gjson.go
++++ candidate/gjson.go
+@@ -8,6 +8,7 @@
+ package gjson
+ 
+ import (
++	"iter"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -304,6 +305,48 @@
+ 			return
+ 		}
+ 		idx++
++	}
++}
++
++// All returns an iterator over the key and value of each item in the Result.
++// It can be used directly in a range statement, for example:
++//
++//	for key, value := range result.All() {
++//		...
++//	}
++//
++// The iteration behavior is identical to ForEach: a non-existent value
++// iterates nothing, an Object iterates its keys and values in original order,
++// an Array iterates numeric indices and values, and any other value iterates
++// exactly one pair with an empty key. Iteration stops immediately when the
++// range body breaks or the yield function returns false.
++func (t Result) All() iter.Seq2[Result, Result] {
++	return func(yield func(Result, Result) bool) {
++		t.ForEach(func(key, value Result) bool {
++			return yield(key, value)
++		})
++	}
++}
++
++// Keys returns an iterator over just the keys of the Result. The sequence
++// mirrors the key argument that ForEach would pass for each item, without
++// reordering, deduplicating, or otherwise modifying the Result data.
++func (t Result) Keys() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		t.ForEach(func(key, value Result) bool {
++			return yield(key)
++		})
++	}
++}
++
++// Values returns an iterator over just the values of the Result. The sequence
++// mirrors the value argument that ForEach would pass for each item, without
++// reordering, deduplicating, or otherwise modifying the Result data.
++func (t Result) Values() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		t.ForEach(func(key, value Result) bool {
++			return yield(value)
++		})
+ 	}
+ }
+ 
+--- baseline/gjson_iter_test.go
++++ candidate/gjson_iter_test.go
+@@ -0,0 +1,137 @@
++package gjson
++
++import "testing"
++
++func equalStrings(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func TestResultIteratorsObject(t *testing.T) {
++	res := Parse(`{"name":"Janet","age":47,"active":true}`)
++
++	var keys, values []string
++	for key, value := range res.All() {
++		keys = append(keys, key.String())
++		values = append(values, value.String())
++	}
++	assert(t, equalStrings(keys, []string{"name", "age", "active"}))
++	assert(t, equalStrings(values, []string{"Janet", "47", "true"}))
++
++	var ks, vs []string
++	for key := range res.Keys() {
++		ks = append(ks, key.String())
++	}
++	for value := range res.Values() {
++		vs = append(vs, value.String())
++	}
++	assert(t, equalStrings(ks, keys))
++	assert(t, equalStrings(vs, values))
++}
++
++func TestResultIteratorsArray(t *testing.T) {
++	res := Parse(`[10,20,30]`)
++
++	var keys, values []string
++	for key, value := range res.All() {
++		keys = append(keys, key.String())
++		values = append(values, value.String())
++	}
++	assert(t, equalStrings(keys, []string{"0", "1", "2"}))
++	assert(t, equalStrings(values, []string{"10", "20", "30"}))
++
++	for key := range res.Keys() {
++		assert(t, key.Type == Number)
++	}
++	for value := range res.Values() {
++		assert(t, value.Type == Number)
++	}
++}
++
++func TestResultIteratorsMissingAndEmpty(t *testing.T) {
++	// A non-existent result iterates nothing.
++	res := Result{}
++	var n int
++	for range res.All() {
++		n++
++	}
++	assert(t, n == 0)
++	for range res.Keys() {
++		n++
++	}
++	assert(t, n == 0)
++	for range res.Values() {
++		n++
++	}
++	assert(t, n == 0)
++
++	// A missing path iterates nothing.
++	res = Get(`{"a":1}`, "missing")
++	n = 0
++	for range res.All() {
++		n++
++	}
++	assert(t, n == 0)
++
++	// Empty containers iterate nothing.
++	res = Parse(`{}`)
++	n = 0
++	for range res.All() {
++		n++
++	}
++	assert(t, n == 0)
++	res = Parse(`[]`)
++	n = 0
++	for range res.All() {
++		n++
++	}
++	assert(t, n == 0)
++}
++
++func TestResultIteratorsScalar(t *testing.T) {
++	// A scalar iterates exactly one pair with an empty key.
++	res := Parse(`"hello"`)
++	var keys, values []string
++	for key, value := range res.All() {
++		keys = append(keys, key.String())
++		values = append(values, value.String())
++	}
++	assert(t, equalStrings(keys, []string{""}))
++	assert(t, equalStrings(values, []string{"hello"}))
++
++	// Keys projects the empty key, Values projects the scalar.
++	var ks, vs []string
++	for key := range res.Keys() {
++		ks = append(ks, key.String())
++	}
++	for value := range res.Values() {
++		vs = append(vs, value.String())
++	}
++	assert(t, equalStrings(ks, []string{""}))
++	assert(t, equalStrings(vs, []string{"hello"}))
++}
++
++func TestResultIteratorsBreak(t *testing.T) {
++	res := Parse(`[1,2,3,4,5]`)
++	var n int
++	for _, value := range res.All() {
++		_ = value
++		n++
++		break
++	}
++	assert(t, n == 1)
++
++	n = 0
++	for range res.Values() {
++		n++
++		break
++	}
++	assert(t, n == 1)
++}
+--- baseline/go.mod
++++ candidate/go.mod
+@@ -1,6 +1,6 @@
+ module github.com/tidwall/gjson
+ 
+-go 1.12
++go 1.23
+ 
+ require (
+ 	github.com/tidwall/match v1.1.1

@@ -1,0 +1,159 @@
+diff --git a/color.go b/color.go
+index b2795fe..a9413d2 100644
+--- a/color.go
++++ b/color.go
+@@ -245,16 +245,40 @@ func (c *Color) Add(value ...Attribute) *Color {
+ 	return c
+ }
+ 
++// countingWriter wraps an io.Writer and records the number of bytes actually
++// written to it. Fprint uses it to report every byte delivered to the
++// underlying Writer, including the ANSI color and reset sequences.
++type countingWriter struct {
++	w io.Writer
++	n int
++}
++
++func (cw *countingWriter) Write(p []byte) (int, error) {
++	n, err := cw.w.Write(p)
++	cw.n += n
++	return n, err
++}
++
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++// The returned n counts every byte delivered to w: when colors are enabled it
++// includes the ANSI color sequence, the operands and the ANSI reset sequence;
++// when colors are disabled it only counts the operands.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprint(w, a...)
++	cw := &countingWriter{w: w}
++	c.SetWriter(cw)
++	defer func() {
++		// UnsetWriter emits the ANSI reset sequence after the operands; count
++		// it as well so n reflects every byte actually written to w.
++		c.UnsetWriter(cw)
++		n = cw.n
++	}()
++
++	n, err = fmt.Fprint(cw, a...)
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+diff --git a/color_test.go b/color_test.go
+index 586039b..79be505 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -200,6 +200,105 @@ func TestNoColor_Env(t *testing.T) {
+ 	}
+ }
+ 
++func TestFprintByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		prepare func(t *testing.T) *Color
++		text    string
++		wantN   int
++		wantOut string
++	}{
++		{
++			name: "enabled single attribute counts prefix and reset",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed)
++			},
++			text:    "hi",
++			wantN:   11, // "\x1b[31m" (5) + "hi" (2) + "\x1b[0m" (4)
++			wantOut: "\x1b[31mhi\x1b[0m",
++		},
++		{
++			name: "enabled multiple attributes counts prefix and reset",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed, Bold)
++			},
++			text:    "hi",
++			wantN:   13, // "\x1b[31;1m" (7) + "hi" (2) + "\x1b[0m" (4)
++			wantOut: "\x1b[31;1mhi\x1b[0m",
++		},
++		{
++			name: "disabled global NoColor counts body only",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = true
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed)
++			},
++			text:    "hi",
++			wantN:   2,
++			wantOut: "hi",
++		},
++		{
++			name: "disabled NO_COLOR env counts body only",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "1")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				return New(FgRed)
++			},
++			text:    "hi",
++			wantN:   2,
++			wantOut: "hi",
++		},
++		{
++			name: "disabled DisableColor counts body only",
++			prepare: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "")
++				old := NoColor
++				NoColor = false
++				t.Cleanup(func() { NoColor = old })
++				c := New(FgRed)
++				c.DisableColor()
++				return c
++			},
++			text:    "hi",
++			wantN:   2,
++			wantOut: "hi",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.prepare(t)
++
++			var buf bytes.Buffer
++			n, err := c.Fprint(&buf, tt.text)
++			if err != nil {
++				t.Fatalf("Fprint() error = %v", err)
++			}
++			if n != buf.Len() {
++				t.Errorf("Fprint() n = %d, but writer received %d bytes", n, buf.Len())
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.wantOut {
++				t.Errorf("Fprint() output = %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
+ func Test_noColorIsSet(t *testing.T) {
+ 	tests := []struct {
+ 		name string

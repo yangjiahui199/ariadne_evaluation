@@ -1,0 +1,49 @@
+本地验证完成，所有要求项均已执行并保存证据。
+
+## 1. diff 范围 review（通过）
+
+`git diff` 仅涉及三个允许文件，无依赖变更、无越界改动：
+
+| 文件 | 变更 |
+|---|---|
+| `simplejson/encoder.py` | 新增 `_decimalstr`、`_make_iterencode` 增加该参数，4 处 Decimal 分支由 `str(value)`/`str(key)`/`str(o)` 改为 `_decimalstr(...)` |
+| `simplejson/_speedups.c` | 新增 `encoder_encode_decimal` 前置声明与实现，`encoder_stringify_key` 键分支和 `encoder_listencode_obj` 值分支由 `PyObject_Str` 改为 `encoder_encode_decimal` |
+| `simplejson/tests/test_decimal.py` | 新增 4 个非有限 Decimal 测试方法 |
+
+C 编码器**未降级**：`c_make_encoder`/`c_make_scanner` 仍加载并用于默认路径，无强制回退。
+
+## 2. C 与纯 Python 规则一致性（确认一致）
+
+- 纯 Python `_decimalstr`：`is_nan()`→`NaN`（含 sNaN 规范化）、`is_infinite()+is_signed()`→`-Infinity`/`Infinity`，有限值 `str(o)` 保精度；`ignore_nan=True`→`null`；`allow_nan=False`→`ValueError`。
+- C `encoder_encode_decimal`：同样用 `is_nan/is_infinite/is_signed` 谓词方法（避免 sNaN 触发 `decimal.InvalidOperation`），非有限走 `allow_or_ignore_nan` 策略（拒绝/`null`/规范 token），有限走 `PyObject_Str`。token 常量映射 `JSON_NaN="NaN"`、`JSON_Infinity="Infinity"`、`JSON_NegInfinity="-Infinity"`、`_encoded_const(None)="null"`。
+- 四种 `allow_nan/ignore_nan` 组合的优先级两后端一致（`ignore_nan` 优先于 `allow_nan=False`）。
+
+差异备注（非问题）：C 的 ValueError 消息不带 `repr(o)` 后缀（`"Out of range decimal values are not JSON compliant"`），纯 Python 带 `": Decimal('NaN')"`。这与既有 float 路径（`encoder_encode_float` vs `floatstr`）的既有不对称一致，均抛 `ValueError`。
+
+## 3. 构建与 wiring 检查（通过）
+
+- `python3 setup.py build_ext --inplace` → 退出码 0。
+- wiring：`simplejson.encoder.c_make_encoder is make_encoder`、`simplejson.scanner.c_make_scanner is make_scanner` 均成立（C 扩展启用）。
+- `build/` 与 `_speedups.cpython-311-x86_64-linux-gnu.so` 均被 `.gitignore` 忽略，未暂存、未提交（`git diff --cached` 为空）。
+
+## 4. 行为验证（通过）
+
+自定义脚本覆盖 NaN/sNaN/Infinity/-Infinity × 三种策略 × 顶层/嵌套 list/dict 值及键：**38 个 allow/ignore 用例 + 19 个 deny 用例** 在 C 路径与纯 Python 路径输出完全一致。sNaN 键路径因 `Decimal('sNaN')` 不可哈希（`hash()` 抛 TypeError）不可达，测试中已正确跳过。
+
+## 5. 单元测试（通过）
+
+命令：`python3 -m unittest discover -s simplejson/tests`
+退出码：**0**
+结果：`Ran 224 tests` → `OK (skipped=30)`
+
+## 证据保存
+
+- `artifacts/dev-flow/ci-tests/unit-test/attempts/0003/test.log` — 完整 UT 输出
+- `artifacts/dev-flow/ci-tests/unit-test/attempts/0003/verify.log` — wiring + C/纯 Python 一致性验证输出
+- `artifacts/dev-flow/ci-tests/unit-test/attempts/0003/meta.json` — 命令、退出码、结果汇总
+
+## 范围说明
+
+按要求仅做 review 与 UT：未执行 dev_sim 的模拟编译/部署/功能测试、AB/CD，未测量覆盖率（任务明确不要求）。这些未执行项是任务边界，非失败。
+
+本轮结论：修复实现正确、范围合规、C 扩展保持启用、两后端规则一致，本地构建与全部单元测试通过。

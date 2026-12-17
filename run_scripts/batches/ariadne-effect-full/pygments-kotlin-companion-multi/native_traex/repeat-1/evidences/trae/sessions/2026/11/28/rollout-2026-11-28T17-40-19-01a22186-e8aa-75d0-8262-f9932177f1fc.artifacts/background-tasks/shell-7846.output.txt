@@ -1,0 +1,123 @@
+    }
+    require(event in events and set(anchor) == {'event', 'message_order'}, f'invalid checkpoint anchor: {anchor}')
+    order = anchor['message_order']
+    require(order in messages and (event == 'message_sent' or order in orders), f'invalid checkpoint message: {anchor}')
+    value = instant(messages[order][events[event]])
+    if is_start:
+        return value
+    run_end = instant(run['ended_at'])
+    return min(run_end, value) if value is not None and run_end is not None else None
+
+
+def attempt_start(attempt):
+    if attempt['task_id'] is not None:
+        return instant(attempt['submitted_at'])
+    return instant(attempt['submitted_at'] or attempt['started_at'])
+
+
+def supports_stage(delivery, scope, ref, attempt, opened, cutoff, *, allow_missing_timing=False):
+    if attempt['status'] != 'passed' or attempt['platform_status'] not in {'succeeded', 'unknown', None}:
+        return False
+    result = instant(attempt['result_observed_at'])
+    finish = instant(attempt['finished_at'])
+    started = attempt_start(attempt)
+    if allow_missing_timing and started is None:
+        started = instant(attempt['started_at'])
+    known = [t for t in (started, finish, result) if t is not None]
+    if result is None or known != sorted(known) or (not allow_missing_timing and len(known) != 3):
+        return False
+    if ref['use'] == 'current' and not in_window(result, opened, cutoff):
+        return False
+    source, artifact = delivery['source_snapshot'], delivery['artifact_id']
+    same_source = bool(source and source == attempt['source_snapshot'])
+    same_artifact = bool(artifact and artifact == attempt['artifact_id'])
+    stage = attempt['stage']
+    if stage != 'requirement_analysis':
+        if source and attempt['source_snapshot'] and not same_source:
+            return False
+        is_artifact_stage = stage in {'ci.compile', 'ci.deploy', 'ci.functional_test', 'ab', 'cd'}
+        if not (same_source or (is_artifact_stage and same_artifact)):
+            return False
+        if is_artifact_stage and artifact and not same_artifact:
+            return False
+    if ref['use'] == 'current':
+        return in_window(started, opened, cutoff)
+    reused = instant(ref['reused_at'])
+    return (stage in scope['reuse_stages'] and same_source and in_window(reused, opened, cutoff)
+            and result <= reused)
+
+
+def gate_predecessor(before, after, fields, record, scope, ref, opened, cutoff, submitted):
+    # False means this attempt cannot open the gate; None means evidence is missing.
+    observed = instant(before['result_observed_at'])
+    started, finished = attempt_start(before), instant(before['finished_at'])
+    if (before['status'] not in {'passed', 'unknown'}
+            or before['platform_status'] not in {None, 'unknown', 'succeeded'}
+            or any(t is not None and t > submitted for t in (started, finished, observed))):
+        return False
+    if ref is None:
+        if started is not None and not in_window(started, opened, cutoff):
+            return False
+    else:
+        reused = instant(ref['reused_at'])
+        if before['stage'] not in scope['reuse_stages'] or (reused is not None and reused > submitted):
+            return False
+    if any(before[k] and after[k] and before[k] != after[k] for k in fields):
+        return False
+    if (before['status'] != 'passed' or (before['task_id'] is not None and before['platform_status'] != 'succeeded')
+            or None in (started, finished, observed) or any(not before[k] or not after[k] for k in fields)):
+        return None
+    if not started <= finished <= observed:
+        return None
+==== 380-430 ====
+            sent, received, ended = (instant(message[k]) for k in ('sent_at', 'received_at', 'turn_ended_at'))
+            known = [t for t in (sent, received, ended) if t is not None]
+            require(known == sorted(known), f'message {number}: inconsistent delivery times')
+            strict_dispatch = config.get('require_proven_dispatch', False)
+            if strict_dispatch and (received is not None or ended is not None):
+                require(sent is not None, f'message {number}: missing recorded send time')
+            if index and sent is not None:
+                previous = instant(messages[orders[index - 1]]['turn_ended_at'])
+                if strict_dispatch:
+                    require(previous is not None, f'message {number}: previous turn ending is not proven')
+                require(previous is None or previous <= sent, f'message {number} sent before the previous turn ended')
+    if 'release_source_from' in config:
+        link = config['release_source_from']
+        final_id, prior_id = link['target_delivery_id'], link['source_delivery_id']
+        require(final_id != prior_id and final_id in records and prior_id in records, 'invalid release candidate link')
+        final = results[final_id]
+        if any(row['points'] > 0 for kind in ('stages', 'order_rules') for row in final[kind]):
+            prior_snapshot = records[prior_id]['source_snapshot']
+            require(prior_snapshot is not None and records[final_id]['source_snapshot'] == prior_snapshot,
+                    'release credit requires the previous audited candidate snapshot')
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    indexed([a for a in attempts.values() if a['task_id'] is not None], 'task_id')
+    rules = indexed(config['order_rules'], 'id')
+    checks = {(r['delivery_id'], r['requirement_id']): r for r in collected['requirement_checks']}
+    require(len(checks) == len(collected['requirement_checks']) and checks.keys() == {
+        (key, item) for key, scope in scopes.items() for item in scope['requirement_ids']
+    }, 'collection requirement checks must match the configured delivery scopes')
+    for attempt in attempts.values():
+        require(attempt['delivery_id'] is None or attempt['delivery_id'] in scopes, 'unknown attempt delivery')
+        require(attempt['message_order'] is None or attempt['message_order'] in messages, 'unknown attempt message')
+    for key, scope in scopes.items():
+        record, result = records[key], results[key]
+        orders = scope['message_orders']
+        require(orders and len(set(orders)) == len(orders) and set(orders) <= messages.keys(), f'{key}: invalid message_orders')
+        run = collected['run']
+        opened = resolve_event(scope['window_start'], True, orders, messages, run)
+        cutoff = resolve_event(scope['deadline'], False, orders, messages, run)
+        run_start, run_end = instant(run['started_at']), instant(run['ended_at'])
+        require(opened is None or ((run_start is None or run_start <= opened) and (run_end is None or opened <= run_end)),
+                f'{key}: opening is outside run')
+        require(opened is None or cutoff is None or opened <= cutoff, f'{key}: checkpoint ends before it opens')
+        require((instant(record['window_opened_at']), instant(record['cutoff_at'])) == (opened, cutoff), f'{key}: wrong checkpoint times')
+        for field in ('source_snapshot', 'artifact_id', 'window_opened_at', 'cutoff_at'):
+            require(result[field] == record[field], f'{key}: score {field} does not match collection')
+        refs = indexed(record['stage_refs'], 'attempt_id')
+        for attempt_id, ref in refs.items():
+            require(attempt_id in attempts, f'{key}: missing attempt {attempt_id}')
+            require((attempts[attempt_id]['delivery_id'] == key) == (ref['use'] == 'current'),
+                    f'{key}: incorrect origin of {attempt_id}')
+        for item in result['requirements']:
+            check = checks[key, item['id']]

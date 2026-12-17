@@ -1,0 +1,126 @@
+diff --git a/README.md b/README.md
+index 0018dc7..848beb7 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,32 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to Map
++
++When decoding a struct into a `map[string]interface{}`, a non-nil pointer field
++that points to a struct with `mapstructure` tags is recursively decoded into a
++nested map. The keys of the nested map are determined by the tags of the
++pointed-to struct (falling back to the field names). Nil pointer fields,
++pointers to non-struct types, and pointers to untagged structs are kept as-is.
++
++The tag name is read from `DecoderConfig.TagName` (defaulting to
++`mapstructure`), so a custom tag name configured via `NewDecoder` is honored
++for both the key of a field and the tags of the pointed-to struct.
++
++This expansion also applies inside embedded structs flattened by the
++`,squash` tag: a tagged pointer field nested in a squashed container is
++recursively decoded into a nested map, whose keys are determined by the tags
++of the pointed-to struct, while the container's other fields are still
++flattened into the outer map.
++
++Leaf values are preserved as-is: pointers to time types (for example
++`*time.Time`), scalar pointers (for example `*string` or `*int`), and pointers
++to structs without tags are not dereferenced, and a `time.Time` value (which
++has no exported fields) is kept as a leaf value rather than expanded into an
++empty nested map. Nil pointer fields never panic, including a nil embedded
++pointer flattened by `,squash`. The reverse map-to-struct decoding rules are
++unchanged.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..bd9a886 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -886,6 +886,45 @@ func (d *Decoder) decodeMapFromMap(name string, dataVal reflect.Value, val refle
+ 	return nil
+ }
+ 
++// structHasTag reports whether a struct type has at least one exported field
++// with a non-empty tag for the configured tag name. It is used to decide
++// whether a pointer to that struct should be expanded into a nested map.
++func structHasTag(t reflect.Type, tagName string) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
++// structHasExportedField reports whether a struct type has at least one
++// exported field. Structs without any exported fields (for example time.Time)
++// are leaf values that cannot be expanded into a meaningful nested map, so
++// they are preserved as-is when decoding a struct into a map.
++func structHasExportedField(t reflect.Type) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		if t.Field(i).PkgPath == "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val reflect.Value, valMap reflect.Value) error {
+ 	typ := dataVal.Type()
+ 	for i := 0; i < typ.NumField(); i++ {
+@@ -923,7 +962,7 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			squash = !squash && strings.Index(tagValue[index+1:], "squash") != -1
+ 			if squash {
+ 				// When squashing, the embedded type can be a pointer to a struct.
+-				if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct {
++				if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+ 					v = v.Elem()
+ 				}
+ 
+@@ -940,9 +979,29 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// If the field is a non-nil pointer to a struct that has its own
++		// mapstructure tags, dereference it so the nested struct is
++		// recursively decoded into a map below. The keys of the nested map are
++		// determined by the tags of the pointed-to struct. Nil pointers,
++		// pointers to non-struct types, and pointers to untagged structs keep
++		// their existing behavior.
++		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
++			structHasTag(v.Elem().Type(), d.config.TagName) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
++			// A struct with no exported fields (e.g. time.Time) is a leaf
++			// value: keep it as-is instead of expanding it into an empty
++			// nested map. When a decode hook is configured it may still
++			// transform the value, so keep the recursive decode in that case.
++			if !squash && d.config.DecodeHook == nil && !structHasExportedField(v.Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				break
++			}
++
+ 			x := reflect.New(v.Type())
+ 			x.Elem().Set(v)
+ 

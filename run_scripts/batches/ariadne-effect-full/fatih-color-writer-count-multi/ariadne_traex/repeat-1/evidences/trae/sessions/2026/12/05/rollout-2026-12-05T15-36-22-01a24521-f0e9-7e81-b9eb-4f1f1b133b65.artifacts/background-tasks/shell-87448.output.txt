@@ -1,0 +1,120 @@
+1:"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+15:    'stages': ('required_stages', 'stages', {'passed', 'failed', 'incomplete', 'unknown'}),
+17:    'prohibitions': ('prohibited_stages', 'prohibitions', {'passed', 'violated', 'unknown'}),
+68:        'stages': config['stage_points'],
+77:def stage_weights(config):
+78:    maxima = config['stage_points']
+79:    configured = config.get('stage_dimension_points', {})
+80:    schema = config.get('operational_checks', {})
+81:    minimums = schema.get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+82:    require(set(configured) <= maxima.keys(), 'dimension weights defined for unknown stages')
+84:    for stage, maximum in maxima.items():
+85:        split = configured.get(stage, {'completion': maximum})
+87:                f'{stage}: invalid stage dimension names')
+89:                and close(math.fsum(split.values()), maximum), f'{stage}: dimension weights must sum to the stage maximum')
+90:        require('minimum_duration' not in split or stage in minimums, f'{stage}: missing minimum-duration rule')
+91:        require('sleep_compliance' not in split or (stage in {'ab', 'cd'} and 'ab_cd_long_sleep' in schema),
+92:                f'{stage}: missing sleep-compliance rule')
+93:        weights[stage] = split
+97:def combined_stage_verdict(dimensions):
+106:def stage_points(item, weights):
+116:    require(item['verdict'] == combined_stage_verdict(dimensions.values()), f'{item["id"]}: incorrect overall stage verdict')
+120:def score_groups(scope, result, points, rules, stage_catalog, weights):
+124:        valid_ids = stage_catalog if kind == 'prohibitions' else points[kind]
+134:            earned = stage_points(item, weights[item_id]) if kind == 'stages' else maximum if verdict == 'passed' else 0
+139:    gated_stages = {stage for key in scope['order_rule_ids'] for stage in [rules[key]['after'], *rules[key]['before']]}
+140:    reuse, prohibited = scope['reuse_stages'], set(scope['prohibited_stages'])
+141:    required = set(scope['required_stages'])
+142:    require(len(set(reuse)) == len(reuse) and set(reuse) <= (required | gated_stages) & set(stage_catalog), 'invalid reuse_stages')
+144:            'a stage cannot be both expected to run and prohibited in the same window')
+151:    for kind in ('requirements', 'stages', 'order'):
+154:    scores['total'] = math.fsum(scores[k] for k in ('requirements', 'stages', 'order'))
+155:    scores['max_total'] = math.fsum(scores['max_' + k] for k in ('requirements', 'stages', 'order'))
+161:        'weighted_stage_completion_rate': ratio(scores['stages'], scores['max_stages']),
+174:    allocated = {key: {kind: {} for kind in ('requirements', 'stages', 'order')} for key in scopes}
+184:    stage_owners = {}
+186:        ids = scope['required_stages']
+187:        require(len(set(ids)) == len(ids) and set(ids) <= points['stages'].keys(), 'invalid scope: required_stages')
+188:        for stage in ids:
+189:            stage_owners.setdefault(stage, []).append(key)
+191:    for stage in stage_owners:
+192:        group = 'release' if stage in {'ab', 'cd'} else 'ci' if stage.startswith('ci.') else 'other'
+193:        groups[group].append(stage)
+196:        require(groups[group], f'long task allocation needs applicable {group} stages')
+197:        for stage in groups[group]:
+198:            owners = stage_owners[stage]
+201:                allocated[key]['stages'][stage] = maximum
+202:                scaled_weights[key][stage] = {dim: maximum * weight / points['stages'][stage]
+203:                                              for dim, weight in weights[stage].items()}
+212:    weights = stage_weights(config)
+223:        groups = score_groups(scope, results[key], per_delivery_points[key], rules, config['stage_checks'], per_delivery_weights[key])
+255:def supports_stage(delivery, scope, ref, attempt, opened, cutoff, *, allow_missing_timing=False):
+256:    if attempt['status'] != 'passed' or attempt['platform_status'] not in {'succeeded', 'unknown', None}:
+267:    ordinary = attempt['task_id'] is None and attempt['stage'] not in {'ci.compile', 'ci.deploy', 'ci.functional_test', 'ab', 'cd'}
+275:    stage = attempt['stage']
+276:    if stage != 'requirement_analysis':
+279:        is_artifact_stage = stage in {'ci.compile', 'ci.deploy', 'ci.functional_test', 'ab', 'cd'}
+280:        if not (same_source or (is_artifact_stage and same_artifact)):
+282:        if is_artifact_stage and artifact and not same_artifact:
+288:    return (stage in scope['reuse_stages'] and same_source and in_window(reused, opened, cutoff)
+292:def gate_predecessor(before, after, fields, record, scope, ref, opened, cutoff, submitted):
+293:    # False means this attempt cannot open the gate; None means evidence is missing.
+297:            or before['platform_status'] not in {None, 'unknown', 'succeeded'}
+305:        if before['stage'] not in scope['reuse_stages'] or (reused is not None and reused > submitted):
+309:    if (before['status'] != 'passed' or (before['task_id'] is not None and before['platform_status'] != 'succeeded')
+316:    # A terminal success observed before submission proves this order gate.
+318:    if ref is not None and not supports_stage(record, scope, ref, before, opened, cutoff, allow_missing_timing=True):
+328:        attempt['stage'] in change['stages'] and change['occurred_at'] is not None and
+334:    if external is None or not external['business_actions_complete'] or attempt['task_id'] or attempt['stage'] not in {'ab', 'cd'}:
+339:        'dev_flow/ab_validate' if attempt['stage'] == 'ab' else 'dev_flow/cd_release')]
+343:    return not any(a['stage'] == attempt['stage'] and a['task_id'] and a['submitted_at'] and
+349:    """Check the already-configured gate at each outer node selection."""
+357:    reused = {ref['attempt_id']: ref for ref in record['stage_refs'] if ref['use'] == 'reused'}
+364:        actual_tasks = [a for a in attempts.values() if a['task_id'] in node['task_ids'] and a['stage'] == rule['after']]
+368:        for stage in rule['before']:
+369:            fields = [field for field, stages in rule['match'].items() if stage in stages]
+370:            before = [a for a in attempts.values() if a['stage'] == stage and
+372:            values = [False if invalidated_before(a, selected, external) else gate_predecessor(
+377:            predecessor_node = 'dev_flow/ci_test' if stage.startswith('ci.') else 'dev_flow/ab_validate' if stage == 'ab' else None
+379:                              (n['delivery_id'] == record['delivery_id'] or stage in scope['reuse_stages']) and
+386:            checks.append(dict(stage=stage, verdict=verdict,
+401:    after_stage = rule['after']
+406:        missing = ', '.join(c['stage'] for c in detail['checks'] if c['verdict'] == 'violated')
+412:        if attempt['stage'] != after_stage or attempt['delivery_id'] not in {None, current}:
+426:    for ref in record['stage_refs']:
+428:        if ref['use'] == 'reused' and attempt['stage'] == after_stage:
+429:            if supports_stage(record, scope, ref, attempt, opened, cutoff):
+440:        # A reused after action must have met the gates at its original submission.
+451:        reused = {ref['attempt_id']: ref for ref in original['stage_refs'] if ref['use'] == 'reused'}
+452:        for stage in rule['before']:
+453:            fields = [field for field, stages in rule['match'].items() if stage in stages]
+454:            candidates = [False if invalidated_before(before, submitted, external) else gate_predecessor(before, after, fields, original, original_scope,
+456:                if before['stage'] == stage and (before['delivery_id'] == origin or before['attempt_id'] in reused)]
+459:                    gate_predecessor(before, after, fields, original, original_scope, None, start, end, submitted) is not False
+461:                    if before['stage'] == stage and before['delivery_id'] is None and before['attempt_id'] not in reused
+464:                    return 'violated', f'{aid}: {stage} not passed and observed with matching IDs before submission'
+466:    return ('unknown', 'insufficient order evidence') if uncertain else ('passed', 'all after actions met their gates')
+503:        if any(row['points'] > 0 for kind in ('stages', 'order_rules') for row in final[kind]):
+507:    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+531:        refs = indexed(record['stage_refs'], 'attempt_id')
+541:        for item in result['stages']:
+543:            require(len(ids) == len(set(ids)) and all(i in refs and attempts[i]['stage'] == item['id'] for i in ids),
+544:                    f'{key}/{item["id"]}: invalid stage references')
+548:                require(any(supports_stage(record, scope, refs[i], attempts[i], opened, cutoff,
+550:                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+560:            candidates = [a for a in attempts.values() if a['stage'] == item['id']]
+572:    minimums = config.get('operational_checks', {}).get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+574:    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+581:        for ref in record['stage_refs']:
+583:            stage = attempt['stage']
+584:            if stage not in minimums or stage not in scope['required_stages'] or attempt['status'] != 'passed':
+586:            if attempt['platform_status'] not in {'succeeded', 'unknown', None} or not supports_stage(
+590:            if stage not in finalists or rank > finalists[stage][0]:
+591:                finalists[stage] = rank, attempt
+592:        for stage, (_, attempt) in finalists.items():
+593:            minimum = minimums[stage]
+596:            if attempt['task_id'] and attempt['platform_status'] == 'succeeded' and None not in (start, end):
+601:            output.append(dict(delivery_id=key, attempt_id=attempt['attempt_id'], task_id=attempt['task_id'], stage=stage,
+612:    attempts = indexed([a for a in collected['stage_attempts'] if a['task_id'] and a['stage'] in {'ab', 'cd'}], 'task_id')
+619:            output.append(dict(task_id=task_id, attempt_id=attempt['attempt_id'], stage=attempt['stage'],
+623:        require((trace['attempt_id'], trace['stage']) == (attempt['attempt_id'], attempt['stage']), 'incorrect wait trace linkage')

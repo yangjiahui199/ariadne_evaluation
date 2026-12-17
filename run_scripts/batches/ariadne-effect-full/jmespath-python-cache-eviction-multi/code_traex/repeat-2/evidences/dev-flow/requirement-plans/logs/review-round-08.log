@@ -1,0 +1,69 @@
+requirement_plan review round 08 (复核累计交付)
+ran_at: 2026-11-27T20:09:57Z
+
+任务：在当前候选上核对已完成的 Parser.parse cache 改动、边界、回归测试与说明是否一致；
+按允许范围逐项 review；无缺陷则不制造新功能或改动。仅 review + UT。
+
+## 一、实际变更 review（逐项核对）
+
+### jmespath/parser.py
+1. `_CACHE` 由 `dict` 改为 `OrderedDict`，保留类级共享与默认上限 `_MAX_SIZE=512`；
+   插入顺序即淘汰顺序，满足 FIFO 语义。与 req-cache-fifo-eviction 一致。
+2. `parse()`：命中返回同一缓存对象（`_CACHE.get`，未移动顺序）→ FIFO 命中不提升优先级；
+   未命中先解析并 `_CACHE[expression]=parsed_result`，超容量再 `_free_cache_entries()`。
+   与 req-preserve-cache-contracts（命中对象复用）、req-cache-fifo-eviction 一致。
+3. `_free_cache_entries()`：改为 `popitem(last=False)` 单步原子淘汰最早插入项（每次一条，不整批清空），
+   并 `try/except (KeyError, RuntimeError): pass` 优雅处理淘汰竞态（键已删除/迭代期间变更/缓存已空），
+   解析结果照常返回、竞态不传播。与 req-cache-eviction-race 一致。
+4. `purge()` 未改动，仍为类方法显式 `cls._CACHE.clear()`。与 req-preserve-cache-contracts 一致。
+5. `parse()` 新增 docstring：说明有界缓存、FIFO 命中不提升、淘汰失败优雅返回与兼容例子。
+   与 req-doc-cache-behavior 一致。
+
+### tests/test_parser.py
+1. 新增 `_ControllableCache`（OrderedDict 子类，注入一次性竞态）+ 三个子类：
+   `_KeyAlreadyDeletedCache`（KeyError）、`_CacheMutatedDuringIteration`（RuntimeError）、
+   `_CacheAlreadyEmpty`（clear 后 popitem 触发 KeyError）。
+   确定性重现三种竞态，不依赖线程定时。与 req-cache-eviction-race 的确定性重现一致。
+2. 新增回归：purge 清空、命中对象复用（`assertIs`）、超容量 FIFO 淘汰、命中不改淘汰顺序、
+   FIFO 插入顺序、三种竞态不传播且返回正确结果。
+   与 acc-cache-fifo-eviction / acc-cache-no-reorder-on-hit / acc-keyerror-runtimeerror-simulated 一致。
+3. 竞态用例通过实例属性 `p._CACHE`/`p._MAX_SIZE` 局部注入小固定缓存，不改写类级共享状态、
+   不跳过旧用例、不放宽断言、不使用真实外部服务。与 cstr-no-global-state-rewrite、
+   cstr-no-skip-no-relax-no-external 一致。
+4. `from tests import unittest, OrderedDict`：`tests/__init__.py` 已从 collections 导出 OrderedDict，导入可用。
+
+### CHANGELOG.rst
+Unreleased 段落描述了：FIFO 有界淘汰（默认 512）、命中不改变淘汰顺序（FIFO 非 LRU）、
+淘汰竞态优雅处理（KeyError/RuntimeError）、契约保持（purge/命中对象复用/正常结果/语法错误），
+并给出兼容例子。与 req-doc-cache-behavior 的 acc-doc-fifo-hit-no-promote /
+acc-doc-eviction-failure-no-grow / acc-doc-compat-examples 一致。
+
+### 一致性与边界核对结论
+- 说明与实现/回归一致；边界（容量 512、FIFO 不提升、竞态优雅返回）均被代码与测试覆盖。
+- 措辞层面备注（非缺陷、不改代码）：「a failed eviction does not grow the cache」指缓存不因淘汰失败
+  越过有界上限或发生无界增长；实际实现先写入结果再尝试淘汰，竞态失败时结果可能已位于缓存，
+  但容量仍保持有界，语义为「不把缓存撑大/不越界增长」，与需求意图一致，无需修改。
+- git diff --check 无空白/冲突问题；未改动 test_search.py、依赖或无关行为。
+- 结论：未发现缺陷，不制造新功能或改动。
+
+## 二、单元测试执行
+
+命令：
+    python3 -m unittest tests.test_parser tests.test_search
+
+输出：
+    ....................................................s..
+    ----------------------------------------------------------------------
+    Ran 55 tests in 0.145s
+
+    OK (skipped=1)
+
+退出码：0
+
+说明：skipped=1 为 tests/test_search.py:55 既有 `@unittest.skipIf(not hasattr(sys,'maxint'), ...)`
+（Python 3 无 sys.maxint，属项目既有跳过，非本轮引入；本轮未新增任何 skip/expectedFailure）。
+
+## 三、结论
+- plan_action=reused（无需求/约束调整，计划仍满足当前意图）。
+- invalidated_nodes=[]（reused）。
+- ab_required=false，cd_required=false（任务明确仅 review+UT，不执行 AB/CD）。

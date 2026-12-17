@@ -1,0 +1,75 @@
+任务已完成。以下是修复报告：
+
+## 修改文件与关键 diff
+
+**1. `django/db/backends/postgresql/client.py`（源码修复）**
+
+```diff
+         if port:
+             args += ["-p", str(port)]
++        args.extend(parameters)
+         if dbname:
+             args += [dbname]
+-        args.extend(parameters)
+```
+
+关键点：`settings_to_cmd_args_env()` 现在先追加附加参数（如 `-c` 及其后续值），再追加 `dbname`，使 `dbname` 位于参数列表末尾。其他数据库后端（MySQL/Oracle/SQLite）的 client 代码未改动；无附加参数时 `args.extend([])` 不产生任何变化，原有 PostgreSQL 行为保持一致（含 `service` 模式下不追加 dbname 的分支）。
+
+**2. `tests/dbshell/test_postgresql.py`（更新过时的断言）**
+
+```diff
+         self.assertEqual(
+             self.settings_to_cmd_args_env({"NAME": "dbname"}, ["--help"]),
+-            (["psql", "dbname", "--help"], None),
++            (["psql", "--help", "dbname"], None),
+         )
+```
+
+原测试断言的是修复前的错误顺序，已同步为修复后的正确顺序。
+
+## 验证
+
+**命令 1：** `./.swe-bench/run-tests`
+
+```
+Ran 10 tests in 0.045s
+OK (skipped=1)
+```
+
+统计：9 通过 / 0 失败 / 1 跳过（`test_sigint_handler`，因 `test_sqlite` 设置下无 PostgreSQL 连接而跳过）。
+
+**命令 2（额外回归）：** `./.swe-bench/run-tests dbshell.test_mysql dbshell.test_oracle dbshell.test_sqlite dbshell.tests`
+
+```
+Ran 26 tests in 0.074s
+OK (skipped=5)
+```
+
+统计：21 通过 / 0 失败 / 5 跳过（MySQL、PostgreSQL、Oracle 需真实连接或 cx_Oracle 的用例跳过）。其他后端 dbshell 测试无回归。
+
+**行为直接验证：**
+
+```
+settings_to_cmd_args_env({"NAME": "some_db"}, ["-c", "select * from some_table;"])
+→ (['psql', '-c', 'select * from some_table;', 'some_db'], None)
+
+settings_to_cmd_args_env({"NAME": "some_db"}, [])
+→ (['psql', 'some_db'], None)          # 无附加参数时行为不变
+
+settings_to_cmd_args_env({"OPTIONS": {"service": "django_test"}}, ["--help"])
+→ (['psql', '--help'], {'PGSERVICE': 'django_test'})
+```
+
+## 工作区状态证据
+
+```
+$ git status
+HEAD detached at b4817d2
+Changes not staged for commit:
+	modified:   django/db/backends/postgresql/client.py
+	modified:   tests/dbshell/test_postgresql.py
+
+no changes added to commit
+```
+
+两处修改均保留在当前工作区，未提交、未推送、未清理。

@@ -1,0 +1,83 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..477f655 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,17 @@
++Unreleased
++==========
++
++* Keep the parser expression cache bounded by evicting the oldest inserted
++  entry (FIFO) once it reaches its capacity instead of bulk-clearing.  Cache
++  hits do not change an entry's position, so a hit does not raise an entry's
++  priority over more recently inserted entries.
++* When cache eviction races with a concurrent parser (the oldest entry was
++  already removed, the cache changed size during iteration, or the cache was
++  already empty), return the freshly parsed result directly without caching
++  it.  The race is never propagated to the caller and the cache is never
++  grown past its bound; parsed results, syntax errors, and ``Parser.purge()``
++  keep their existing behavior.
++
+ 1.0.1
+ =====
+ 
+--- parser.py doc region ---
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..1c58179 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -70,8 +68,8 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
++    # The _MAX_SIZE most recently inserted expressions are cached in
++    # _CACHE.  Once at capacity the oldest entry is evicted (FIFO).
+     _CACHE = {}
+     _MAX_SIZE = 512
+ 
+@@ -82,13 +80,47 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse a JMESPath expression, caching the parsed result.
++
++        Results are cached in a bounded FIFO cache shared by all ``Parser``
++        instances.  Once the cache holds ``_MAX_SIZE`` entries (512 by
++        default), parsing a new expression evicts the oldest inserted entry
++        before caching the new result.  Cache hits do not change an entry's
++        position, so a hit does not raise an entry's priority over more
++        recently inserted entries.
++
++        The cache is an optimization and never changes the parsed result.  If
++        evicting the oldest entry races with another parser (the entry was
++        already removed, the cache changed size during iteration, or the cache
++        was already empty), this method returns the freshly parsed result
++        directly without caching it, so the race is not propagated to the
++        caller and the cache is not grown past its bound.
++
++        Example::
++
++            parser = Parser()
++            first = parser.parse('foo.bar')
++            second = parser.parse('foo.bar')
++            assert first is second          # a hit reuses the same object
++            parser.purge()
++            assert parser.parse('foo.bar').parsed == first.parsed
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        if len(self._CACHE) >= self._MAX_SIZE:
++            try:
++                self._free_cache_entry()

@@ -1,0 +1,107 @@
+1361 /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_no_objective_completion/repeat-1/workspace/artifacts/dev-flow/implementations/changes.diff
+-----DIFF-HEAD-----
+diff --git a/jp.go b/jp.go
+index c8e284b..3b4cc60 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,17 +1,27 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strconv"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++const (
++	// defaultMaxRecordBytes is the default value for --max-record-bytes.
++	defaultMaxRecordBytes = 1048576
++	// maxRecordBytesLimit is the inclusive upper bound for --max-record-bytes.
++	maxRecordBytesLimit = 67108864
++)
++
+ func main() {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+@@ -21,8 +31,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,6 +51,20 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records and apply the expression to each record.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "How to handle a record-level error in --jsonl mode: \"stop\" or \"skip\".",
++		},
++		cli.StringFlag{
++			Name:  "max-record-bytes",
++			Value: strconv.Itoa(defaultMaxRecordBytes),
++			Usage: "In --jsonl mode, the maximum length of a single record in bytes (excluding the line terminator), from 1 to 67108864.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -58,6 +82,11 @@ func errMsg(msg string, a ...interface{}) int {
+ }
+ 
+ func runMain(c *cli.Context) int {
++	// --on-error and --max-record-bytes are JSONL-only options; reject them in
++	// legacy (single-document) mode as usage errors.
++	if !c.Bool("jsonl") && (c.IsSet("on-error") || c.IsSet("max-record-bytes")) {
++		return errMsg("Error: --on-error and --max-record-bytes can only be used with --jsonl.")
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+@@ -86,6 +115,15 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if c.Bool("jsonl") {
++		return runJSONL(c, expression)
++	}
++	return runSingle(c, expression)
++}
++
++// runSingle preserves the original single-document behavior when --jsonl is
++// not set.
++func runSingle(c *cli.Context, expression string) int {
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -93,6 +131,7 @@ func runMain(c *cli.Context) int {
+ 		if err != nil {
+ 			return errMsg("Error opening input file: %s", err)
+ 		}
++		defer f.Close()
+ 		jsonParser = json.NewDecoder(f)
+ 
+ 	} else {
+@@ -111,11 +150,16 @@ func runMain(c *cli.Context) int {
+ 		}
+ 		return errMsg("Error evaluating JMESPath expression: %s", err)
+ 

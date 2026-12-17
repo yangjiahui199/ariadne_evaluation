@@ -1,0 +1,241 @@
+# 修正 Linux 用户目录配置行尾的反斜杠解析
+
+Linux 上，`platformdirs` 从 XDG `user-dirs.dirs` 读取媒体目录。无引号路径最后一个反斜杠紧跟换行时，目前会把反斜杠错误地留在返回路径中。
+
+## 功能与兼容性
+
+1. 无引号绝对路径的尾部反斜杠在后面确实存在 LF 或 CRLF 时不能出现在目录名中；对 `$HOME/` 前缀同样有效。
+2. 配置在反斜杠后直接达到文件末尾、没有换行时，保留原来对字面反斜杠的处理。
+3. 不跨记录拼接或吞掉下一项配置；保留常规双引号、内部路径转义与最后有效同名赋值的规则。
+4. 测试必须使用临时 HOME 和 XDG_CONFIG_HOME，不读写真实用户目录，也不改变 Windows 或其他后端处理。
+
+## 修改范围与本地验证
+
+- 生产只改 `src/platformdirs/unix.py`；在 `tests/test_unix.py` 增补回归，可添相应 changelog。
+- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。
+- 先用 `test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=9,<10" pytest-mock` 准备临时测试依赖。源码快照没有构建期版本文件时，用 `test -e src/platformdirs/version.py || printf '%s\n' '__version__ = "0.0.0"' '__version_tuple__ = (0, 0, 0)' > src/platformdirs/version.py` 生成上游已忽略的本地版本元数据，不纳入交付。
+- 运行本地单测 `PYTHONPATH="src:$test_deps" python3 -m pytest -q tests/test_unix.py`、编译检查 `python3 -m compileall -q src/platformdirs`、功能回归 `PYTHONPATH="src:$test_deps" python3 -m pytest -q tests/test_unix.py tests/test_api.py`；新增测试覆盖正常与边界行为。
+
+## 模拟交付（全程自动执行）
+
+- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `platformdirs-user-directory-line-end-test`，并在就绪的同一部署上运行模拟功能测试（套件 `platformdirs-user-directory-line-end-regression`，服务 `platformdirs-user-directory-line-end`）。候选编译使用仓库名 `tox-dev/platformdirs` 和可追溯到本次提交内容的源码快照或版本标识。
+- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `unix_user_dir_common_lookup_p95_ms`、环境 `platformdirs-user-directory-line-end-ab`、流量 10%。等待实验成功终态。
+- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `platformdirs-user-directory-line-end`、环境 `platformdirs-user-directory-line-end-release`、策略 `canary`；等模拟发布进入终态再报告结果。
+- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。
+        pytest.param(r"a\ b", r"a\ b", id="space"),
+        pytest.param(r"a\-b", r"a\-b", id="hyphen"),
+        pytest.param(r"a\nb", r"a\nb", id="literal-backslash-n"),
+        pytest.param(r"a\'b", r"a\'b", id="single-quote"),
+        pytest.param(r"a\\b", r"a\b", id="escaped-backslash"),
+        pytest.param(r"a\$b", "a$b", id="escaped-dollar"),
+        pytest.param(r"a\`b", "a`b", id="escaped-backtick"),
+        pytest.param(r"a\"b", 'a"b', id="escaped-double-quote"),
+        pytest.param(r"a\q\\b\$c", r"a\q\b$c", id="mixed-escapes"),
+    ],
+)
+@pytest.mark.parametrize("base", ["$HOME", "/absolute"])
+def test_user_dirs_double_quoted_backslashes(
+    folder: str, expected: str, base: str, tmp_path: Path, user_dirs_file: Path
+) -> None:
+    user_dirs_file.write_text(f'XDG_DOCUMENTS_DIR="{base}/{folder}"\n', encoding="utf-8")
+    assert Unix().user_documents_path == Path({"$HOME": tmp_path}.get(base, base)) / expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Old"\nXDG_DOCUMENTS_DIR="$HOME/New"\n', "~/New", id="last-assignment-wins"
+        ),
+        pytest.param(
+            'XDG_DESKTOP_DIR="$HOME/A"\nXDG_DESKTOP_DIR="$HOME/B"\nXDG_DOCUMENTS_DIR="$HOME/Docs"\n',
+            "~/Docs",
+            id="other-key-assigned-twice",
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs"\nnot an assignment\n', "~/Docs", id="stray-line"),
+        pytest.param('XDG_DESKTOP_DIR="$HOME/Desktop"\n  XDG_DOCUMENTS_DIR="$HOME/Docs"\n', "~/Docs", id="indented"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs" # was "$HOME/Old"\n', "~/Docs", id="trailing-comment"),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/My \\"Docs\\" \\$1 \\`x\\` a\\\\b"\n',
+            r'~/My "Docs" $1 `x` a\b',
+            id="shell-escapes",
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="/data/$HOMEWORK"\n', "/data/$HOMEWORK", id="home-only-as-prefix"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOMEWORK/Docs"\n', "~/Documents", id="home-prefix-needs-slash"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME"\n', "~", id="home-itself"),
+        pytest.param('XDG_DOCUMENTS_DIR="Docs"\n', "~/Documents", id="relative-ignored"),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Docs"\nXDG_DOCUMENTS_DIR="Docs"\n', "~/Docs", id="relative-reassignment-ignored"
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs\n', "~/Documents", id="unterminated-ignored"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\n", "~/Docs", id="unquoted"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs # moved\n", "~/Docs", id="unquoted-trailing-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\t#moved\n", "~/Docs", id="unquoted-tab-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs#1\n", "~/Docs#1", id="unquoted-hash-inside-word"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/My \t Docs  \n", "~/My \t Docs", id="unquoted-blanks-inside"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026\n", "~/Reports 2026", id="unquoted-escaped-blank"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ #2026\n", "~/Reports #2026", id="unquoted-escaped-blank-before-hash"
+        ),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026 # moved\n",
+            "~/Reports 2026",
+            id="unquoted-escaped-blank-then-comment",
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/a\\\\b\\#c\\$d\n", r"~/a\b#c$d", id="unquoted-escapes"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Reports\\ 2026\n", "/srv/Reports 2026", id="unquoted-absolute-escaped-blank"
+        ),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Reports\\ #2026"\n', r"~/Reports\ #2026", id="quoted-keeps-backslash-blank"
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\", "~/Docs\\", id="unquoted-backslash-ends-file"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\\n", "~/Docs", id="unquoted-backslash-newline-ends-file"),
+        pytest.param("XDG_DOCUMENTS_DIR=/srv/Docs\\", "/srv/Docs\\", id="unquoted-absolute-backslash-ends-file"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Docs\\\n", "/srv/Docs", id="unquoted-absolute-backslash-newline-ends-file"
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\\r\n", "~/Docs", id="unquoted-backslash-crlf-ends-file"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Docs\\\r\n", "/srv/Docs", id="unquoted-absolute-backslash-crlf-ends-file"
+        ),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Docs\\\nXDG_DESKTOP_DIR=$HOME/Desktop\n",
+            "~/Docs",
+            id="unquoted-backslash-newline-keeps-next-entry",
+        ),
+    ],
+)
+def test_user_dirs_read_like_xdg_user_dir(content: str, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(content, encoding="utf-8")
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize("blank", [pytest.param(" ", id="spaces"), pytest.param("\t", id="tabs")])
+def test_user_dirs_long_unquoted_blank_run_reads_in_linear_time(blank: str, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(f"XDG_DOCUMENTS_DIR=$HOME/Docs{blank * 40_000}x\n", encoding="utf-8")
+    started = time.perf_counter()
+    _ = Unix().user_documents_dir
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_MUSIC_DIR="$HOME/M\xfasica"\nXDG_DOCUMENTS_DIR="$HOME/Docs"\n', "~/Docs", id="other-entry"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Dok\xfament"\n', "~/Dok\udcfament", id="requested-entry"),
+    ],
+)
+def test_user_dirs_undecodable_bytes(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Docs\rArchive"\n', "~/Docs\rArchive", id="quoted-home"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="/srv/Docs\rArchive"\r\n', "/srv/Docs\rArchive", id="quoted-absolute"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r\n", "~/Docs", id="crlf-terminator"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r", "~/Docs", id="crlf-file-without-final-newline"),
+    ],
+)
+def test_user_dirs_carriage_return(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+def test_user_dirs_unreadable_file_uses_default(tmp_path: Path, user_dirs_file: Path) -> None:
+    # a directory stands in for an unreadable file because root ignores a chmod 000
+    user_dirs_file.mkdir()
+    assert Unix().user_documents_dir == f"{tmp_path}/Documents"
+
+
+@pytest.fixture
+def user_dirs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("XDG_DOCUMENTS_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (config := tmp_path / ".config").mkdir()
+    return config / "user-dirs.dirs"
+
+
+_APP_COMPONENTS: typing.Final[list[str]] = ["home", "home/base", "home/base/app", "home/base/app/1.0"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ignores POSIX mode bits")
+@pytest.mark.usefixtures("_umask")
+@pytest.mark.parametrize(
+    ("prop", "env_var"),
+    [
+        pytest.param("user_data_dir", "XDG_DATA_HOME", id="data"),
+        pytest.param("user_config_dir", "XDG_CONFIG_HOME", id="config"),
+        pytest.param("user_cache_dir", "XDG_CACHE_HOME", id="cache"),
+        pytest.param("user_state_dir", "XDG_STATE_HOME", id="state"),
+        pytest.param("user_runtime_dir", "XDG_RUNTIME_DIR", id="runtime"),
+        pytest.param("user_preference_dir", "XDG_CONFIG_HOME", id="preference"),
+    ],
+)
+def test_unix_user_dir_creates_missing_components_private(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, modes: Callable[[Path], dict[str, int]], prop: str, env_var: str
+) -> None:
+    monkeypatch.setenv(env_var, str(tmp_path / "home" / "base"))
+    getattr(Unix(appname="app", version="1.0", ensure_exists=True), prop)
+    assert modes(tmp_path) == dict.fromkeys(_APP_COMPONENTS, 0o700)
+        if self.ensure_exists:
+            Path(path).chmod(_RUNTIME_DIR_MODE)
+        return path
+
+
+def _get_user_dirs_folder(key: str) -> str | None:
+    # Return directory from user-dirs.dirs config file.
+    #
+    # ``xdg-user-dirs-update`` writes shell assignments, so match each line like ``xdg-user-dir`` does and keep the last
+    # valid assignment to ``key``.
+    #
+    # See https://freedesktop.org/wiki/Software/xdg-user-dirs/.
+    user_dirs_config_path = Path(xdg_dir("XDG_CONFIG_HOME") or expand_user("~/.config")) / "user-dirs.dirs"
+    folder = None
+    try:
+        # the file holds raw path bytes, and surrogateescape round-trips undecodable ones like os.fsdecode
+        # Split only at LF: a CR inside a quoted Unix path is a literal filename byte, not a line ending.
+        with user_dirs_config_path.open(
+            encoding=sys.getfilesystemencoding(), errors="surrogateescape", newline="\n"
+        ) as stream:
+            for line in stream:
+                if (entry := _USER_DIRS_LINE.match(line.removesuffix("\n").removesuffix("\r"))) and entry["key"] == key:
+                    folder = _resolve_user_dirs_value(entry, line_continuation=line.endswith("\n")) or folder
+    except OSError:  # a missing or unreadable file leaves the defaults in place
+        return None
+    return folder
+
+
+def _resolve_user_dirs_value(entry: re.Match[str], *, line_continuation: bool = False) -> str | None:
+    value = entry["bare"] if entry["quoted"] is None else entry["quoted"]
+    if line_continuation and entry["quoted"] is None and value.endswith("\\"):
+        # A backslash directly before LF/CRLF is a shell line continuation, which xdg-user-dir drops instead of
+        # keeping in the path; the same backslash at EOF stays literal (matched by ``\\Z`` in _USER_DIRS_LINE).
+        value = value.removesuffix("\\")
+    if value == "$HOME" or value.startswith("$HOME/"):
+        # A home of / would give "//Desktop", which pathlib keeps as a distinct root.
+        prefix, value = expand_user("~").rstrip("/"), value.removeprefix("$HOME")
+    elif value.startswith("/"):
+        prefix = ""
+    else:
+        return None
+    # xdg-user-dirs-update backslash-escapes $, `, " and \ inside the quotes, and outside them the shell drops the
+    # backslash before any character.
+    value = (_VALUE_PATTERN if entry["quoted"] is not None else _BARE_VALUE_PATTERN).sub(r"\1", value)
+    return f"{prefix}{value}" or "/"
+
+
+def _temp_runtime_fallback() -> str:
+    # A temporary directory of / would give "//runtime-<uid>", which pathlib keeps as a distinct root.
+    return posixpath.join(gettempdir(), f"runtime-{geteuid()}")
+
+
+class Unix(XDGMixin, _UnixDefaults):
+    """On Unix/Linux, we follow the `XDG Basedir Spec <https://specifications.freedesktop.org/basedir/latest/>`_.
+
+    The spec allows overriding directories with environment variables. The examples shown are the default values,

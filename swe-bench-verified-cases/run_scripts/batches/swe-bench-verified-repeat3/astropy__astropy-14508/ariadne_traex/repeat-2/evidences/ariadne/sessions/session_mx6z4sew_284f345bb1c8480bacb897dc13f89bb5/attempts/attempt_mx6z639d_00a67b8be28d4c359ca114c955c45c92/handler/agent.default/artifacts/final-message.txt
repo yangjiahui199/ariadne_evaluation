@@ -1,0 +1,53 @@
+## 完成总结
+
+### 根因
+`astropy/io/fits/card.py` 的 `_format_float()` 原先无条件使用 `f"{value:.16G}"`。对 `0.009125`，16 位有效数字格式化会得到 `0.009124999999999999`（20 字符），使 HIERARCH 卡片总长 88 字符，触发 `VerifyWarning: Card is too long, comment will be truncated.` 并截断注释。
+
+### 复现（修复前）
+```
+'HIERARCH ESO IFM CL RADIUS = 0.009124999999999999 / [m] radius arround actuator '
+warnings: ['Card is too long, comment will be truncated.']
+```
+
+### 源码修复
+`astropy/io/fits/card.py:1300` 的 `_format_float()`：
+
+- 优先使用 `str(value)`（Python 的最短往返表示），仅当其长度超过 FITS 值字段的 20 字符时，才回退到原有的 `f"{value:.16G}"` 逻辑（随后仍按原逻辑截断），因此既有长数值（如 `-4.6737463674763E+32`）的输出保持不变。
+- 对 `str()` 结果做大写化，保证 FITS 要求的 `E` 指数（避免产生 `1e-20.0` 之类的非法写法）；`nan/inf` 也保持原有的 `NAN.0`/`INF.0` 行为。
+- 保留原有小数点补全、指数两位补齐与 20 字符截断逻辑，未改动其他功能。
+
+```diff
+-    value_str = f"{value:.16G}"
++    # Prefer the shortest representation that round-trips to the same value,
++    # so that values like 0.009125 are not unnecessarily expanded to
++    # 0.009124999999999999 (which can force comments to be truncated).
++    value_str = str(value)
++    if len(value_str) > 20:
++        # If the shortest representation does not fit in the 20 characters
++        # available for a FITS value, fall back to a fixed precision
++        # representation (which is truncated below if still too long).
++        value_str = f"{value:.16G}"
++    else:
++        # str() may use a lowercase exponent, but FITS requires an uppercase
++        # 'E'.  This also uppercases nan/inf, as the fallback format does.
++        value_str = value_str.upper()
+```
+
+### 验证结果
+- 问题场景（含从 header 读取后重建 Card）：
+  - `str(card)` = `'HIERARCH ESO IFM CL RADIUS = 0.009125 / [m] radius arround actuator to avoid    '`
+  - 含 `0.009125`、注释完整、**无任何警告**，重建结果与原卡完全一致。
+- `.swe-bench/run-tests`：**174 passed**（test_header.py 全部通过）。
+- 额外运行整个 `astropy/io/fits/tests`：**985 passed, 25 skipped, 5 xfailed, 1 failed**。唯一失败 `test_fitstime.py::TestFitsTime::test_time_to_fits_loc[Table]` 由本地 leap-second 数据过期（`IERSStaleWarning: leap-second file is expired`）引起；已用 `git stash` 在未修改的 base 上复跑，同样失败，确认与本次改动无关。
+- 随机 1000+ 浮点值验证：`_format_float` 输出均 ≤20 字符；短表示值可精确往返，超长值维持原有回退行为。
+
+### 改动证据
+```
+$ git status --short
+ M astropy/io/fits/card.py
+$ git diff --stat
+ astropy/io/fits/card.py | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+```
+
+改动仅保留在 `astropy/io/fits/card.py` 工作区中，未修改测试、未联网、未 push。

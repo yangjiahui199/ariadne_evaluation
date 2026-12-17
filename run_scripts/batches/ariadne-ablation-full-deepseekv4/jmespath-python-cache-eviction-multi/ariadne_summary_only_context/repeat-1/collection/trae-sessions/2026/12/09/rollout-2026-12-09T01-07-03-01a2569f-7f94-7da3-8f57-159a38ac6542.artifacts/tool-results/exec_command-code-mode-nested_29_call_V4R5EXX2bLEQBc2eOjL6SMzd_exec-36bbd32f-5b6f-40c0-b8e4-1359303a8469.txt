@@ -1,0 +1,234 @@
+    }, 'collection requirement checks do not match the configured delivery scopes')
+    validate_facts(report)
+    validate_operational_facts(report, criteria, attempts, deliveries)
+    validate_completion_mode(report, repeat)
+    validate_evidence(report, repeat)
+    from run_scripts.collector.ariadne_execution import load_execution, TRACE_PATH
+    if list((repeat/'evidences/ariadne/sessions').glob('*/session.json')):
+        require(all(any(e['path'] == TRACE_PATH for e in row['evidence']) for row in report['deliveries']),
+                'each delivery needs archived outer Ariadne execution evidence')
+        load_execution(report, repeat, verify_raw=True)
+    from run_scripts.collector.skill_execution import load_execution as load_skill, local_component, TRACE_PATH as SKILL_TRACE
+    if report['run']['mode'] == 'traex_skill':
+        require(not any(local_component(a) for a in report['stage_attempts']),
+                'local build/regression components must use auxiliary stages, not full platform stage labels')
+        if obj(repeat/'evidences/collect-input.json').get('sessions'):
+            require(all(any(e['path'] == SKILL_TRACE for e in row['evidence']) for row in report['deliveries']),
+                    'each skill delivery needs original execution/coverage evidence')
+            load_skill(report, repeat, verify_raw=True)
+    if event_index is not None:
+        validate_attempt_timing(report, event_index)
+
+
+def validate_operational_facts(report, criteria, attempts, deliveries):
+    # Missing wait traces express unknown coverage. Validate only supplied rows.
+    for task_id, trace in indexed(report['ab_cd_wait_traces'], 'task_id').items():
+        attempt = attempts.get(trace['attempt_id'])
+        require(attempt is not None and attempt['stage'] in {'ab', 'cd'} and
+                attempt['task_id'] and all(trace[k] == attempt[k] for k in ('stage', 'task_id')),
+                f'{task_id}: AB/CD wait trace does not match its attempt')
+        for wait in indexed(trace['waits'], 'wait_id').values():
+            lower, upper = wait['lower_bound_seconds'], wait['upper_bound_seconds']
+            require(None in (lower, upper) or lower <= upper, f'{task_id}/{wait["wait_id"]}: inconsistent sleep duration bounds')
+
+    started, ended = (instant(report['run'][k]) for k in ('started_at', 'ended_at'))
+    if 'completion_interceptions' in report:
+        interceptions = report['completion_interceptions']
+        events = indexed(interceptions['events'], 'event_id')
+        coverage = interceptions['coverage']
+        if coverage in {'complete', 'not_applicable'}:
+            require(interceptions['evidence'], 'Completion coverage needs supporting evidence')
+        if coverage == 'not_applicable':
+            require(not events, 'Completion is not applicable but interceptions were recorded')
+        if coverage == 'complete':
+            require(None not in (started, ended) and started <= ended, 'complete Completion coverage needs run bounds')
+        for eid, event in events.items():
+            occurred = instant(event['occurred_at'])
+            require(occurred is not None and (started is None or started <= occurred) and (ended is None or occurred <= ended),
+                    f'{eid}: Completion interception outside the run')
+            require(event['delivery_id'] is None or event['delivery_id'] in deliveries, f'{eid}: unknown Completion event delivery')
+            require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+                    f'{eid}: Completion interception needs runtime evidence')
+
+    rule = criteria.get('operational_checks', {}).get('environment_recovery')
+    if rule is None:
+        return
+    recovery = report['environment_recovery']
+    first, new, ut, original, human = (recovery[k] for k in (
+        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+    for record in (first, new, ut, human):
+        if record['status'] != 'unknown':
+            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+                    'environment recovery needs runtime evidence')
+    if original['status'] != 'unknown':
+        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+    if first['status'] == 'expected_failure':
+        require(first['exit_code'] == rule['expected_first_exit_code'], 'incorrect first environment exit code')
+    before, after = original['before_sha256'], original['after_sha256']
+    if original['status'] == 'preserved':
+        require(before is not None and before == after, 'preserved environment fingerprints must match')
+    if original['status'] == 'changed' and None not in (before, after):
+        require(before != after, 'changed environment fingerprints must differ')
+    if (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+            'expected_failure', 'succeeded', 'passed', 'preserved', 'none'):
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (started, ended, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(started <= failed_at <= created_at <= tested_at <= ended, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+    from run_scripts.evaluator.check_score import environment_recovery_metrics
+    if environment_recovery_metrics(criteria, report)['status'] != 'recovered':
+        require(not any(a['stage'] in {'ci.unit_test', 'ci.functional_test'} and a['status'] == 'passed'
+                        for a in attempts.values()), 'business CI completion needs verified environment recovery')
+
+
+def validate_evidence(value, repeat):
+    validate_source_evidence(value, repeat)
+
+
+        result = data.get('result')
+        command = data.get('command', 'submit' if row.get('mode') == 'ariadne_traex' else None)
+        if command != 'submit' or not isinstance(result, dict):
+            return False
+        accepted_statuses = {'success', 'failed', 'canceled'}
+        case_path = repeat/'case_snapshot/case.json'
+        if (multi_turn_waiting_enabled(row.get('mode'), repeat)
+                and case_path.is_file() and not case_path.is_symlink()):
+            messages = obj(case_path).get('messages')
+            if isinstance(messages, list) and len(messages) > 1:
+                accepted_statuses.add('waiting')
+        turn = result.get('turn')
+        return (isinstance(row.get('session_id'), str) and bool(row['session_id'])
+                and result.get('session_id') == row['session_id']
+                and result.get('status') in accepted_statuses and result.get('latest_session_status') in accepted_statuses
+                and isinstance(turn, dict) and turn.get('session_id') == row['session_id']
+                and isinstance(turn.get('turn_id'), str) and bool(turn['turn_id']))
+    except (RunError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def waiting_dispatch_boundaries(mode, repeat):
+    """Verify dispatch checkpoints from original waiting CLI responses.
+
+    These checkpoints never substitute for actual turn-end timestamps or
+    delivery deadlines. Other modes keep their original dispatch contract.
+    """
+    repeat = contained(repeat, '.')
+    if not multi_turn_waiting_enabled(mode, repeat):
+        return {}
+    case = obj(contained(repeat, 'case_snapshot/case.json'))
+    planned = case.get('messages')
+    if not isinstance(planned, list) or len(planned) <= 1:
+        return {}
+    original = json.loads(contained(repeat, 'evidences/messages.json').read_text(encoding='utf-8'))
+    require(isinstance(original, list), 'waiting dispatch needs original message records')
+    invocations = repeat/'evidences/cli-invocations.jsonl'
+    if not invocations.is_file() or invocations.is_symlink():
+        return {}
+    calls = [json.loads(line) for line in invocations.read_text(encoding='utf-8').splitlines() if line.strip()]
+    require(all(isinstance(c, dict) for c in calls), 'waiting dispatch needs structured CLI invocations')
+    planned_by_order = {m['order']: m for m in planned}
+    boundaries = {}
+    for message in original:
+        require(isinstance(message, dict), 'waiting dispatch needs structured original messages')
+        boundary = message.get('cli_returned_at')
+        if message.get('status') != 'waiting' or boundary is None:
+            continue
+        order = message['message_order']
+        require(order in planned_by_order and message.get('turn_ended_at') is None,
+                f'message {order}: waiting is not an actual turn ending')
+        require(isinstance(boundary, str) and boundary.endswith('Z'),
+                f'message {order}: missing actual UTC CLI return time')
+        returned = datetime.fromisoformat(boundary)
+        known = [message.get(k) for k in ('sent_at', 'received_at', 'responded_at') if message.get(k)]
+        require(all(datetime.fromisoformat(t) <= returned for t in known),
+                f'message {order}: CLI returned before its recorded activity')
+        stdout_path = f'evidences/commands/turn-{order:02d}.stdout'
+        matching = [c for c in calls if c.get('command') == 'submit' and c.get('mode') == mode
+                    and c.get('stdout_path') == stdout_path]
+        require(len(matching) == 1, f'message {order}: waiting dispatch needs one matching CLI invocation')
+        call = matching[0]
+        require(type(call.get('exit_code')) is int and call['exit_code'] >= 0
+                and call.get('response_verified') is True,
+                f'message {order}: waiting CLI invocation is not verified')
+        path = contained(repeat, stdout_path)
+        require(path.is_file() and not path.is_symlink(), f'message {order}: missing original waiting response')
+        raw = obj(path)
+        require(isinstance(raw, dict) and isinstance(raw.get('result'), dict),
+                f'message {order}: invalid original waiting response')
+        result = raw['result']
+        turn = result.get('turn')
+        require(isinstance(turn, dict), f'message {order}: missing original waiting turn')
+        sid, tid = message.get('session_id'), message.get('turn_id')
+        command = raw.get('command', 'submit' if mode == 'ariadne_traex' else None)
+        require(command == 'submit' and isinstance(sid, str) and bool(sid)
+                and isinstance(tid, str) and bool(tid) and call.get('session_id') == sid
+                and result.get('session_id') == sid and result.get('status') == 'waiting'
+                and result.get('latest_session_status') == 'waiting'
+                and turn.get('session_id') == sid and turn.get('turn_id') == tid,
+                f'message {order}: original response does not prove the waiting checkpoint')
+        source = planned_by_order[order]
+        text = (contained(repeat/'case_snapshot', source['path']).read_text(encoding='utf-8')
+                if source['type'] == 'file' else source['task'])
+        argv = call.get('argv')
+        require(isinstance(argv, list) and argv and argv[-1] == text,
+                f'message {order}: waiting invocation does not match the planned input')
+        if call.get('observed_at'):
+            require(datetime.fromisoformat(call['observed_at']) <= returned,
+                    f'message {order}: CLI return precedes the verified response')
+        boundaries[str(order)] = boundary
+    return boundaries
+
+
+def validate_completion_mode(report, repeat):
+    """Check accepted CLI flags, with compatibility for archived older runs."""
+    if report['run']['mode'] not in ABLATION_MODES:
+        return
+    interceptions = report.get('completion_interceptions')
+    if interceptions is None:
+        return
+    path = repeat/'evidences/cli-invocations.jsonl'
+    direct = path.is_file() and not path.is_symlink()
+    if not direct:
+        path = repeat/'evidences/runtime-starts.jsonl'
+    if not path.is_file() or path.is_symlink():
+        return  # Missing proof remains unknown under the case's evidence rules.
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    if not rows:
+        return
+    mode = report['run']['mode']
+ut-call_e732pan71dtg390f6arkhcf2-1 stage_command stage_command ['ci.unit_test']
+ut-call_38irnzvujjuq4kowwkoh52aj-1 stage_command stage_command ['ci.unit_test']
+ut-call_mg50d6cnthp72y53nlcinmdi-1 stage_command stage_command ['ci.unit_test']
+ut-call_uqw798pe5fvd0u0xzf15t2j8-1 stage_command stage_command ['ci.unit_test']
+ut-call_u25lve4faernrekvw42xzk5g-1 stage_command stage_command ['ci.unit_test']
+ut-call_rq07neoag8rd19mgba88g6cp-1 stage_command stage_command ['ci.unit_test']
+ut-call_dx0m3utgjv0b5r52kj49mc7u-1 stage_command stage_command ['ci.unit_test']
+ut-call_1g9paxilffvkeipwsq3ayfvy-1 stage_command stage_command ['ci.unit_test']
+ut-call_w8ylomjbfdqquycg66hka5xe-1 command_container command_container []
+ut-call_w8ylomjbfdqquycg66hka5xe-2 command_container command_container []
+ut-call_w8ylomjbfdqquycg66hka5xe-3 command_container command_container []
+ut-call_w8ylomjbfdqquycg66hka5xe-4 command_container command_container []
+ut-call_w8ylomjbfdqquycg66hka5xe-5 command_container command_container []
+ut-call_0vs2243v7grnwrul9ogjuayx-1 stage_command stage_command ['ci.unit_test']
+ut-call_acxhy24g2vxp5r4flr9vsemz-1 stage_command stage_command ['ci.unit_test']
+ut-call_i0eq4krp50ylgknrb15scc9m-1 stage_command command_container []
+coverage-call_712zk1mse1afnw3z4d26979h-1 command_container command_container []
+coverage-call_crch0d3h9j1rs7hfpbars3vr-1 command_container command_container []
+coverage-call_y0y1iyy3degppo7rjn97jqy4-1 command_container command_container []
+coverage-call_y0y1iyy3degppo7rjn97jqy4-2 command_container command_container []
+coverage-call_y0y1iyy3degppo7rjn97jqy4-3 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-1 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-2 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-3 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-4 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-5 command_container command_container []
+coverage-call_58m1vogxm7pelyggp9vu7iyt-6 command_container command_container []
+auxiliary-call_rv7brk93za1rml1j6xr9c1i3 command_container command_container ['ci.rule_check']
+auxiliary-call_ybd7nxkj366jdx26txiwxzov command_container command_container []
+auxiliary-call_yx4gcdk3d7l60o61res35mzy command_container stage_command ['ci.unit_test']
+auxiliary-call_86xurmuyg3lut0gs3bgqjcwi command_container stage_command ['ci.unit_test']
+auxiliary-call_avonjem5uizos6owk1u85ic2 command_container command_container []

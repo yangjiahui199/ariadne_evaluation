@@ -1,0 +1,1 @@
+The 5-minute sleep was auto-backgrounded by the harness. I'll wait for it to complete and then continue polling the compile task (which is scheduled to finish around 20:23:29Z). I'll resume once the background sleep exits.

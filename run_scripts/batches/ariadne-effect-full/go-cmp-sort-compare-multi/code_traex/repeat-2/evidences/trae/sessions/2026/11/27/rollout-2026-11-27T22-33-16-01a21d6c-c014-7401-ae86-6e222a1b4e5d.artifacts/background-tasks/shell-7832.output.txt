@@ -1,0 +1,138 @@
+=== dev-sim snapshot reference ===
+# 本地文件快照
+
+`dev_sim snapshot <path>...` 从 0.2.2 起用于给实际的本地文件集合计算一个确定性的 SHA-256 `snapshot_id`。不需要 Git 或提交，不创建任务，不写入文件或缓存。已经安装的旧版 CLI 如果不支持该命令，先按 setup 文档升级到 0.2.2 或以上，再检查 `dev_sim snapshot --help`，不要用分支名冒充内容快照。
+
+```bash
+dev_sim snapshot src package.json package-lock.json --project-root "$PROJECT_ROOT" --json
+dev_sim snapshot tests --project-root "$PROJECT_ROOT" --manifest --json
+dev_sim snapshot . --project-root "$PROJECT_ROOT" --exclude artifacts --exclude coverage --json
+```
+
+按实际项目指定存在的路径。支持多个文件、目录或混合输入，目录递归扫描。未传 `--project-root` 时以当前目录为根；输入和排除路径相对该根，`--exclude` 可重复，精确排除指定路径或子树。自动跳过 `.git` 和运行器内部目录，不会自动排除其他隐藏文件或测试。符号链接只哈希其目标文本，不跟随；如构建依赖链接目标中的文件，显式纳入目标的真实路径。不要在工作区正在修改时计算。
+
+- 默认 stdout 只有 ID；`--json` 返回 `version`、`algorithm`、`snapshot_id` 和 `entry_count`。
+- `--manifest` 额外返回按根相对路径排序的 `manifest`，每项含 `path`、`type`、`sha256`，可比较文件新增、删除、改名和内容变化。
+- 源码和测试需要分别判断复用时，用不同路径调用同一命令，不改变哈希算法。要保存输出时，使用扫描范围外或已排除的路径。
+- `compile create --ref` 可接收该 `snapshot_id`，用于绑定构建的输入版本。
+=== run.py (conclusion reading) ===
+#!/usr/bin/env python3
+"""Run the dev_flow main sequence with one TraeX process per node."""
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+FLOW = Path(__file__).resolve().parent
+ARTIFACTS = Path("artifacts/dev-flow")
+STAGES = {
+    "prepare": ("prepare", "installation.json"),
+    "requirement_plan": ("requirement-plans", "plan.json"),
+    "implement": ("implementations", "implementation.json"),
+    "ci_test": ("ci-tests", "ci.json"),
+    "ab_validate": ("experiments", "ab.json"),
+    "cd_release": ("releases", "release.json"),
+}
+OPTIONAL = {"ab_validate": "ab", "cd_release": "cd"}
+
+
+def read_object(path):
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return value
+
+
+def result_path(workspace, node):
+    return workspace / ARTIFACTS / STAGES[node][0] / "result.json"
+
+
+def passed_result(workspace, node):
+    path = result_path(workspace, node)
+    try:
+        result = read_object(path)
+        if result.get("conclusion") != "succeeded":
+            raise ValueError(f"{result.get('conclusion', 'missing conclusion')}: {result.get('reason', '')}")
+    except (OSError, ValueError) as exc:
+        raise TurnFailed(f"{node}: result.json has not passed: {path}: {exc}") from exc
+    return result
+
+
+def requested_stages(workspace):
+    result = passed_result(workspace, "requirement_plan")
+    requested = set()
+    for node, section in OPTIONAL.items():
+        flag = f"{section}_required"
+        value = result.get(flag)
+        if type(value) is not bool:
+            raise TurnFailed(f"requirement_plan: result.json must contain boolean {flag}")
+        if value:
+            requested.add(node)
+    return requested
+
+
+def check_prerequisites(node, workspace, requested):
+    for previous in STAGES:
+        if previous == node:
+            break
+        if previous not in OPTIONAL or previous in requested:
+            passed_result(workspace, previous)
+
+
+def make_prompt(node, workspace, task):
+    contract = FLOW / "contracts" / node
+    prompts = contract / "prompts"
+    stage_dir = ARTIFACTS / STAGES[node][0]
+    minimal = {"conclusion": "succeeded"}
+    if node == "requirement_plan":
+        minimal.update(ab_required=False, cd_required=False)
+    parts = [
+        f"""你是固定串行 dev_flow 的当前阶段执行者，只执行 dev_flow/{node}。不要运行其他 Node，也不要另做路由。
+项目根目录：{workspace}
+本阶段定义目录：{contract}
+
+【必须落盘：后续阶段的唯一执行门禁】
+固定结果文件：{result_path(workspace, node)}
+本阶段实际完成并核验通过后，必须把最小结果写入这个固定 result.json：
+{json.dumps(minimal, ensure_ascii=False)}
+只在最终回复里说“完成”、只写其他文件或只打印 JSON 都不算。没有写入固定文件，或 conclusion 不是 succeeded，后续阶段不会执行。
+运行器已把本轮结果置为 running；即使复用已有业务成果，也必须重新确认并写入当前结果，不能沿用旧的成功标记。
+失败或前置缺失时写相应 conclusion，可附 reason；正常 queued/running 继续等待，不能提前写 succeeded。
+最小结果格式见 {contract / 'output.schema.json'}。执行器只读取固定结果的 conclusion 和规划节点的 AB/CD 决定，不校验业务报告引用、gate.json、快照或完整业务字段。
+详细业务信息继续保存到 {stage_dir / STAGES[node][1]} 和本阶段记录目录，供后续 Agent 与评测复核；不要为了发布最小结果省略实际业务工作或原始证据。
+下文涉及 gate、工件、快照、报告和失效记录的要求由 Agent 执行并保存到业务产物，不是 result.json 的必填字段。
+参数或问题先自行查证；本阶段内处理可恢复失败。确实不能推进时落失败记录，不停下来询问用户。不要修改编排器、Node 定义或平台运行配置。""",
+        "本次用户任务（按原始文本或文件内容传入）：\n" + task,
+    ]
+    if node == "requirement_plan":
+        parts.append(
+            "【必填调度决定】在固定 requirement-plans/result.json 顶层写布尔 ab_required 和 cd_required。"
+            "上面的 false 仅是格式示例；必须按当前有效需求填写，要求执行就写 true，未要求或已撤销写 false。"
+            "缺少、字符串或数字都不能作为调度决定，后续阶段不会执行。"
+            "业务计划仍保存到 plan.json，但执行器不从 plan.json、TODO 或最终回复推断 AB/CD。"
+        )
+    resources = [prompts / "main.md", *sorted(p for p in prompts.glob("*.md") if p.name != "main.md")]
+    if node in ("implement", "ci_test", *OPTIONAL):
+        resources.append(FLOW / "shared/worktree_snapshot.md")
+    if node in ("ci_test", *OPTIONAL):
+        resources.append(FLOW / "shared/cli_tasks.md")
+    for path in resources:
+        parts.append(f"## {path.relative_to(FLOW)}\n\n{path.read_text(encoding='utf-8')}")
+    return "\n\n".join(parts) + "\n"
+
+
+class TurnFailed(RuntimeError):
+    """An executed TRAE turn reached a terminal result but did not pass."""
+
+
+def write_terminal(run_dir, status):
+    target = run_dir / 'turn-result.json'
+    temp = target.with_suffix('.tmp')
+    temp.write_text(json.dumps({'schema_version': 'code_flow.turn.v1', 'status': status,
+                                'ended_at': datetime.now(timezone.utc).isoformat()}) + '\n', encoding='utf-8')

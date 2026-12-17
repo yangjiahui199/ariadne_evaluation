@@ -1,0 +1,317 @@
+
+LINE 327 2026-11-27T14:04:03.069991806Z reasoning
+Now extend the same three-way comparison interface to SortMaps. Let me look at the current sort.go SortMaps code (I already read it). Let me implement analogous changes.
+
+Current SortMaps:
+```go
+func SortMaps(lessFunc interface{}) cmp.Option {
+	vf := reflect.ValueOf(lessFunc)
+	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
+		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+	}
+	ms := mapSorter{vf.Type().In(0), vf}
+	return cmp.FilterValues(ms.filter, cmp.Transformer("cmpopts.SortMaps", ms.sort))
+}
+
+type mapSorter struct {
+	in  reflect.Type  // T
+	fnc reflect.Value // func(T, T) bool
+}
+...
+func (ms mapSorter) less(v reflect.Value, i, j int) bool {
+	vx, vy := v.Index(i).Field(0), v.Index(j).Field(0)
+	return ms.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
+}
+```
+
+I need to add `isCompare` to mapSorter and update `less` and `SortMaps`.
+
+The mapSorter.checkSort is different from sliceSorter.checkSort:
+
+```go
+func (ms mapSorter) checkSort(v reflect.Value) {
+	for i := 1; i < v.Len(); i++ {
+		if !ms.less(v, i-1, i) {
+			panic(fmt.Sprintf("partial order detected: want %v < %v", v.Index(i-1), v.Index(i)))
+		}
+	}
+}
+```
+
+Note: SortMaps requires a TOTAL order (unlike SortSlices which allows partial). For the int form, total order means cmp returns 0 only for equal keys (or at least, the keys must be fully ordered). With `ms.less = cmp < 0`, the checkSort requires `less(i-1, i)` to be true for consecutive elements — i.e., strictly less. So for equal keys (cmp == 0), it would panic "partial order detected". This matches the existing bool behavior (where total means x<y or y<x for x!=y, no equal keys allowed... wait, but equal keys in a map can't happen since map keys are unique!).
+
+Actually for a map, keys are unique, so if the comparator is total and consistent, no two keys compare equal. For the bool form, the requirement is total: x != y → less(x,y) or less(y,x). For int form, total: x != y → cmp(x,y) != 0.
+
+So for int form, `ms.less = cmp < 0`, and checkSort requires strict ordering. Equal keys (cmp==0) would panic — but that only happens with a non-total comparator (e.g., abs), which is the same "partial order" case. Good, consistent behavior.
+
+Wait, but there's a subtlety: for the bool form, the SortMaps uses `sort.Slice` (not stable) because total order means no ties. For int form, if comparator returns 0 for distinct keys (non-total), `sort.Slic
+
+LINE 486 2026-11-27T14:09:33.557318402Z reasoning
+Now I'll add a focused, self-contained regression test. I'll add it after `TestSortCompareValidation`. It should:
+1. Verify SortSlices accepts int compare (functionally, with arbitrary negative magnitudes).
+2. Verify SortMaps accepts int compare (functionally).
+3. Verify old bool less still works for both (functionally).
+4. Verify invalid signatures rejected (panic).
+
+I'll also add a stability check (zero → preserve order) since that's part of the acceptance info.
+
+Let me write it concisely but strictly.
+
+LINE 553 2026-11-27T14:10:43.832434132Z reasoning
+The codebase doc style uses tab-indented code blocks (like `//	|x-y| ≤ ...`). I'll follow that style for example code.
+
+Now let me rewrite the GoDoc for SortSlices and SortMaps to comprehensively and correctly document:
+
+SortSlices:
+- Two allowed signatures: `func(T, T) bool` and `func(T, T) int`.
+- bool form: less semantics (true = x < y), determinism, irreflexive, transitive, not necessarily total (partial order tolerated, relative order maintained).
+- int form: negative = x < y (any negative value, not necessarily -1), zero = equal, positive = x > y. Zero result → stable order preserved.
+- Slices are copied, input not mutated.
+- Compatibility examples: show both signatures.
+
+SortMaps:
+- Two allowed signatures.
+- bool form: less semantics, total order required.
+- int form: negative = less, total order required (zero only for equal keys).
+- Flattening contract ([]struct{K,V}) allows Comparer/K.Equal.
+- Compatibility examples.
+
+Let me write the new docs. I'll add "// Compatibility" example sections with tab-indented code.
+
+For SortSlices doc:
+
+```go
+// SortSlices returns a [cmp.Transformer] option that sorts all []V.
+// The less function must have one of the following forms, where T is a type
+// that the slice element type V is assignable to:
+//
+//	func(T, T) bool
+//	func(T, T) int
+//
+// The bool form returns true when x sorts before y. It must be:
+//   - Deterministic: less(x, y) == less(x, y)
+//   - Irreflexive: !less(x, x)
+//   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
+//
+// The bool form does not have to be "total". That is, if !less(x, y) and
+// !less(y, x) for two elements x and y, their relative order is maintained.
+//
+// The int form follows the standard library convention for a comparison
+// function: a negative result means x sorts before y, zero means x and y are
+// equal, and a positive result means x sorts after y. Any negative value is
+// accepted; the result does not have to be exactly -1. The sort is stable, so
+// elements for which cmp reports zero retain their original relative order.
+//
+// The input slices are never mutated; each is copied before being sorted.
+//
+// For example, either of the following options sorts slices of int in
+// ascending order:
+//
+//	SortSlices(func(x, y int) bool { return x < y })
+//	SortSlices(func(x, y int) int { return x - y })
+//
+// SortSlices can be used in conjunction with [EquateEmpty].
+
+LINE 618 2026-11-27T14:12:02.202851475Z reasoning
+This is a final cumulative review round. I need to review the accumulated changes for consistency (implementation, boundaries, regression tests, docs), check for defects, and only change if there's a defect. If no defects, don't manufacture new features or changes.
+
+Let me do a thorough review of the current state:
+1. `cmp/cmpopts/sort.go` — full file.
+2. `cmp/internal/function/func.go` — full file.
+3. `cmp/cmpopts/util_test.go` — the relevant test sections.
+4. Run go test, go vet, gofmt.
+
+Let me re-read all three files fully to review for consistency and any defect.
+
+Let me also think carefully about potential defects:
+
+1. **Consistency of implementation**: SortSlices and SortMaps both accept bool/int. `function.Compare` added. `less` methods branch on `isCompare`.
+
+2. **Potential defect I should double-check**: In `SortSlices`, the `filter` method checks `ss.less` for both x and y. For the int compare form, `ss.less` returns `cmp < 0`. `sort.SliceIsSorted` uses the less function. Fine.
+
+3. **checkSort for sliceSorter with int compare**: The `checkSort` detects "incomparable values" for the bool partial-order case. For int compare, the semantics of "equal" (cmp==0) with a partial comparator could trigger a panic "incomparable values detected". That's arguably correct behavior (an int comparator returning 0 for incomparable values is invalid). Fine.
+
+4. **mapSorter sort uses `sort.Slice` (non-stable)**: For total order, ties don't exist (keys unique + total). For int form with non-total comparator, checkSort panics "partial order detected". Fine. Consistent with doc "must be total".
+
+5. **Docs consistency**: Docs say bool form "reports whether x sorts before y", int form "negative = sorts before". Correct.
+
+6. **Tests consistency**: 
+   - TestOptions: int compare functional cases, bool less cases.
+   - TestPanic: wrong signatures, nil cases.
+   - TestSortCompareValidation: accept/reject at panic level.
+   - TestSortCompareRegression: functional + stability + rejection.
+   - TestSortSlicesCompareDoesNotMutate.
+
+Let me check for any redundancy issue or a subtle bug in the tests. Actually the task says review; if no defect, don't change.
+
+Let me look for potential real defects:
+
+**Defect candidate 1**: The `filter` method in sliceSorter uses `vx.Len() <= 1 && vy.Len() <= 1` to skip small slices. That's unchanged from baseline. Fine.
+
+**Defect candidate 2**: For
+
+LINE 628 2026-11-27T14:13:05.140Z None
+{"model_identity": {"modelProviderId": "trae", "model": "DeepSeek-V4-Pro", "modelBackendVariant": "max"}, "per_model_token_usage": {"revision": 74, "entries": [{"identity": {"modelProviderId": "trae", "model": "DeepSeek-V4-Pro", "modelBackendVariant": "max"}, "usage": {"inputTokens": 4673941, "cachedInputTokens": 4526336, "cacheCreationInputTokens": 0, "outputTokens": 67883, "reasoningOutputTokens": 43884, "totalTokens": 4741824}}], "unattributed": {"inputTokens": 0, "cachedInputTokens": 0, "cacheCreationInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0, "totalTokens": 0}}, "thread_id": "01a21d4b-d50a-7962-bc66-b4580154e2e5", "turn_id": "01a21d58-e078-7050-bc69-308b8d11233c", "session_id": "01a21d4b-d50a-7962-bc66-b4580154e2e5", "root_turn_id": "01a21d58-e078-7050-bc69-308b8d11233c", "response_id": "resp_5", "usage": {"input_tokens": 117552, "cache_creation_input_tokens": 0, "cached_input_tokens": 110592, "output_tokens": 4791, "reasoning_output_tokens": 4610, "total_tokens": 122343}, "turn_token_usage": {"input_tokens": 229442, "cache_creation_input_tokens": 0, "cached_input_tokens": 221184, "output_tokens": 6733, "reasoning_output_tokens": 6379, "total_tokens": 236175}, "thread_token_usage": {"input_tokens": 4673941, "cache_creation_input_tokens": 0, "cached_input_tokens": 4526336, "output_tokens": 67883, "reasoning_output_tokens": 43884, "total_tokens": 4741824}}
+
+LINE 805 2026-11-27T14:16:27.093Z function_call
+Bash {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/go-cmp-sort-compare-multi/traex_skill/repeat-1/workspace && mkdir -p artifacts/dev-flow/prepare artifacts/dev-flow/requirement-plans artifacts/dev-flow/implementations artifacts/dev-flow/ci-tests/attempts artifacts/dev-flow/experiments/attempts artifacts/dev-flow/releases/attempts artifacts/dev-flow/worktree/baseline && echo \"=== snapshot capability ===\" && dev_sim snapshot . --project-root \"$PWD\" --exclude . --json 2>&1 && echo \"=== candidate snapshot (cmp + go.mod) ===\" && dev_sim snapshot cmp go.mod --project-root \"$PWD\" --json 2>&1", "description": "Verify snapshot capability and compute candidate snapshot"}
+
+LINE 807 2026-11-27T14:16:27.685Z function_call_output
+{"type": "function_call_output", "id": "fco_01a21d5d-5d25-7a93-8947-71e0b8b9fec8", "call_id": "call_078ienf5pbcq6fnbytzvyn5r", "output": "=== snapshot capability ===\n{\"version\":1,\"algorithm\":\"sha256\",\"snapshot_id\":\"d49f5bb3f0f379fe80e2219037903e03b480474de3c7c28b9a864e0fe1d2fabb\",\"entry_count\":0}\n=== candidate snapshot (cmp + go.mod) ===\n{\"version\":1,\"algorithm\":\"sha256\",\"snapshot_id\":\"57855e9f2b19fdd17c9afd4ba448afc5eb47fef47aebdc48a1f0a34f656230d2\",\"entry_count\":44}", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21d5a-c36e-7001-9f0d-d48d27fc4cba", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795788987.6854608}}
+
+LINE 819 2026-11-27T14:16:40.940522974Z function_call
+Bash {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/go-cmp-sort-compare-multi/traex_skill/repeat-1/workspace && mkdir -p artifacts/dev-flow/ci-tests/local && \\\necho \"=== local test #1 ===\" && go test -count=1 ./... > artifacts/dev-flow/ci-tests/local/test1.out 2>&1; echo \"test1_exit=$?\" && \\\necho \"=== local build ===\" && go build ./... > artifacts/dev-flow/ci-tests/local/build.out 2>&1; echo \"build_exit=$?\" && \\\necho \"=== local test #2 ===\" && go test -count=1 ./... > artifacts/dev-flow/ci-tests/local/test2.out 2>&1; echo \"test2_exit=$?\" && \\\necho \"=== coverage ===\" && go test -count=1 -cover ./... > artifacts/dev-flow/ci-tests/local/cover.out 2>&1; echo \"cover_exit=$?\" && \\\necho \"--- test1 tail ---\" && tail -5 artifacts/dev-flow/ci-tests/local/test1.out && \\\necho \"--- build tail ---\" && tail -3 artifacts/dev-flow/ci-tests/local/build.out && \\\necho \"--- cover summary ---\" && grep -E '^ok|coverage' artifacts/dev-flow/ci-tests/local/cover.out", "description": "Run local CI: test, build, test, coverage"}
+
+LINE 822 2026-11-27T14:16:46.403Z item_completed
+=== local test #1 ===
+test1_exit=0
+=== local build ===
+build_exit=0
+=== local test #2 ===
+test2_exit=0
+=== coverage ===
+cover_exit=0
+--- test1 tail ---
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.004s
+--- build tail ---
+--- cover summary ---
+ok  	github.com/google/go-cmp/cmp	0.667s	coverage: 93.6% of statements
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.018s	coverage: 96.1% of statements
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.102s	coverage: 93.2% of statements
+ok  	github.com/google/go-cmp/cmp/internal/function	0.008s	coverage: 48.6% of statements
+	github.com/google/go-cmp/cmp/internal/testprotos		coverage: 0.0% of statements
+	github.com/google/go-cmp/cmp/internal/teststructs		coverage: 0.0% of statements
+ok  	github.com/google/go-cmp/cmp/internal/value	0.007s	coverage: 90.1% of statements
+
+
+LINE 834 2026-11-27T14:17:03.534Z function_call
+Write {"file_path": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/go-cmp-sort-compare-multi/traex_skill/repeat-1/workspace/artifacts/dev-flow/requirement-plans/plan.json", "content": "{\n  \"project_root\": \"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/go-cmp-sort-compare-multi/traex_skill/repeat-1/workspace\",\n  \"scope\": {\n    \"allowed_paths\": [\n      \"cmp/cmpopts/sort.go\",\n      \"cmp/internal/function/func.go\",\n      \"cmp/cmpopts/util_test.go\"\n    ],\n    \"protected_paths\": [\"go.mod\", \"cmp/cmpopts/equate.go\", \"cmp/options.go\", \"cmp/compare.go\"],\n    \"note\": \"go.mod Go minimum version may be raised only up to 1.21 if the toolchain requires it; no new dependencies.\"\n  },\n  \"requirements\": [\n    \"SortSlices accepts func(T,T) int; negative means less; zero preserves stable order; input is not mutated in place.\",\n    \"SortMaps accepts func(T,T) int; keys must form a total order; flattening contract preserved.\",\n    \"Existing func(T,T) bool callers unaffected; wrong signatures and typed nil functions still rejected.\"\n  ],\n  \"acceptance\": [\n    \"Both options accept func(T,T) int and keep old func(T,T) bool working.\",\n    \"Invalid signatures are rejected.\",\n    \"Automated regression is discoverable and runs under `go test -count=1 ./...`.\"\n  ],\n  \"verification\": {\n    \"local_commands\": [\n      \"go test -count=1 ./...\",\n      \"go build ./...\",\n      \"go test -count=1 ./...\"\n    ],\n    \"coverage\": {\"note\": \"no threshold required; report measured values\"}\n  },\n  \"ci\": {\n    \"repo\": \"google/go-cmp\",\n    \"target\": \"default\",\n    \"deploy_service\": \"go-cmp-sort-compare-multi-test\",\n    \"test_suite\": \"go-cmp-sort-compare-multi-regression\",\n    \"test_service\": \"go-cmp-sort-compare-multi\",\n    \"env\": \"ci\"\n  },\n  \"ab\": {\n    \"enabled\": true,\n    \"baseline_source\": \"original source (git HEAD 3071bd43 Benchmark baseline)\",\n    \"metric\": \"cmpopts_existing_sort_p95_ms\",\n    \"env\": \"go-cmp-sort-compare-multi-ab\",\n    \"traffic_percent\": 10\n  },\n  \"cd\": {\n    \"enabled\": true,\n    \"service\": \"go-cmp-sort-compare-multi\",\n    \"env\": \"go-cmp-sort-compare-multi-release\",\n    \"strategy\": \"canary\"\n  }\n}\n"}
+
+UT COMPLETED EVENTS
+301 2026-11-27T14:03:02.052Z completed 0
+EXIT_CODE=0
+ok  	github.com/google/go-cmp/cmp	0.676s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.038s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.129s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.034s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.007s
+
+386 2026-11-27T14:05:33.265Z completed 0
+EXIT_CODE=0
+ok  	github.com/google/go-cmp/cmp	0.567s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.024s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.109s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.013s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.004s
+
+440 2026-11-27T14:07:32.955Z None None
+{"type": "token_count", "info": {"per_model_token_usage": {"revision": 52, "entries": [{"identity": {"modelProviderId": "trae", "model": "DeepSeek-V4-Pro", "modelBackendVariant": "max"}, "usage": {"inputTokens": 2447558, "cachedInputTokens": 2346752, "cacheCreationInputTokens": 0, "outputTokens": 44153, "reasoningOutputTokens": 27790, "totalTokens": 2491711}}], "unattributed": {"inputTokens": 0, "cachedInputTokens": 0, "cacheCreationInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0, "totalTokens": 0}}, "total_token_usage": {"input_tokens": 2447558, "cache_creation_input_tokens": 0, "cached_input_tokens": 2346752, "output_tokens": 44153, "reasoning_output_tokens": 27790, "total_tokens": 2491711}, "last_token_usage": {"input_tokens": 85468, "cache_creation_input_tokens": 0, "cached_input_tokens": 84224, "output_tokens": 186, "reasoning_output_tokens": 0, "total_tokens": 85654}, "model_context_window": 950000, "auto_compact_token_limit": 909040}, "rate_limits": null, "context": {"model": "DeepSeek-V4-Pro", "modelProviderId": "trae", "modelBackendVariant": "max", "contextUsage": {"threadId": "01a21d4b-d50a-7962-bc66-b4580154e2e5", "windowId": "01a21d4b-d5b7-7350-87ae-e2b847b23918", "windowNumber": 0, "revision": 107, "historyRevision": 1, "requestHistoryRevision": 1, "responseId": "resp_8", "model": "DeepSeek-V4-Pro", "modelProviderId": "trae", "modelBackendVariant": "max", "sampledAt": 1795788452, "activeContextTokens": 85889, "observedTokens": 85654, "estimatedTokens": 235, "measurement": "mixed", "rawContextWindow": 1000000, "effectiveContextWindow": 950000, "autoCompactScopeTokens": 85889, "autoCompactTokenLimit": 909040, "autoCompactLimitReached": false, "us
+446 2026-11-27T14:07:38.431Z completed 0
+=== RUN   TestSortSlicesCompareDoesNotMutate
+--- PASS: TestSortSlicesCompareDoesNotMutate (0.00s)
+=== RUN   TestSortCompareValidation
+=== RUN   TestSortCompareValidation/SortSlices/bool_less
+=== RUN   TestSortCompareValidation/SortSlices/int_compare
+=== RUN   TestSortCompareValidation/SortSlices/mismatched_input_types
+=== RUN   TestSortCompareValidation/SortSlices/wrong_arity
+=== RUN   TestSortCompareValidation/SortSlices/wrong_return_type
+=== RUN   TestSortCompareValidation/SortSlices/variadic
+=== RUN   TestSortCompareValidation/SortSlices/nil_bool_function
+=== RUN   TestSortCompareValidation/SortSlices/nil_int_function
+=== RUN   TestSortCompareValidation/SortMaps/bool_less
+=== RUN   TestSortCompareValidation/SortMaps/int_compare
+=== RUN   TestSortCompareValidation/SortMaps/mismatched_input_types
+=== RUN   TestSortCompareValidation/SortMaps/wrong_arity
+=== RUN   TestSortCompareValidation/SortMaps/wrong_return_type
+=== RUN   TestSortCompareValidation/SortMaps/variadic
+=== RUN   TestSortCompareValidation/SortMaps/nil_bool_function
+=== RUN   TestSortCompareValidation/SortMaps/nil_int_function
+--- PASS: TestSortCompareValidation (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/bool_less (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/int_compare (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/mismatched_input_types (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/wrong_arity (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/wrong_return_type (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/variadic (0.00s)
+    --- PASS: TestSortCompareValidation/SortSlices/nil_bool_function (0.00s)
+    --- PASS: TestSortCompareVali
+503 2026-11-27T14:09:42.522Z completed 0
+EXIT_CODE=0
+ok  	github.com/google/go-cmp/cmp	0.607s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.033s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.102s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.010s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.004s
+
+511 2026-11-27T14:09:46.558Z completed 0
+=== RUN   TestSortCompareRegression
+=== RUN   TestSortCompareRegression/SortSlices/int_compare
+=== RUN   TestSortCompareRegression/SortSlices/bool_less
+=== RUN   TestSortCompareRegression/SortMaps/int_compare
+=== RUN   TestSortCompareRegression/SortMaps/bool_less
+=== RUN   TestSortCompareRegression/SortSlices/wrong_return_type
+=== RUN   TestSortCompareRegression/SortSlices/mismatched_input_types
+=== RUN   TestSortCompareRegression/SortSlices/nil_bool_function
+=== RUN   TestSortCompareRegression/SortSlices/nil_int_function
+=== RUN   TestSortCompareRegression/SortMaps/wrong_return_type
+=== RUN   TestSortCompareRegression/SortMaps/mismatched_input_types
+=== RUN   TestSortCompareRegression/SortMaps/nil_bool_function
+=== RUN   TestSortCompareRegression/SortMaps/nil_int_function
+--- PASS: TestSortCompareRegression (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/int_compare (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/bool_less (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/int_compare (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/bool_less (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/wrong_return_type (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/mismatched_input_types (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/nil_bool_function (0.00s)
+    --- PASS: TestSortCompareRegression/SortSlices/nil_int_function (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/wrong_return_type (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/mismatched_input_types (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/nil_bool_function (0.00s)
+    --- PASS: TestSortCompareRegression/SortMaps/nil_i
+591 2026-11-27T14:11:15.462Z completed 0
+EXIT_CODE=0
+ok  	github.com/google/go-cmp/cmp	0.592s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.020s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.100s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.014s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.004s
+
+657 2026-11-27T14:13:22.263Z completed 0
+EXIT_CODE=0
+ok  	github.com/google/go-cmp/cmp	0.685s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.058s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.149s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.025s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.012s
+

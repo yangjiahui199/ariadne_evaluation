@@ -1,0 +1,103 @@
+# requirement_plan 复核累计交付 — 本地 review 与 UT 记录
+
+轮次: 复核累计交付（review + UT，无新功能/新改动）
+时间: 2026-11-28T15:49:00Z
+
+## 一、本地 review 结论（无缺陷，未制造新改动）
+
+对当前候选的 `simplejson.dumps Decimal serialization` 累计改动逐项核对，实现 / 边界 /
+回归 / 说明一致，未发现缺陷，本轮未做任何代码或文档改动。
+
+### 变更范围核对（git diff）
+仅 5 个文件被修改，均落在计划允许范围 C1 内：
+- CHANGES.txt（新增 Unreleased 变更条目）
+- index.rst（use_decimal 编码参数说明 + 兼容 doctest 例子）
+- simplejson/_speedups.c（C 编码器 Decimal 分支）
+- simplejson/encoder.py（纯 Python 编码器 Decimal 分支）
+- simplejson/tests/test_decimal.py（自动化回归）
+
+未触碰 setup.py / pyproject.toml / .github/ / _speedups_scan.h（受保护路径），未改依赖（C2）。
+
+### 行为一致性核对（实现 vs 边界 vs 说明 vs 回归）
+
+1. 有限 Decimal 精度/尾零保持（R1/AC1/AC10）:
+   - 纯 Python `decimalstr`：非 is_nan()/is_infinite() 时 `return _str(o)`（str(o)），不先转 float。
+   - C `encoder_encode_decimal`：非有限判定后 `return PyObject_Str(obj)`。
+   - 实测 `0.00`→`0.00`、`1.10`→`1.10`、`10.00`→`10.00`、`1234567890.1234567890`→原样，与 AC1/AC10 一致。
+
+2. 非有限值（R2/AC2/AC3/AC4）:
+   - is_nan() 为真（NaN/sNaN/-sNaN）→ 统一 `NaN`（纯 Python 固定 'NaN'；C 用 JSON_NaN 常量）。
+   - is_infinite() 为真：is_signed() 为真 → `-Infinity`，否则 `Infinity`（纯 Python 三元；C 用 JSON_NegInfinity/JSON_Infinity）。
+   - ignore_nan=True → `null`（纯 Python 'null'；C `_encoded_const(Py_None)`，与 float 路径一致）。
+   - 默认 allow_nan=False → ValueError（纯 Python 消息 "Out of range decimal values are not JSON compliant: <repr>"；C 消息 "Out of range decimal values are not JSON compliant"；消息不对称与既有 float 路径（floatstr / encoder_encode_float）的既有不对称完全同构，非本轮引入缺陷，测试仅 assertRaises(ValueError) 不校验消息）。
+   - 判定顺序/优先级与 floatstr/encoder_encode_float 一致：ignore_nan 优先于 allow_nan。
+
+3. 非有限键（R3/AC6）:
+   - 纯 Python `_stringify_key` 的 Decimal 分支改为 `_decimalstr(key)`；C `encoder_stringify_key` 的 Decimal 分支改为 `encoder_encode_decimal(s, key)`，与 float 键分支（`encoder_encode_float` / `_floatstr`）对齐。
+   - 键路径实测 `{Decimal('NaN'):1}` allow_nan=True → `{"NaN":1}`；ignore_nan=True → `{"null":1}`；默认抛 ValueError，与 float 键一致。
+
+4. 嵌套值（R2）:
+   - 纯 Python 四处值分支（_iterencode_list L564、_iterencode_dict L696、_iterencode 顶层 L772、_stringify_key L624）均已替换为 `_decimalstr`；C 两处（encoder_stringify_key L1066 键、encoder_listencode_obj L3161 值）均已替换为 `encoder_encode_decimal`，list/dict 嵌套值经同一分支覆盖。
+   - 实测 `[Decimal('NaN')]`→`[NaN]`、`[Decimal('sNaN')]`→`[NaN]`、`{'x': Decimal('Infinity')}`→`{"x": Infinity}`、`[NaN,sNaN,Infinity]` ignore_nan→`[null,null,null]`。
+
+5. C 路径可用性与扩展保留（R4/AC8）:
+   - `encoder_encode_decimal` 有前置声明（L429-433 区域），`encoder_stringify_key`（定义在函数之前）可安全调用。
+   - 实测 wiring：`simplejson.encoder.c_make_encoder is make_encoder` 且 `simplejson.scanner.c_make_scanner is make_scanner` 成立；未禁用 C 编码器、未强制回退。
+
+6. 普通 float 无漂移（R5/AC9）:
+   - `encoder.floatstr`（encoder.py）与 `encoder_encode_float`（_speedups.c）均未被修改（git diff 无触及），既有 test_float.py 全量通过。
+
+7. 回归可发现（R6/AC11）:
+   - test_decimal.py 新增 7 个标准 TestCase 方法（allow_nan/default_raises/ignore_nan/key/nested/finite_precision），无 skipTest/skipUnless 跳过既有用例、不联网、不放松既有断言。
+   - `python3 -m unittest discover -s simplejson/tests` 实际发现并运行（226 tests，其中 test_decimal 12 tests 全通过）。
+
+8. 说明与实现一致（R7/AC12）:
+   - CHANGES.txt Unreleased 条目写清有限精度无变化 + NaN/sNaN/±Infinity 在 allow_nan/ignore_nan 下的行为。
+   - index.rst use_decimal 说明补充边界与兼容 doctest 例子，DocFileSuite 校验通过。
+
+### 非阻塞观察（不构成缺陷，按本轮「无缺陷则不改动」未修改）
+- C `encoder_encode_decimal` 中 `PyObject_IsTrue(is_signed)` 未显式检查 <0（错误返回）。
+  `Decimal.is_signed()` 在非有限 Decimal 上不会失败，属理论不可达路径，与「本轮不制造改动」原则一致，未修改。
+- 纯 Python 与 C 的 ValueError 消息文案长度不对称（有无 repr 后缀），与既有 float 路径
+  完全同构（基线既有行为），测试仅校验异常类型，不构成缺陷。
+
+## 二、命令 / 退出码 / 结果
+
+### 主命令（任务指定）
+```
+python3 -m unittest discover -s simplejson/tests
+```
+- 退出码: 0
+- 结果: Ran 226 tests in 0.503s → OK (skipped=30)
+
+### 双后端 + doctest 全量（_cibw_runner：C 套件 + NoExtensionTestSuite + doctest，含 index.rst）
+```
+python3 -m simplejson.tests._cibw_runner .
+```
+- 退出码: 0
+- 结果: Ran 458 tests in 1.152s → OK (skipped=71)
+
+### 纯 Python 后端 test_decimal（进程内 _toggle_speedups(False)）
+- 退出码: 0
+- 结果: Ran 12 tests → OK（test_decimal 全部 12 用例通过，纯 Python 回退路径）
+
+### 扩展可用性 wiring 检查
+```
+import simplejson, simplejson.encoder, simplejson.scanner
+from simplejson._speedups import make_encoder, make_scanner
+assert simplejson.encoder.c_make_encoder is make_encoder
+assert simplejson.scanner.c_make_scanner is make_scanner
+```
+- 退出码: 0
+- 结果: wiring OK（C 加速路径可用）
+
+### 构建环境准备（非 dev_sim 模拟编译）
+```
+python3 setup.py build_ext --inplace
+```
+- 退出码: 0（Python 3.11.2 / setuptools 65.0.0；产物 simplejson/_speedups.cpython-311-x86_64-linux-gnu.so，不提交）
+
+## 三、结论
+
+复核累计交付：改动、边界、回归与说明一致，未发现缺陷，未制造新功能或改动。
+五项门禁全部通过；AB/CD 均未要求（ab_required=false, cd_required=false）。

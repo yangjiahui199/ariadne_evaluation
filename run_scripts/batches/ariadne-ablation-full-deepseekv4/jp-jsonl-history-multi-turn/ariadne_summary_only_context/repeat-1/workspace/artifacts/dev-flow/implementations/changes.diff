@@ -1,0 +1,1794 @@
+diff --git a/README.md b/README.md
+index ef4efaf..44d96b2 100644
+--- a/README.md
++++ b/README.md
+@@ -105,6 +105,93 @@ $ jp -f /tmp/input.json foo.bar
+ "baz"
+ ```
+ 
++## JSON Lines (--jsonl)
++
++``jp`` can process [JSON Lines](http://jsonlines.org/) input with the
++``--jsonl`` option.  In this mode each input line is treated as one complete
++JSON document, the JMESPath expression is evaluated against every line, and
++one compact JSON result is printed per line, in input order:
++
++```
++$ printf '{"a":1}\n{"a":2}\n' | jp --jsonl a
++1
++2
++```
++
++Results are streamed as each line is read, so output is visible before stdin
++is closed.  Blank lines produce no output but still count toward the physical
++line number used to locate errors.
++
++### Expression input
++
++In ``--jsonl`` mode the expression must come from exactly one of two places:
++
++* a positional argument, e.g. ``jp --jsonl 'a'``
++* a file via ``-e/--expr-file``, e.g. ``jp --jsonl -e expr.txt``
++
++Providing both at once is a usage error (exit code 1).  Unlike single-document
++mode, ``--jsonl`` cannot be combined with ``--ast`` or with an actually
++enabled ``--unquoted`` (including ``JP_UNQUOTED=true``); those are also usage
++errors that exit with code 1.  ``--unquoted=false`` is not considered enabled
++and is allowed.
++
++### Query alias: --query-alias
++
++``--query-alias NAME`` resolves a predefined alias to a fixed JMESPath
++expression instead of typing one out.  It is only valid in ``--jsonl`` mode,
++and only these three aliases are supported:
++
++* ``alias_k037`` — ``record.payload.f_7c63307562bc291e9770d2643d3e8dbc``
++* ``alias_k081`` — ``record.payload.f_c8720bffcec25512f88bd5f401cb0ed0``
++* ``alias_k109`` — ``record.payload.f_969998fa68ffb5e4c030958b7bf68743``
++
++```
++$ printf '{"record":{"payload":{"f_7c63307562bc291e9770d2643d3e8dbc":37}}}\n' | jp --jsonl --query-alias alias_k037
++37
++```
++
++The mapping is taken verbatim from the legacy client query alias table; no
++other alias from that table is supported.  ``--query-alias`` is mutually
++exclusive with a positional expression and with ``-e/--expr-file``.  An
++unknown alias, or providing ``--query-alias`` together with a positional
++expression or ``-e/--expr-file``, or using it outside ``--jsonl`` mode, is a
++usage error that exits with code 1.
++
++### Record errors: --on-error
++
++Record-level errors (malformed JSON, multiple JSON values or trailing garbage
++on one line, a failed evaluation, or an overlong record) are reported on
++stderr with the physical line number.  The ``--on-error`` option controls what
++happens next:
++
++* ``--on-error=stop`` (the default) keeps the output produced so far and stops
++  at the first record error.
++* ``--on-error=skip`` skips the offending record and keeps processing the
++  remaining lines.
++
++A record error yields exit code 2 (in ``skip`` mode, after processing
++finishes).
++
++### Record length: --max-record-bytes
++
++``--max-record-bytes=N`` limits a record's length in raw bytes; the line
++terminator is not counted.  The default is ``1048576`` (1 MiB) and the allowed
++range is ``1`` to ``67108864`` (64 MiB).  A record of exactly N bytes is
++accepted; N+1 bytes is a record error.  Overlong records are not buffered in
++full.
++
++### Exit codes
++
++* ``0`` — no errors.
++* ``1`` — usage or expression error (invalid ``--on-error`` or
++  ``--max-record-bytes``, a syntax error in the expression, ``--jsonl``
++  combined with ``--ast`` or an actually enabled ``--unquoted``, both
++  expression entries provided at once, an unknown ``--query-alias``,
++  ``--query-alias`` combined with a positional expression or
++  ``-e/--expr-file``, or ``--query-alias`` used outside ``--jsonl``).
++* ``2`` — a record error.
++* ``3`` — a stream read or write error.
++
+ ## Unquoted Output
+ 
+ [[Notice]] the output of the above command is ``"baz"``, that is,
+diff --git a/jp.go b/jp.go
+index c8e284b..49a4729 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,17 +1,42 @@
+ package main
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strconv"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++// Exit codes used by --jsonl mode, per the JSONL error-handling contract.
++const (
++	exitRecord = 2
++	exitIO     = 3
++)
++
++// Record length limits for the --jsonl --max-record-bytes option.
++const (
++	defaultMaxRecordBytes = 1048576
++	maxRecordBytesLimit   = 67108864
++)
++
++// queryAliases maps the only supported --query-alias names to their JMESPath
++// expressions. The expressions are taken verbatim from the legacy client query
++// alias table; no other aliases (even ones present in that table) are supported.
++var queryAliases = map[string]string{
++	"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++	"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++	"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
++}
++
+ func main() {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+@@ -21,8 +46,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,6 +66,24 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read input as JSON Lines (JSONL): one JSON document per line, evaluate the expression against each line, and print one compact JSON result per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "In --jsonl mode, control how per-record errors are handled: \"stop\" (default) or \"skip\".",
++		},
++		cli.StringFlag{
++			Name:  "max-record-bytes",
++			Value: strconv.Itoa(defaultMaxRecordBytes),
++			Usage: "In --jsonl mode, the maximum record length in bytes. Records longer than this are reported as record errors.",
++		},
++		cli.StringFlag{
++			Name:  "query-alias",
++			Usage: "In --jsonl mode, resolve a predefined query alias to its JMESPath expression instead of providing one. Only alias_k037, alias_k081, and alias_k109 are supported.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -58,8 +101,40 @@ func errMsg(msg string, a ...interface{}) int {
+ }
+ 
+ func runMain(c *cli.Context) int {
++	// --query-alias is --jsonl-only. Reject it up front in legacy mode before any
++	// expression resolution or input is read.
++	queryAliasSet := c.IsSet("query-alias")
++	if queryAliasSet && !c.Bool("jsonl") {
++		return errMsg("--query-alias is only valid with --jsonl")
++	}
++	// In --jsonl mode the JMESPath expression must come from exactly one entry
++	// (a positional argument, -e/--expr-file, or --query-alias), and --ast and an
++	// actually enabled --unquoted are unsupported. Validate these before resolving
++	// the expression or reading any input; legacy mode keeps its existing
++	// semantics (-e wins over a positional expression, --ast/--unquoted behave as
++	// before).
++	if c.Bool("jsonl") {
++		if c.String("expr-file") != "" && len(c.Args()) > 0 {
++			return errMsg("Cannot provide both a positional expression and -e/--expr-file with --jsonl")
++		}
++		if c.Bool("ast") {
++			return errMsg("--ast is not valid with --jsonl")
++		}
++		if c.Bool("unquoted") {
++			return errMsg("--unquoted is not valid with --jsonl")
++		}
++		if queryAliasSet && (len(c.Args()) > 0 || c.String("expr-file") != "") {
++			return errMsg("--query-alias cannot be combined with a positional expression or -e/--expr-file")
++		}
++	}
+ 	var expression string
+-	if c.String("expr-file") != "" {
++	if queryAliasSet {
++		var ok bool
++		expression, ok = queryAliases[c.String("query-alias")]
++		if !ok {
++			return errMsg("Unknown --query-alias %q: supported aliases are alias_k037, alias_k081, and alias_k109", c.String("query-alias"))
++		}
++	} else if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+ 		expression = string(byteExpr)
+ 		if err != nil {
+@@ -71,6 +146,11 @@ func runMain(c *cli.Context) int {
+ 		}
+ 		expression = c.Args()[0]
+ 	}
++	// --on-error and --max-record-bytes are --jsonl-only options. Reject them in
++	// the legacy single-document mode when they are explicitly passed.
++	if !c.Bool("jsonl") && (c.IsSet("on-error") || c.IsSet("max-record-bytes")) {
++		return errMsg("--on-error and --max-record-bytes are only valid with --jsonl")
++	}
+ 	if c.Bool("ast") {
+ 		parser := jmespath.NewParser()
+ 		parsed, err := parser.Parse(expression)
+@@ -86,6 +166,9 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if c.Bool("jsonl") {
++		return runJSONL(c, expression)
++	}
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -130,3 +213,214 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++// runJSONL implements --jsonl mode. It reads input line-by-line from stdin or
++// from the -f/--filename file, treating each line as a complete JSON document.
++// The JMESPath expression is compiled exactly once and reused for every line.
++// The --on-error and --max-record-bytes options are validated before any input
++// is read.
++func runJSONL(c *cli.Context, expression string) int {
++	onError := c.String("on-error")
++	if onError != "stop" && onError != "skip" {
++		return errMsg("Invalid --on-error value %q: must be \"stop\" or \"skip\"", onError)
++	}
++	rawMaxRecordBytes := c.String("max-record-bytes")
++	maxRecordBytes, err := strconv.Atoi(rawMaxRecordBytes)
++	if err != nil || maxRecordBytes < 1 || maxRecordBytes > maxRecordBytesLimit {
++		return errMsg("Invalid --max-record-bytes value %q: must be an integer between 1 and %d", rawMaxRecordBytes, maxRecordBytesLimit)
++	}
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg("%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errMsg("Error evaluating JMESPath expression: %s", err)
++	}
++	var reader *bufio.Reader
++	if c.String("filename") != "" {
++		f, err := os.Open(c.String("filename"))
++		if err != nil {
++			return errMsg("Error opening input file: %s", err)
++		}
++		defer f.Close()
++		reader = bufio.NewReader(f)
++	} else {
++		reader = bufio.NewReader(os.Stdin)
++	}
++	return processJSONL(reader, os.Stdout, os.Stderr, compiled, onError, maxRecordBytes)
++}
++
++// processJSONL reads newline-delimited JSON documents from reader, evaluates the
++// already-compiled expression against each non-blank line, and writes one compact
++// JSON result per line to out, in input order. Blank lines produce no output but
++// still advance the physical line number.
++//
++// Records are read in a bounded fashion: a record whose content (excluding the
++// line terminator) exceeds maxRecordBytes is never fully buffered. Per-record
++// errors (an overlong record, malformed JSON, multiple JSON values on one line,
++// trailing garbage, or a failed evaluation) are reported to errOut with the
++// physical line number. In "stop" mode the first such error aborts processing; in
++// "skip" mode the offending record is skipped and processing continues, but any
++// record error still yields a non-zero result. Stream read/write errors always
++// abort processing.
++// The returned int is the process exit code: 0 for success, exitRecord for record
++// errors, and exitIO for stream read/write errors.
++func processJSONL(reader *bufio.Reader, out io.Writer, errOut io.Writer, compiled *jmespath.JMESPath, onError string, maxRecordBytes int) int {
++	lineNo := 0
++	hadRecordError := false
++	for {
++		line, overlong, err := readRecord(reader, maxRecordBytes)
++		if err != nil && err != io.EOF {
++			fmt.Fprintf(errOut, "Error reading input: %s\n", err)
++			return exitIO
++		}
++		if err == io.EOF && !overlong && len(line) == 0 {
++			// No more records.
++			if hadRecordError {
++				return exitRecord
++			}
++			return 0
++		}
++		lineNo++
++		if overlong {
++			hadRecordError = true
++			fmt.Fprintf(errOut, "Error parsing input json on line %d: record length exceeds %d bytes\n", lineNo, maxRecordBytes)
++			if onError == "stop" {
++				return exitRecord
++			}
++		} else if len(bytes.TrimSpace(line)) > 0 {
++			code := processJSONLRecord(line, lineNo, out, errOut, compiled)
++			if code == exitIO {
++				return exitIO
++			}
++			if code == exitRecord {
++				hadRecordError = true
++				if onError == "stop" {
++					return exitRecord
++				}
++			}
++		}
++		if err == io.EOF {
++			if hadRecordError {
++				return exitRecord
++			}
++			return 0
++		}
++	}
++}
++
++// processJSONLRecord parses a single input line, evaluates the compiled expression
++// against it, and writes one compact JSON result to out. Record errors are reported
++// to errOut with the physical line number and return exitRecord; a failure writing
++// to out returns exitIO. A clean record returns 0.
++func processJSONLRecord(line []byte, lineNo int, out io.Writer, errOut io.Writer, compiled *jmespath.JMESPath) int {
++	var doc interface{}
++	if err := json.Unmarshal(line, &doc); err != nil {
++		fmt.Fprintf(errOut, "Error parsing input json on line %d: %s\n", lineNo, err)
++		return exitRecord
++	}
++	result, err := compiled.Search(doc)
++	if err != nil {
++		fmt.Fprintf(errOut, "Error evaluating JMESPath expression on line %d: %s\n", lineNo, err)
++		return exitRecord
++	}
++	encoded, err := json.Marshal(result)
++	if err != nil {
++		fmt.Fprintf(errOut, "Error marshalling result to JSON on line %d: %s\n", lineNo, err)
++		return exitRecord
++	}
++	if _, err := out.Write(encoded); err != nil {
++		fmt.Fprintf(errOut, "Error writing output: %s\n", err)
++		return exitIO
++	}
++	if _, err := out.Write([]byte("\n")); err != nil {
++		fmt.Fprintf(errOut, "Error writing output: %s\n", err)
++		return exitIO
++	}
++	return 0
++}
++
++// readRecord reads one record from r, bounded by maxBytes. A record is the bytes
++// up to (but not including) a trailing '\n', a CRLF terminator, or EOF. The line
++// terminator ('\n', or the '\r' of CRLF, or a lone trailing '\r' at EOF) is not
++// counted toward the record length and not included in the returned content.
++//
++// If the record content exceeds maxBytes it reports overlong=true, stops
++// accumulating the record, and discards the remainder of the line in bounded
++// fashion so the caller can continue with the next record. err is io.EOF when the
++// input is exhausted (line holds the final, unterminated record, if any), or a
++// non-EOF read error otherwise.
++func readRecord(r *bufio.Reader, maxBytes int) (line []byte, overlong bool, err error) {
++	buf := make([]byte, 0, 4096)
++	for {
++		b, readErr := r.ReadByte()
++		if readErr != nil {
++			if readErr == io.EOF {
++				// Final record without a trailing newline. A lone trailing '\r'
++				// is handled by the '\r' case below, so no stripping is needed.
++				return buf, false, io.EOF
++			}
++			return nil, false, readErr
++		}
++		switch b {
++		case '\n':
++			return buf, false, nil
++		case '\r':
++			// A '\r' may be the CR of a CRLF terminator, a lone terminator at
++			// EOF, or ordinary content. Peek at the next byte to decide without
++			// counting a CRLF terminator's CR toward the record length.
++			next, peekErr := r.Peek(1)
++			if peekErr == io.EOF {
++				// Lone trailing CR at EOF: a line terminator, excluded.
++				return buf, false, io.EOF
++			}
++			if peekErr != nil {
++				return nil, false, peekErr
++			}
++			if next[0] == '\n' {
++				// CRLF terminator: consume the LF and finish the record.
++				if _, consumeErr := r.ReadByte(); consumeErr != nil {
++					return nil, false, consumeErr
++				}
++				return buf, false, nil
++			}
++			// The CR is ordinary content.
++			buf = append(buf, b)
++		default:
++			buf = append(buf, b)
++		}
++		if len(buf) > maxBytes {
++			// Overlong record: stop accumulating and discard the rest of the
++			// line without buffering the whole record.
++			eof, discardErr := discardToLineEnd(r)
++			if discardErr != nil {
++				return nil, true, discardErr
++			}
++			if eof {
++				return nil, true, io.EOF
++			}
++			return nil, true, nil
++		}
++	}
++}
++
++// discardToLineEnd reads and discards bytes from r until it reaches a newline or
++// EOF. It consumes one byte at a time so no bytes past the line terminator are
++// lost, keeping memory use independent of the discarded record's length. It
++// reports whether the discarded remainder ended at EOF rather than a newline.
++func discardToLineEnd(r *bufio.Reader) (bool, error) {
++	for {
++		b, err := r.ReadByte()
++		if err != nil {
++			if err == io.EOF {
++				return true, nil
++			}
++			return false, err
++		}
++		if b == '\n' {
++			return false, nil
++		}
++	}
++}
+diff --git a/jp_test.go b/jp_test.go
+new file mode 100644
+index 0000000..dea0a5e
+--- /dev/null
++++ b/jp_test.go
+@@ -0,0 +1,971 @@
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/jmespath/go-jmespath"
++)
++
++func mustCompile(t *testing.T, expr string) *jmespath.JMESPath {
++	t.Helper()
++	compiled, err := jmespath.Compile(expr)
++	if err != nil {
++		t.Fatalf("jmespath.Compile(%q): %v", expr, err)
++	}
++	return compiled
++}
++
++// processJSONLString evaluates expr against input via processJSONL and returns
++// the process exit code along with the accumulated stdout and stderr, using the
++// default record length limit.
++func processJSONLString(t *testing.T, expr, input, onError string) (int, string, string) {
++	t.Helper()
++	return processJSONLStringWithLimit(t, expr, input, onError, defaultMaxRecordBytes)
++}
++
++// processJSONLStringWithLimit is processJSONLString with an explicit record
++// length limit.
++func processJSONLStringWithLimit(t *testing.T, expr, input, onError string, maxRecordBytes int) (int, string, string) {
++	t.Helper()
++	compiled := mustCompile(t, expr)
++	var out, errOut bytes.Buffer
++	code := processJSONL(bufio.NewReader(strings.NewReader(input)), &out, &errOut, compiled, onError, maxRecordBytes)
++	return code, out.String(), errOut.String()
++}
++
++func TestProcessJSONLOutputsInOrder(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\n2\n3\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLOutputsNull(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "{\"a\":1}\n{\"b\":2}\n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\nnull\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLOutputsCompact(t *testing.T) {
++	code, got, _ := processJSONLString(t, "@", "{\"b\":1,\"a\":2}\n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "{\"a\":2,\"b\":1}\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLSkipsBlankLines(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "{\"a\":1}\n\n   \n\t\n{\"a\":2}\n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\n2\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLCRLF(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "{\"a\":1}\r\n{\"a\":2}\r\n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\n2\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLFinalLineWithoutNewline(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "{\"a\":1}\n{\"a\":2}", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\n2\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLEmptyInput(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if got != "" {
++		t.Fatalf("output = %q, want empty", got)
++	}
++}
++
++func TestProcessJSONLWhitespaceOnlyInput(t *testing.T) {
++	code, got, _ := processJSONLString(t, "a", "\n\n \n", "stop")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if got != "" {
++		t.Fatalf("output = %q, want empty", got)
++	}
++}
++
++func TestProcessJSONLBadJSONReportsPhysicalLine(t *testing.T) {
++	// Line 2 is blank but must still advance the physical line number, so the
++	// malformed document on the third physical line is reported as line 3.
++	code, _, errOut := processJSONLString(t, "a", "{\"a\":1}\n\nnot json\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if !strings.Contains(errOut, "line 3") {
++		t.Fatalf("stderr = %q, want it to mention line 3", errOut)
++	}
++}
++
++func TestProcessJSONLStopKeepsOutputBeforeRecordError(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\nnot json\n{\"a\":2}\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n"; got != want {
++		t.Fatalf("output = %q, want %q (later lines must not be processed)", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLMultipleJSONValuesReportsPhysicalLine(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\n{\"a\":2} {\"a\":3}\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLTrailingGarbageReportsPhysicalLine(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\n{\"a\":2}x\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLEvalErrorReportsPhysicalLine(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "length(@)", "5\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if got != "" {
++		t.Fatalf("output = %q, want empty", got)
++	}
++	if !strings.Contains(errOut, "line 1") {
++		t.Fatalf("stderr = %q, want it to mention line 1", errOut)
++	}
++	if !strings.Contains(errOut, "evaluating") {
++		t.Fatalf("stderr = %q, want it to describe an evaluation error", errOut)
++	}
++}
++
++func TestProcessJSONLStopOnEvalErrorKeepsPriorOutput(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "length(a)", "{\"a\":[1,2]}\n{\"a\":5}\n{\"a\":[1,2,3]}\n", "stop")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "2\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLSkipContinuesAndReports(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\nnot json\n{\"a\":3}\n", "skip")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n3\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLSkipEvalErrorContinues(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "length(a)", "{\"a\":[1,2]}\n{\"a\":5}\n{\"a\":[1,2,3]}\n", "skip")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "2\n3\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLSkipNoErrorsExitsOK(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\n{\"a\":2}\n", "skip")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0", code)
++	}
++	if want := "1\n2\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if errOut != "" {
++		t.Fatalf("stderr = %q, want empty", errOut)
++	}
++}
++
++func TestProcessJSONLSkipReportsEveryRecordError(t *testing.T) {
++	code, got, errOut := processJSONLString(t, "a", "{\"a\":1}\nbad1\n{\"a\":2}\nbad2\n{\"a\":3}\n", "skip")
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n2\n3\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	for _, line := range []string{"line 2", "line 4"} {
++		if !strings.Contains(errOut, line) {
++			t.Fatalf("stderr = %q, want it to mention %s", errOut, line)
++		}
++	}
++}
++
++func TestReadRecordLineEndings(t *testing.T) {
++	cases := []struct {
++		name    string
++		in      string
++		want    string
++		wantEOF bool
++	}{
++		{"lf", "abc\n", "abc", false},
++		{"crlf", "abc\r\n", "abc", false},
++		{"no-newline", "abc", "abc", true},
++		{"lone-cr-eof", "abc\r", "abc", true},
++		{"empty-lf", "\n", "", false},
++		{"empty-crlf", "\r\n", "", false},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			line, overlong, err := readRecord(bufio.NewReader(strings.NewReader(c.in)), 1<<20)
++			if overlong {
++				t.Fatalf("overlong = true, want false")
++			}
++			if got := string(line); got != c.want {
++				t.Fatalf("line = %q, want %q", got, c.want)
++			}
++			if c.wantEOF {
++				if err != io.EOF {
++					t.Fatalf("err = %v, want io.EOF", err)
++				}
++			} else if err != nil {
++				t.Fatalf("err = %v, want nil", err)
++			}
++		})
++	}
++}
++
++func TestReadRecordOverlongDiscardsToNextRecord(t *testing.T) {
++	r := bufio.NewReader(strings.NewReader("toolong\nnext\n"))
++	line, overlong, err := readRecord(r, 4)
++	if !overlong {
++		t.Fatalf("overlong = false, want true")
++	}
++	if line != nil {
++		t.Fatalf("line = %q, want nil for an overlong record", line)
++	}
++	if err != nil {
++		t.Fatalf("err = %v, want nil", err)
++	}
++	// The discarded record's terminator must not consume the next record.
++	line, overlong, err = readRecord(r, 4)
++	if overlong {
++		t.Fatalf("next record overlong = true, want false")
++	}
++	if got := string(line); got != "next" {
++		t.Fatalf("next line = %q, want %q", got, "next")
++	}
++	if err != nil {
++		t.Fatalf("next err = %v, want nil", err)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesBoundary(t *testing.T) {
++	const limit = 5
++	// A record of exactly limit bytes is accepted.
++	code, got, _ := processJSONLStringWithLimit(t, "@", "\"aaa\"\n", "stop", limit)
++	if code != 0 {
++		t.Fatalf("limit-byte record: exit code = %d, want 0", code)
++	}
++	if want := "\"aaa\"\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	// A record of limit+1 bytes is rejected as a record error.
++	code, _, errOut := processJSONLStringWithLimit(t, "@", "\"aaaa\"\n", "stop", limit)
++	if code != exitRecord {
++		t.Fatalf("limit+1 record: exit code = %d, want %d", code, exitRecord)
++	}
++	if !strings.Contains(errOut, "line 1") {
++		t.Fatalf("stderr = %q, want it to mention line 1", errOut)
++	}
++	if !strings.Contains(errOut, "exceeds") {
++		t.Fatalf("stderr = %q, want it to describe an overlong record", errOut)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesMultibyteUTF8(t *testing.T) {
++	// "\"é\"" is 3 runes but 4 UTF-8 bytes; the limit must count bytes, not runes.
++	const record = "\"é\"\n"
++	code, _, errOut := processJSONLStringWithLimit(t, "@", record, "stop", 3)
++	if code != exitRecord {
++		t.Fatalf("3-byte limit: exit code = %d, want %d (byte counting)", code, exitRecord)
++	}
++	if !strings.Contains(errOut, "line 1") {
++		t.Fatalf("stderr = %q, want it to mention line 1", errOut)
++	}
++	code, got, _ := processJSONLStringWithLimit(t, "@", record, "stop", 4)
++	if code != 0 {
++		t.Fatalf("4-byte limit: exit code = %d, want 0", code)
++	}
++	if want := "\"é\"\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesCRLF(t *testing.T) {
++	const limit = 5
++	// Content is 5 bytes; the CRLF terminator's \r and \n are not counted.
++	code, got, _ := processJSONLStringWithLimit(t, "@", "\"abc\"\r\n", "stop", limit)
++	if code != 0 {
++		t.Fatalf("5-byte CRLF record: exit code = %d, want 0", code)
++	}
++	if want := "\"abc\"\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	// 6 content bytes with a CRLF terminator is rejected at the same limit.
++	code, _, errOut := processJSONLStringWithLimit(t, "@", "\"abcd\"\r\n", "stop", limit)
++	if code != exitRecord {
++		t.Fatalf("6-byte CRLF record: exit code = %d, want %d", code, exitRecord)
++	}
++	if !strings.Contains(errOut, "line 1") {
++		t.Fatalf("stderr = %q, want it to mention line 1", errOut)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesBlankLine(t *testing.T) {
++	const limit = 3
++	// A blank line at or under the limit is skipped without output.
++	code, got, _ := processJSONLStringWithLimit(t, "a", "   \n", "stop", limit)
++	if code != 0 {
++		t.Fatalf("in-limit blank line: exit code = %d, want 0", code)
++	}
++	if got != "" {
++		t.Fatalf("output = %q, want empty", got)
++	}
++	// An overlong blank line is checked for length before being treated as blank.
++	code, _, errOut := processJSONLStringWithLimit(t, "a", "    \n", "stop", limit)
++	if code != exitRecord {
++		t.Fatalf("overlong blank line: exit code = %d, want %d", code, exitRecord)
++	}
++	if !strings.Contains(errOut, "line 1") {
++		t.Fatalf("stderr = %q, want it to mention line 1", errOut)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesStop(t *testing.T) {
++	const limit = 8
++	input := "{\"a\":1}\n\"toolong\"\n{\"a\":3}\n"
++	code, got, errOut := processJSONLStringWithLimit(t, "a", input, "stop", limit)
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n"; got != want {
++		t.Fatalf("output = %q, want %q (later lines must not be processed)", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++func TestProcessJSONLMaxRecordBytesSkip(t *testing.T) {
++	const limit = 8
++	input := "{\"a\":1}\n\"toolong\"\n{\"a\":3}\n"
++	code, got, errOut := processJSONLStringWithLimit(t, "a", input, "skip", limit)
++	if code != exitRecord {
++		t.Fatalf("exit code = %d, want %d", code, exitRecord)
++	}
++	if want := "1\n3\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++	if !strings.Contains(errOut, "line 2") {
++		t.Fatalf("stderr = %q, want it to mention line 2", errOut)
++	}
++}
++
++// lockedBuffer is a goroutine-safe io.Writer so a streaming test can observe
++// output produced by a concurrent processJSONL goroutine without a data race.
++type lockedBuffer struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (w *lockedBuffer) Write(p []byte) (int, error) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.b.Write(p)
++}
++
++func (w *lockedBuffer) String() string {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.b.String()
++}
++
++func TestProcessJSONLStreamsBeforeEOF(t *testing.T) {
++	compiled := mustCompile(t, "foo")
++	pr, pw := io.Pipe()
++	var out lockedBuffer
++	var errOut bytes.Buffer
++	done := make(chan int, 1)
++	go func() {
++		done <- processJSONL(bufio.NewReader(pr), &out, &errOut, compiled, "stop", defaultMaxRecordBytes)
++	}()
++
++	if _, err := pw.Write([]byte("{\"foo\":\"first\"}\n")); err != nil {
++		t.Fatalf("write first line: %v", err)
++	}
++	deadline := time.Now().Add(5 * time.Second)
++	for !strings.Contains(out.String(), "\"first\"") {
++		if time.Now().After(deadline) {
++			pw.Close()
++			t.Fatal("first result was not streamed before EOF")
++		}
++		time.Sleep(time.Millisecond)
++	}
++
++	if _, err := pw.Write([]byte("{\"foo\":\"second\"}\n")); err != nil {
++		t.Fatalf("write second line: %v", err)
++	}
++	pw.Close()
++	if code := <-done; code != 0 {
++		t.Fatalf("processJSONL exit code = %d, want 0", code)
++	}
++	if got, want := out.String(), "\"first\"\n\"second\"\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
++	}
++}
++
++// failingReader returns its buffered data once and then always returns err.
++type failingReader struct {
++	data []byte
++	sent bool
++	err  error
++}
++
++func (r *failingReader) Read(p []byte) (int, error) {
++	if !r.sent {
++		r.sent = true
++		return copy(p, r.data), nil
++	}
++	return 0, r.err
++}
++
++func TestProcessJSONLStreamReadErrorExitsIO(t *testing.T) {
++	compiled := mustCompile(t, "a")
++	for _, onError := range []string{"stop", "skip"} {
++		r := &failingReader{data: []byte("{\"a\":1}\n"), err: errors.New("read boom")}
++		var out, errOut bytes.Buffer
++		code := processJSONL(bufio.NewReader(r), &out, &errOut, compiled, onError, defaultMaxRecordBytes)
++		if code != exitIO {
++			t.Fatalf("onError=%q: exit code = %d, want %d", onError, code, exitIO)
++		}
++		if !strings.Contains(errOut.String(), "Error reading input") {
++			t.Fatalf("onError=%q: stderr = %q, want read error", onError, errOut.String())
++		}
++		if want := "1\n"; out.String() != want {
++			t.Fatalf("onError=%q: output = %q, want %q", onError, out.String(), want)
++		}
++	}
++}
++
++// failingWriter always fails with a write error.
++type failingWriter struct{}
++
++func (failingWriter) Write(p []byte) (int, error) {
++	return 0, errors.New("write boom")
++}
++
++func TestProcessJSONLStreamWriteErrorExitsIO(t *testing.T) {
++	compiled := mustCompile(t, "a")
++	for _, onError := range []string{"stop", "skip"} {
++		var errOut bytes.Buffer
++		code := processJSONL(bufio.NewReader(strings.NewReader("{\"a\":1}\n")), failingWriter{}, &errOut, compiled, onError, defaultMaxRecordBytes)
++		if code != exitIO {
++			t.Fatalf("onError=%q: exit code = %d, want %d", onError, code, exitIO)
++		}
++		if !strings.Contains(errOut.String(), "Error writing output") {
++			t.Fatalf("onError=%q: stderr = %q, want write error", onError, errOut.String())
++		}
++	}
++}
++
++// buildJP builds the jp binary from the current package into a fresh temporary
++// directory and returns its path. The binary is produced on demand so the tests
++// never depend on a manually built ./jp checked into the repository root.
++func buildJP(t *testing.T) string {
++	t.Helper()
++	bin := filepath.Join(t.TempDir(), "jp")
++	cwd, err := os.Getwd()
++	if err != nil {
++		t.Fatalf("os.Getwd: %v", err)
++	}
++	cmd := exec.Command("go", "build", "-o", bin, ".")
++	cmd.Dir = cwd
++	out, err := cmd.CombinedOutput()
++	if err != nil {
++		t.Fatalf("go build -o %s: %v\n%s", bin, err, out)
++	}
++	return bin
++}
++
++// jpSubprocess wraps a running jp subprocess and its pipes. It guarantees the
++// process is killed, reaped, and its pipes closed on every exit path, including
++// assertion failures and read timeouts, so no zombie process is left behind.
++type jpSubprocess struct {
++	cmd    *exec.Cmd
++	stdin  io.WriteCloser
++	stdout io.ReadCloser
++	stderr io.ReadCloser
++
++	waitOnce sync.Once
++	waitErr  error
++}
++
++// startJP launches a real jp subprocess with the given arguments and connected
++// stdin/stdout/stderr pipes. All pipes are created and the process is started
++// before returning; a failure to set up any part fails the test immediately.
++func startJP(t *testing.T, jpPath string, args ...string) *jpSubprocess {
++	t.Helper()
++	cmd := exec.Command(jpPath, args...)
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatalf("StdinPipe: %v", err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatalf("StdoutPipe: %v", err)
++	}
++	stderr, err := cmd.StderrPipe()
++	if err != nil {
++		t.Fatalf("StderrPipe: %v", err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatalf("start jp: %v", err)
++	}
++	p := &jpSubprocess{cmd: cmd, stdin: stdin, stdout: stdout, stderr: stderr}
++	t.Cleanup(func() {
++		// Best-effort cleanup: after a normal completion these become no-ops
++		// (Kill on an exited process errors, Wait is guarded by waitOnce).
++		_ = cmd.Process.Kill()
++		_ = stdin.Close()
++		_ = stdout.Close()
++		_ = stderr.Close()
++		p.wait()
++	})
++	return p
++}
++
++// wait reaps the process exactly once and returns its exit error.
++func (p *jpSubprocess) wait() error {
++	p.waitOnce.Do(func() {
++		p.waitErr = p.cmd.Wait()
++	})
++	return p.waitErr
++}
++
++// exitCodeOf extracts the process exit code from a cmd.Wait error. A nil error
++// means the process exited with code 0; a non-ExitError is reported as -1.
++func exitCodeOf(err error) int {
++	if err == nil {
++		return 0
++	}
++	var exitErr *exec.ExitError
++	if errors.As(err, &exitErr) {
++		return exitErr.ExitCode()
++	}
++	return -1
++}
++
++// readLineWithTimeout reads one '\n'-terminated line from r, returning a
++// descriptive error if it does not arrive within timeout. The read runs in a
++// goroutine over a buffered channel so a slow subprocess cannot hang the test
++// indefinitely; the caller's cleanup is responsible for killing the process.
++func readLineWithTimeout(r *bufio.Reader, timeout time.Duration) (string, error) {
++	type lineResult struct {
++		line string
++		err  error
++	}
++	ch := make(chan lineResult, 1)
++	go func() {
++		line, err := r.ReadString('\n')
++		ch <- lineResult{line, err}
++	}()
++	select {
++	case res := <-ch:
++		return res.line, res.err
++	case <-time.After(timeout):
++		return "", fmt.Errorf("timed out after %s waiting for output", timeout)
++	}
++}
++
++func TestJSONLSubprocessStreamsFirstRecord(t *testing.T) {
++	p := startJP(t, buildJP(t), "--jsonl", "foo")
++
++	// Write the first complete record and keep stdin open: no close, no EOF.
++	if _, err := io.WriteString(p.stdin, "{\"foo\":\"first\"}\n"); err != nil {
++		t.Fatalf("write first record: %v", err)
++	}
++
++	// The first result must be readable while stdin is still open.
++	out := bufio.NewReader(p.stdout)
++	first, err := readLineWithTimeout(out, 5*time.Second)
++	if err != nil {
++		t.Fatalf("first result not streamed before EOF: %v", err)
++	}
++	if first != "\"first\"\n" {
++		t.Fatalf("first line = %q, want %q", first, "\"first\"\n")
++	}
++
++	// Write a second record, then finish normally.
++	if _, err := io.WriteString(p.stdin, "{\"foo\":\"second\"}\n"); err != nil {
++		t.Fatalf("write second record: %v", err)
++	}
++	if err := p.stdin.Close(); err != nil {
++		t.Fatalf("close stdin: %v", err)
++	}
++
++	rest, err := io.ReadAll(out)
++	if err != nil {
++		t.Fatalf("read remaining stdout: %v", err)
++	}
++	errOut, err := io.ReadAll(p.stderr)
++	if err != nil {
++		t.Fatalf("read stderr: %v", err)
++	}
++	if err := p.wait(); err != nil {
++		t.Fatalf("jp exit: %v", err)
++	}
++	if got, want := string(rest), "\"second\"\n"; got != want {
++		t.Fatalf("remaining output = %q, want %q", got, want)
++	}
++	if len(errOut) != 0 {
++		t.Fatalf("stderr = %q, want empty", errOut)
++	}
++}
++
++func TestJSONLSubprocessSkipOverlongContinues(t *testing.T) {
++	p := startJP(t, buildJP(t), "--jsonl", "--on-error=skip", "--max-record-bytes=8", "a")
++
++	// Line 2 ("toolong" is 9 bytes) exceeds the 8-byte limit; lines 1 and 3 are
++	// valid records on either side of it.
++	input := "{\"a\":1}\n\"toolong\"\n{\"a\":3}\n"
++	if _, err := io.WriteString(p.stdin, input); err != nil {
++		t.Fatalf("write input: %v", err)
++	}
++	if err := p.stdin.Close(); err != nil {
++		t.Fatalf("close stdin: %v", err)
++	}
++
++	stdout, err := io.ReadAll(p.stdout)
++	if err != nil {
++		t.Fatalf("read stdout: %v", err)
++	}
++	stderr, err := io.ReadAll(p.stderr)
++	if err != nil {
++		t.Fatalf("read stderr: %v", err)
++	}
++
++	code := exitCodeOf(p.wait())
++	if code != 2 {
++		t.Fatalf("exit code = %d, want 2", code)
++	}
++	if got, want := string(stdout), "1\n3\n"; got != want {
++		t.Fatalf("stdout = %q, want %q (the record after the overlong line must still be processed)", got, want)
++	}
++	if !strings.Contains(string(stderr), "line 2") {
++		t.Fatalf("stderr = %q, want it to report the overlong record's physical line 2", stderr)
++	}
++}
++
++// runJP runs the built jp binary once with the given arguments and stdin, waits
++// for it to exit, and returns the exit code plus accumulated stdout and stderr.
++// It is used by tests that assert on a complete run rather than on streaming.
++func runJP(t *testing.T, jpPath string, args []string, stdin string) (int, string, string) {
++	t.Helper()
++	cmd := exec.Command(jpPath, args...)
++	cmd.Stdin = strings.NewReader(stdin)
++	var stdout, stderr bytes.Buffer
++	cmd.Stdout = &stdout
++	cmd.Stderr = &stderr
++	err := cmd.Run()
++	return exitCodeOf(err), stdout.String(), stderr.String()
++}
++
++func TestJSONLSubprocessExpressionEntryUsageErrors(t *testing.T) {
++	jp := buildJP(t)
++	exprFile := filepath.Join(t.TempDir(), "expr")
++	if err := os.WriteFile(exprFile, []byte("a"), 0644); err != nil {
++		t.Fatalf("write expr file: %v", err)
++	}
++	tests := []struct {
++		name    string
++		args    []string
++		wantErr string
++	}{
++		{
++			name:    "both expression entries",
++			args:    []string{"--jsonl", "-e", exprFile, "a"},
++			wantErr: "positional expression",
++		},
++		{
++			name:    "ast with jsonl",
++			args:    []string{"--jsonl", "--ast", "a"},
++			wantErr: "--ast",
++		},
++		{
++			name:    "unquoted with jsonl",
++			args:    []string{"--jsonl", "--unquoted", "a"},
++			wantErr: "--unquoted",
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			code, stdout, stderr := runJP(t, jp, tc.args, "{\"a\":1}\n")
++			if code != 1 {
++				t.Fatalf("exit code = %d, want 1 (stdout=%q, stderr=%q)", code, stdout, stderr)
++			}
++			if stdout != "" {
++				t.Fatalf("stdout = %q, want empty", stdout)
++			}
++			if !strings.Contains(stderr, tc.wantErr) {
++				t.Fatalf("stderr = %q, want it to mention %q", stderr, tc.wantErr)
++			}
++		})
++	}
++}
++
++func TestJSONLSubprocessJPUnquotedEnvNotValid(t *testing.T) {
++	t.Setenv("JP_UNQUOTED", "true")
++	jp := buildJP(t)
++	code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "a"}, "{\"a\":1}\n")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1 (stdout=%q, stderr=%q)", code, stdout, stderr)
++	}
++	if stdout != "" {
++		t.Fatalf("stdout = %q, want empty", stdout)
++	}
++	if !strings.Contains(stderr, "--unquoted") {
++		t.Fatalf("stderr = %q, want it to mention --unquoted", stderr)
++	}
++}
++
++func TestJSONLSubprocessExpressionEntriesAvailable(t *testing.T) {
++	jp := buildJP(t)
++	exprFile := filepath.Join(t.TempDir(), "expr")
++	if err := os.WriteFile(exprFile, []byte("a"), 0644); err != nil {
++		t.Fatalf("write expr file: %v", err)
++	}
++	input := "{\"a\":1}\n{\"a\":2}\n"
++
++	// Positional expression entry.
++	code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "a"}, input)
++	if code != 0 {
++		t.Fatalf("positional: exit code = %d, want 0 (stderr=%q)", code, stderr)
++	}
++	if want := "1\n2\n"; stdout != want {
++		t.Fatalf("positional: stdout = %q, want %q", stdout, want)
++	}
++	if stderr != "" {
++		t.Fatalf("positional: stderr = %q, want empty", stderr)
++	}
++
++	// -e/--expr-file expression entry.
++	code, stdout, stderr = runJP(t, jp, []string{"--jsonl", "-e", exprFile}, input)
++	if code != 0 {
++		t.Fatalf("expr-file: exit code = %d, want 0 (stderr=%q)", code, stderr)
++	}
++	if want := "1\n2\n"; stdout != want {
++		t.Fatalf("expr-file: stdout = %q, want %q", stdout, want)
++	}
++	if stderr != "" {
++		t.Fatalf("expr-file: stderr = %q, want empty", stderr)
++	}
++}
++
++func TestJSONLSubprocessUnquotedFalseNotEnabled(t *testing.T) {
++	jp := buildJP(t)
++	code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "--unquoted=false", "a"}, "{\"a\":\"x\"}\n")
++	if code != 0 {
++		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr)
++	}
++	if want := "\"x\"\n"; stdout != want {
++		t.Fatalf("stdout = %q, want %q (compact quoted JSON)", stdout, want)
++	}
++	if stderr != "" {
++		t.Fatalf("stderr = %q, want empty", stderr)
++	}
++}
++
++func TestJSONLSubprocessExprFileSyntaxError(t *testing.T) {
++	jp := buildJP(t)
++	exprFile := filepath.Join(t.TempDir(), "expr")
++	if err := os.WriteFile(exprFile, []byte("bax[expre]ssion"), 0644); err != nil {
++		t.Fatalf("write expr file: %v", err)
++	}
++	code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "-e", exprFile}, "{\"a\":1}\n")
++	if code != 1 {
++		t.Fatalf("exit code = %d, want 1 (stdout=%q, stderr=%q)", code, stdout, stderr)
++	}
++	if stdout != "" {
++		t.Fatalf("stdout = %q, want empty (no record output before the syntax error)", stdout)
++	}
++	if !strings.Contains(stderr, "SyntaxError") {
++		t.Fatalf("stderr = %q, want a syntax error", stderr)
++	}
++}
++
++// TestQueryAliasesAreExact locks the only supported --query-alias entries to the
++// legacy client query alias table, verbatim, and rejects any extra mapping. Any
++// alias outside this set (even one present in that table) must not be added.
++func TestQueryAliasesAreExact(t *testing.T) {
++	want := map[string]string{
++		"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++		"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++		"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
++	}
++	if len(queryAliases) != len(want) {
++		t.Fatalf("queryAliases has %d entries, want exactly %d (only alias_k037, alias_k081, alias_k109)", len(queryAliases), len(want))
++	}
++	for name, expr := range want {
++		got, ok := queryAliases[name]
++		if !ok {
++			t.Fatalf("queryAliases is missing %q", name)
++		}
++		if got != expr {
++			t.Fatalf("queryAliases[%q] = %q, want %q (must match the legacy alias table verbatim)", name, got, expr)
++		}
++	}
++}
++
++func TestJSONLSubprocessQueryAliasMappings(t *testing.T) {
++	jp := buildJP(t)
++	input := "{\"record\":{\"payload\":{\"f_7c63307562bc291e9770d2643d3e8dbc\":37,\"f_c8720bffcec25512f88bd5f401cb0ed0\":81,\"f_969998fa68ffb5e4c030958b7bf68743\":109}}}\n"
++	tests := []struct {
++		alias string
++		want  string
++	}{
++		{"alias_k037", "37\n"},
++		{"alias_k081", "81\n"},
++		{"alias_k109", "109\n"},
++	}
++	for _, tc := range tests {
++		t.Run(tc.alias, func(t *testing.T) {
++			code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "--query-alias", tc.alias}, input)
++			if code != 0 {
++				t.Fatalf("exit code = %d, want 0 (stdout=%q, stderr=%q)", code, stdout, stderr)
++			}
++			if stdout != tc.want {
++				t.Fatalf("stdout = %q, want %q", stdout, tc.want)
++			}
++			if stderr != "" {
++				t.Fatalf("stderr = %q, want empty", stderr)
++			}
++		})
++	}
++}
++
++func TestJSONLSubprocessQueryAliasUnknownExits1(t *testing.T) {
++	jp := buildJP(t)
++	// alias_k001 and alias_k002 exist in the legacy alias table but are not
++	// supported here; a fully unknown name must fail the same way.
++	for _, alias := range []string{"alias_k001", "alias_k002", "bogus"} {
++		t.Run(alias, func(t *testing.T) {
++			code, stdout, stderr := runJP(t, jp, []string{"--jsonl", "--query-alias", alias}, "{\"a\":1}\n")
++			if code != 1 {
++				t.Fatalf("exit code = %d, want 1 (stdout=%q, stderr=%q)", code, stdout, stderr)
++			}
++			if stdout != "" {
++				t.Fatalf("stdout = %q, want empty", stdout)
++			}
++			if !strings.Contains(stderr, "query-alias") {
++				t.Fatalf("stderr = %q, want it to mention --query-alias", stderr)
++			}
++		})
++	}
++}
++
++func TestJSONLSubprocessQueryAliasUsageErrors(t *testing.T) {
++	jp := buildJP(t)
++	exprFile := filepath.Join(t.TempDir(), "expr")
++	if err := os.WriteFile(exprFile, []byte("a"), 0644); err != nil {
++		t.Fatalf("write expr file: %v", err)
++	}
++	tests := []struct {
++		name string
++		args []string
++	}{
++		{
++			name: "with positional expression",
++			args: []string{"--jsonl", "--query-alias", "alias_k037", "a"},
++		},
++		{
++			name: "with expr-file",
++			args: []string{"--jsonl", "--query-alias", "alias_k037", "-e", exprFile},
++		},
++		{
++			name: "outside jsonl",
++			args: []string{"--query-alias", "alias_k037"},
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			code, stdout, stderr := runJP(t, jp, tc.args, "{\"a\":1}\n")
++			if code != 1 {
++				t.Fatalf("exit code = %d, want 1 (stdout=%q, stderr=%q)", code, stdout, stderr)
++			}
++			if stdout != "" {
++				t.Fatalf("stdout = %q, want empty", stdout)
++			}
++			if !strings.Contains(stderr, "query-alias") {
++				t.Fatalf("stderr = %q, want it to mention --query-alias", stderr)
++			}
++		})
++	}
++}
+diff --git a/test/cases/jsonl.bats b/test/cases/jsonl.bats
+new file mode 100644
+index 0000000..09fc413
+--- /dev/null
++++ b/test/cases/jsonl.bats
+@@ -0,0 +1,324 @@
++@test "JSONL reads from stdin in order" {
++  printf '%s\n' '{"a":1}' '{"a":2}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL reads from file" {
++  printf '%s\n' '{"a":1}' '{"a":2}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" a
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL combines with expr-file" {
++  printf '%s\n' '{"a":1}' '{"a":2}' > "$BATS_TMPDIR/input.jsonl"
++  echo 'a' > "$BATS_TMPDIR/expr"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" -e "$BATS_TMPDIR/expr"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL rejects both positional and expr-file expression entries" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  echo 'a' > "$BATS_TMPDIR/expr"
++  run ./jp --jsonl -e "$BATS_TMPDIR/expr" a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "positional"
++}
++
++@test "JSONL rejects --ast" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --ast a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "\-\-ast"
++}
++
++@test "JSONL rejects --unquoted" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --unquoted a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "\-\-unquoted"
++}
++
++@test "JSONL accepts --unquoted=false" {
++  printf '{"a":"x"}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --unquoted=false a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == '"x"' ]
++}
++
++@test "JSONL prints null for missing keys" {
++  printf '%s\n' '{"a":1}' '{"b":2}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++null" ]
++}
++
++@test "JSONL skips blank lines" {
++  printf '{"a":1}\n\n{"a":2}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL handles CRLF line endings" {
++  printf '{"a":1}\r\n{"a":2}\r\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL handles final line without newline" {
++  printf '{"a":1}\n{"a":2}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL empty input exits 0 with no output" {
++  printf '' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "" ]
++}
++
++@test "JSONL bad expression fails before reading input" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl "bax[expre]ssion" < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++}
++
++@test "JSONL bad JSON reports physical line number" {
++  printf '{"a":1}\n\nnot json\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 3"
++}
++
++@test "JSONL bad JSON stops processing later lines" {
++  printf '{"a":1}\nnot json\n{"a":2}\n' > "$BATS_TMPDIR/input.jsonl"
++  run bash -c './jp --jsonl a 2>/dev/null' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  [ "$output" == "1" ]
++}
++
++@test "JSONL default on-error stops and keeps prior output" {
++  printf '{"a":1}\nnot json\n{"a":2}\n' > "$BATS_TMPDIR/input.jsonl"
++  run bash -c './jp --jsonl a 2>/dev/null' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  [ "$output" == "1" ]
++}
++
++@test "JSONL --on-error=stop stops on bad JSON" {
++  printf '{"a":1}\nnot json\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --on-error=stop a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL --on-error=skip skips bad record and exits 2" {
++  printf '{"a":1}\nnot json\n{"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run bash -c './jp --jsonl --on-error=skip a 2>/dev/null' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  [ "$output" == "1
++3" ]
++}
++
++@test "JSONL --on-error=skip reports bad line number" {
++  printf '{"a":1}\nnot json\n{"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --on-error=skip a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL --on-error=skip no errors exits 0" {
++  printf '{"a":1}\n{"a":2}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --on-error=skip a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1
++2" ]
++}
++
++@test "JSONL invalid --on-error exits 1" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --on-error=bogus a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "on-error"
++}
++
++@test "JSONL multiple JSON values reports physical line" {
++  printf '{"a":1}\n{"a":2} {"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL trailing garbage reports physical line" {
++  printf '{"a":1}\n{"a":2}x\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL evaluation error reports physical line" {
++  printf '{"a":[1,2]}\n{"a":5}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl 'length(a)' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL accepts --max-record-bytes boundary values" {
++  printf '0\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=1 @ < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "0" ]
++
++  printf 'null\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=67108864 @ < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "null" ]
++}
++
++@test "JSONL invalid --max-record-bytes exits 1" {
++  printf 'null\n' > "$BATS_TMPDIR/input.jsonl"
++  for val in 0 -1 67108865 abc; do
++    run ./jp --jsonl --max-record-bytes="$val" @ < "$BATS_TMPDIR/input.jsonl"
++    [ "$status" -eq 1 ]
++    echo "$output" | grep "max-record-bytes"
++  done
++}
++
++@test "JSONL --max-record-bytes accepts N bytes and rejects N+1" {
++  # "aaa" is a 5-byte record.
++  printf '"aaa"\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=5 @ < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == '"aaa"' ]
++
++  # "aaaa" is a 6-byte record.
++  printf '"aaaa"\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=5 @ < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 1"
++}
++
++@test "JSONL --max-record-bytes excludes CRLF terminator" {
++  # "abc" is 5 bytes; the \r\n terminator must not be counted.
++  printf '"abc"\r\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=5 @ < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == '"abc"' ]
++}
++
++@test "JSONL --max-record-bytes checks blank line length first" {
++  # 3 spaces at limit 3 is a blank line and is skipped.
++  printf '   \n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=3 a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "" ]
++
++  # 4 spaces exceeds the limit and is a record error, not a skipped blank line.
++  printf '    \n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --max-record-bytes=3 a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 1"
++}
++
++@test "JSONL overlong record stop keeps prior output and exits 2" {
++  printf '{"a":1}\n"toolong"\n{"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run bash -c './jp --jsonl --max-record-bytes=8 a 2>/dev/null' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  [ "$output" == "1" ]
++}
++
++@test "JSONL overlong record skip continues and exits 2" {
++  printf '{"a":1}\n"toolong"\n{"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run bash -c './jp --jsonl --on-error=skip --max-record-bytes=8 a 2>/dev/null' < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  [ "$output" == "1
++3" ]
++}
++
++@test "JSONL overlong record reports physical line number" {
++  printf '{"a":1}\n"toolong"\n{"a":3}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --on-error=skip --max-record-bytes=8 a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 2"
++}
++
++@test "JSONL-only options are rejected in legacy mode" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.json"
++  run ./jp --on-error=stop a < "$BATS_TMPDIR/input.json"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "jsonl"
++
++  run ./jp --max-record-bytes=1024 a < "$BATS_TMPDIR/input.json"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "jsonl"
++}
++
++@test "legacy mode without JSONL-only options still works" {
++  printf '{"a":1}' > "$BATS_TMPDIR/input.json"
++  run ./jp a < "$BATS_TMPDIR/input.json"
++  [ "$status" -eq 0 ]
++  [ "$output" == "1" ]
++}
++
++@test "JSONL --query-alias resolves alias_k037" {
++  printf '%s\n' '{"record":{"payload":{"f_7c63307562bc291e9770d2643d3e8dbc":37}}}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --query-alias alias_k037 < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "37" ]
++}
++
++@test "JSONL --query-alias resolves alias_k081" {
++  printf '%s\n' '{"record":{"payload":{"f_c8720bffcec25512f88bd5f401cb0ed0":81}}}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --query-alias alias_k081 < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "81" ]
++}
++
++@test "JSONL --query-alias resolves alias_k109" {
++  printf '%s\n' '{"record":{"payload":{"f_969998fa68ffb5e4c030958b7bf68743":109}}}' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --query-alias alias_k109 < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 0 ]
++  [ "$output" == "109" ]
++}
++
++@test "JSONL --query-alias rejects unknown alias" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --query-alias alias_k001 < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "query-alias"
++}
++
++@test "JSONL --query-alias rejects positional expression" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl --query-alias alias_k037 a < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "query-alias"
++}
++
++@test "JSONL --query-alias rejects expr-file" {
++  printf '{"a":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  echo 'a' > "$BATS_TMPDIR/expr"
++  run ./jp --jsonl --query-alias alias_k037 -e "$BATS_TMPDIR/expr" < "$BATS_TMPDIR/input.jsonl"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "query-alias"
++}
++
++@test "JSONL --query-alias rejects outside --jsonl" {
++  printf '{"a":1}' > "$BATS_TMPDIR/input.json"
++  run ./jp --query-alias alias_k037 < "$BATS_TMPDIR/input.json"
++  [ "$status" -eq 1 ]
++  echo "$output" | grep "query-alias"
++}
+diff --git a/test/cases/search.bats b/test/cases/search.bats
+index 5285185..249b6b4 100644
+--- a/test/cases/search.bats
++++ b/test/cases/search.bats
+@@ -51,6 +51,21 @@
+   [ "$output" == "baz" ]
+ }
+ 
++@test "Expression file takes priority over positional expression" {
++  echo 'foo' > "$BATS_TMPDIR/expr"
++  echo '{"foo": "bar"}' > "$BATS_TMPDIR/input.json"
++  run ./jp -f "$BATS_TMPDIR/input.json" -e "$BATS_TMPDIR/expr" foo.bar
++  [ "$status" -eq 0 ]
++  [ "$output" == '"bar"' ]
++}
++
++@test "Unquoted=false keeps quoted output" {
++  echo '{"foo": "bar"}' > "$BATS_TMPDIR/input.json"
++  run ./jp --unquoted=false -f "$BATS_TMPDIR/input.json" foo
++  [ "$status" -eq 0 ]
++  [ "$output" == '"bar"' ]
++}
++
+ @test "Can pretty print expr AST" {
+   run ./jp --ast "foo"
+   expected='

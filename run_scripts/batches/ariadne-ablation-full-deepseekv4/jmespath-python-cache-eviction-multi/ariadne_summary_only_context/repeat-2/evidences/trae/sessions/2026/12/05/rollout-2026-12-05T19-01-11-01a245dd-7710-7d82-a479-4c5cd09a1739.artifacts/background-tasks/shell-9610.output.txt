@@ -1,0 +1,149 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..c8d00a2 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,13 @@
++Unreleased
++==========
++
++* Change parser cache eviction to FIFO: when the cache reaches its maximum
++  size, the earliest inserted entry is evicted before the new result is
++  cached, and cache hits no longer reorder entries.
++* Make parser cache eviction tolerant of concurrent removal of the oldest
++  entry, so a concurrent eviction cannot affect expression parsing results.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..82043d6 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -86,9 +86,11 @@ class Parser(object):
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
++        # Evict the earliest inserted entry before caching the new result so
++        # the cache never exceeds _MAX_SIZE and follows FIFO eviction order.
++        if len(self._CACHE) >= self._MAX_SIZE:
+             self._free_cache_entries()
++        self._CACHE[expression] = parsed_result
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -490,7 +492,10 @@ class Parser(object):
+ 
+     def _free_cache_entries(self):
+         oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # The oldest entry may already have been removed by another
++        # executor running concurrently, so use a safe eviction that
++        # never raises when the key is missing.
++        self._CACHE.pop(oldest_key, None)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..d0ae618 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -348,6 +348,96 @@ class TestParserCaching(unittest.TestCase):
+ 
+         self.assertEqual(errors, [])
+ 
++    def test_max_size_is_512(self):
++        self.assertEqual(parser.Parser._MAX_SIZE, 512)
++
++    def test_fifo_eviction_evicts_oldest_entry(self):
++        p = parser.Parser()
++        original_cache = parser.Parser._CACHE
++        parser.Parser._CACHE = {}
++        try:
++            for i in range(parser.Parser._MAX_SIZE + 1):
++                p.parse('foo%s' % i)
++            cache = parser.Parser._CACHE
++            # The cache stays bounded by the configured maximum.
++            self.assertEqual(len(cache), parser.Parser._MAX_SIZE)
++            # The earliest inserted entry is evicted first.
++            self.assertNotIn('foo0', cache)
++            self.assertIn('foo1', cache)
++            # The newest expression is cached after the eviction.
++            self.assertIn('foo%s' % parser.Parser._MAX_SIZE, cache)
++        finally:
++            parser.Parser._CACHE = original_cache
++
++    def test_cache_hit_does_not_reorder_entries(self):
++        p = parser.Parser()
++        original_cache = parser.Parser._CACHE
++        parser.Parser._CACHE = {}
++        try:
++            p.parse('a')
++            p.parse('b')
++            p.parse('c')
++            before = list(parser.Parser._CACHE.keys())
++            # Hits must return the cached result without reordering entries.
++            p.parse('a')
++            p.parse('b')
++            p.parse('c')
++            self.assertEqual(before, list(parser.Parser._CACHE.keys()))
++            # A new entry is appended to the end without reordering.
++            p.parse('d')
++            self.assertEqual(list(parser.Parser._CACHE.keys()),
++                             ['a', 'b', 'c', 'd'])
++        finally:
++            parser.Parser._CACHE = original_cache
++
++    def test_eviction_removes_single_entry_without_bulk_clear(self):
++        p = parser.Parser()
++        original_cache = parser.Parser._CACHE
++        parser.Parser._CACHE = {}
++        try:
++            for i in range(parser.Parser._MAX_SIZE):
++                p.parse('foo%s' % i)
++            self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++            # Overflowing by several entries evicts exactly one entry per
++            # insert rather than bulk-clearing the cache.
++            for i in range(3):
++                p.parse('overflow%s' % i)
++            self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++            # The three oldest entries were each evicted individually, while
++            # the rest of the cache survived.
++            self.assertNotIn('foo0', parser.Parser._CACHE)
++            self.assertNotIn('foo1', parser.Parser._CACHE)
++            self.assertNotIn('foo2', parser.Parser._CACHE)
++            self.assertIn('foo3', parser.Parser._CACHE)
++            self.assertIn('overflow2', parser.Parser._CACHE)
++        finally:
++            parser.Parser._CACHE = original_cache
++
++    def test_free_cache_entries_ignores_evicted_oldest_key(self):
++        # Simulate the race where the oldest cache entry has already been
++        # removed by another executor between the time _free_cache_entries
++        # reads the key and the time it removes it.  Eviction must not raise
++        # and must not affect the result of parsing.
++        p = parser.Parser()
++
++        class StaleCache(dict):
++            def __iter__(self):
++                yield 'already-evicted'
++                for key in dict.__iter__(self):
++                    yield key
++
++        stale_cache = StaleCache(foo='parsed-foo')
++        original_cache = parser.Parser._CACHE
++        parser.Parser._CACHE = stale_cache
++        try:
++            # Should not raise KeyError even though the oldest key no
++            # longer exists.
++            p._free_cache_entries()
++        finally:
++            parser.Parser._CACHE = original_cache
++        self.assertEqual(stale_cache['foo'], 'parsed-foo')
++        self.assertNotIn('already-evicted', stale_cache)
++
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):

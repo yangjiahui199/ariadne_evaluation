@@ -1,0 +1,185 @@
+--- baseline/encode.go
++++ candidate/encode.go
+@@ -297,7 +297,7 @@
+ 			}
+ 			enc.wf("inf")
+ 		} else {
+-			enc.wf(floatAddDecimal(strconv.FormatFloat(f, 'f', -1, 32)))
++			enc.wf(formatFloat(f, 32))
+ 		}
+ 	case reflect.Float64:
+ 		f := rv.Float()
+@@ -312,7 +312,7 @@
+ 			}
+ 			enc.wf("inf")
+ 		} else {
+-			enc.wf(floatAddDecimal(strconv.FormatFloat(f, 'f', -1, 64)))
++			enc.wf(formatFloat(f, 64))
+ 		}
+ 	case reflect.Array, reflect.Slice:
+ 		enc.eArrayOrSliceElement(rv)
+@@ -327,8 +327,33 @@
+ 	}
+ }
+ 
+-// By the TOML spec, all floats must have a decimal with at least one number on
+-// either side.
++// formatFloat returns the shortest TOML float that round-trips through Decode
++// at the given bit size. Very large or very small finite values are written in
++// exponent notation, which the TOML spec allows, so the output stays compact.
++// Exponent notation is already a valid TOML float, so no ".0" is appended to
++// it; other values that would otherwise look like integers get a trailing
++// ".0" so that they are decoded as floats.
++func formatFloat(f float64, bitSize int) string {
++	s := strconv.FormatFloat(f, 'g', -1, bitSize)
++	if bitSize == 32 {
++		// The decoder parses TOML floats as float64 and rejects values that
++		// fall outside the float32 range before narrowing to float32. The
++		// shortest float32 representation of the largest finite float32 values
++		// can round to a float64 slightly outside that range, so fall back to
++		// the exact value for those cases.
++		if v, err := strconv.ParseFloat(s, 64); err == nil &&
++			(v > math.MaxFloat32 || v < -math.MaxFloat32) {
++			s = strconv.FormatFloat(f, 'g', -1, 64)
++		}
++	}
++	if strings.ContainsAny(s, "eE") {
++		return s
++	}
++	return floatAddDecimal(s)
++}
++
++// By the TOML spec, floats without an exponent must have a decimal point with
++// at least one digit on either side.
+ func floatAddDecimal(fstr string) string {
+ 	if !strings.Contains(fstr, ".") {
+ 		return fstr + ".0"
+--- baseline/encode_float_test.go
++++ candidate/encode_float_test.go
+@@ -0,0 +1,126 @@
++package toml
++
++import (
++	"bytes"
++	"math"
++	"testing"
++)
++
++// TestEncodeFloatExponent checks that very large and very small finite floats
++// are encoded with a legal, compact exponent notation.
++func TestEncodeFloatExponent(t *testing.T) {
++	tests := []struct {
++		val  any
++		want string
++	}{
++		{struct{ F float64 }{1e21}, "F = 1e+21"},
++		{struct{ F float64 }{-1e21}, "F = -1e+21"},
++		{struct{ F float64 }{1e-30}, "F = 1e-30"},
++		{struct{ F float64 }{-2.5e-5}, "F = -2.5e-05"},
++		{struct{ F float64 }{1.234567890123456e100}, "F = 1.234567890123456e+100"},
++		{struct{ F float32 }{1e20}, "F = 1e+20"},
++		{struct{ F float32 }{-1e20}, "F = -1e+20"},
++		{struct{ F float32 }{1e-30}, "F = 1e-30"},
++		{struct{ F float32 }{1.2345e20}, "F = 1.2345e+20"},
++	}
++	for _, tt := range tests {
++		encodeExpected(t, "float exponent", tt.val, tt.want, nil)
++	}
++}
++
++// TestEncodeFloatNoDecimalOnExponent checks that exponent notation does not get
++// a spurious ".0" appended, while ordinary integer-valued floats are still
++// emitted as TOML floats (with ".0") rather than integers.
++func TestEncodeFloatNoDecimalOnExponent(t *testing.T) {
++	tests := []struct {
++		val  any
++		want string
++	}{
++		{struct{ F float64 }{1e21}, "F = 1e+21"},
++		{struct{ F float32 }{1e20}, "F = 1e+20"},
++		{struct{ F float64 }{1.0}, "F = 1.0"},
++		{struct{ F float64 }{-3.0}, "F = -3.0"},
++		{struct{ F float32 }{2.0}, "F = 2.0"},
++		{struct{ F float64 }{1.5}, "F = 1.5"},
++		{struct{ F float64 }{0.0001}, "F = 0.0001"},
++	}
++	for _, tt := range tests {
++		encodeExpected(t, "float decimal handling", tt.val, tt.want, nil)
++	}
++}
++
++// TestEncodeFloatRoundTrip checks that encoding followed by decoding returns
++// the original float32/float64 value, including boundary values.
++func TestEncodeFloatRoundTrip(t *testing.T) {
++	f64 := []float64{
++		0, -0.0, 1.0, -1.0, 1.5, -2.5, 3.145,
++		1e21, -1e21, 1.234567890123456e100, -1.234567890123456e100,
++		1e-30, -2.5e-5, 1e-300, -1e-300,
++		math.MaxFloat64, -math.MaxFloat64, math.SmallestNonzeroFloat64,
++		123456789.123456789, -123456789.123456789,
++	}
++	f32 := []float32{
++		0, -0.0, 1.0, -1.0, 1.5, -2.5,
++		1e20, -1e20, 1.2345e20, -1.2345e20,
++		1e-30, -2.5e-5, 1e-40, -1e-40,
++		math.MaxFloat32, -math.MaxFloat32,
++		math.SmallestNonzeroFloat32,
++	}
++
++	for _, v := range f64 {
++		b, err := Marshal(struct{ F float64 }{v})
++		if err != nil {
++			t.Fatalf("Marshal(%v): %v", v, err)
++		}
++		var out struct{ F float64 }
++		if _, err := Decode(string(b), &out); err != nil {
++			t.Fatalf("Decode(%q): %v", b, err)
++		}
++		if out.F != v {
++			t.Errorf("float64 round-trip: %v -> %q -> %v", v, b, out.F)
++		}
++	}
++
++	for _, v := range f32 {
++		b, err := Marshal(struct{ F float32 }{v})
++		if err != nil {
++			t.Fatalf("Marshal(%v): %v", v, err)
++		}
++		var out struct{ F float32 }
++		if _, err := Decode(string(b), &out); err != nil {
++			t.Fatalf("Decode(%q): %v", b, err)
++		}
++		if out.F != v {
++			t.Errorf("float32 round-trip: %v -> %q -> %v", v, b, out.F)
++		}
++	}
++}
++
++// TestEncodeFloatReencodeExponent checks that a large value read with exponent
++// notation is re-encoded in the same legal exponent form, rather than as a long
++// fixed-point decimal.
++func TestEncodeFloatReencodeExponent(t *testing.T) {
++	src := "F = 1e+21\n"
++	var in struct{ F float64 }
++	if _, err := Decode(src, &in); err != nil {
++		t.Fatalf("Decode(%q): %v", src, err)
++	}
++
++	// Marshal (public entry point).
++	b, err := Marshal(in)
++	if err != nil {
++		t.Fatalf("Marshal: %v", err)
++	}
++	if string(b) != src {
++		t.Errorf("Marshal: have %q, want %q", b, src)
++	}
++
++	// Encoder (public entry point).
++	var buf bytes.Buffer
++	if err := NewEncoder(&buf).Encode(in); err != nil {
++		t.Fatalf("Encode: %v", err)
++	}
++	if buf.String() != src {
++		t.Errorf("Encode: have %q, want %q", buf.String(), src)
++	}
++}

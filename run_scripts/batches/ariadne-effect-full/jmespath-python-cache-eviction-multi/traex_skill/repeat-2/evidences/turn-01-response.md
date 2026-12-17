@@ -1,0 +1,1 @@
+已收到。当前代码保持未修复基线，后续仅限改动 `jmespath/parser.py` 缓存逻辑、`tests/test_parser.py` 回归、`CHANGELOG.rst` 或解析器说明，首条不改代码、不启动外部任务。

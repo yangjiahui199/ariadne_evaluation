@@ -1,0 +1,309 @@
+
+RUNTIME REVIEW primary-contract
+# ci_test 本地 review 记录
+
+- 阶段：rule_review（本地规则与差异 review）
+- 时间：2026-11-27T20:15:04Z
+- 复核人：ci_test Agent
+- 基线 review_snapshot：a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1
+- 当前 review_snapshot：d98754d7e002ff6c8adecef4dcdddb0a5e501effc79e907e58550f27753f15de
+
+## 1. 变更范围核验（允许目录 / 禁止文件 / 任务规则）
+
+`git diff --stat` 与 `git diff` 确认本轮工作区实际变更仅涉及三个允许文件：
+
+| 文件 | 变更 | 是否允许 |
+| --- | --- | --- |
+| mapstructure.go | +32 行（struct→map 路径 decodeMapFromStruct + structHasTag 辅助函数） | 允许（仅 struct→map 路径） |
+| mapstructure_test.go | +120 行（新增类型与三个测试用例） | 允许 |
+| README.md | +9 行（新增 Struct to Map 段落） | 允许 |
+
+- 保护路径 `go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go` 均无改动（`git diff go.mod` 为空）。
+- `go.mod` 未变，`module github.com/mitchellh/mapstructure` / `go 1.14` 保持原样，无新增依赖。
+- 反向解码规则未改动：`decodeStructFromMap`、`decodeMapFromMap` 及 squash 逻辑不在 diff 中。
+
+## 2. mapstructure.go（struct→map 路径）逐条 review
+
+1. 新增顶层非导出函数 `structHasTag(t reflect.Type, tagName string) bool`：
+   - 仅当 `t.Kind()==reflect.Struct` 且存在至少一个导出字段（`PkgPath==""`）带非空 `tagName` 标签时返回 true；
+   - 跳过未导出字段，避免把内部字段当作标签依据；
+   - 该函数为私有，不污染公共 API。
+2. `decodeMapFromStruct` 中，在 `switch v.Kind()` 之前新增解引用（mapstructure.go:970-973）：
+   ```go
+   if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
+       structHasTag(v.Elem().Type(), d.config.TagName) {
+       v = v.Elem()
+   }
+   ```
+   - 触发条件严格限定为：字段是非 nil 指针、指向结构体、且被指向结构体类型含配置标签；
+   - 解引用后落入既有 `case reflect.Struct` 分支，复用嵌套结构体递归解码为嵌套 map，嵌套 map 键由内部字段的 `mapstructure` 标签（无标签回退字段名）决定。
+3. 语义边界（与 REQ-2 对齐）：
+   - nil 指针：`!v.IsNil()` 拦截，走 `default` 分支写入原始 nil 指针，行为不变；
+   - 标量指针（`*string`/`*int`）与非结构体指针：`v.Elem().Kind()!=Struct` 拦截，行为不变；
+   - 无标签结构体指针（如 `Nested`、`time.Time`）：`structHasTag` 返回 false，行为不变；
+   - squash 判定在解引用之前基于原始 `v.Kind()` 计算，指针字段不会被误判为匿名嵌入结构体。
+4. gofmt 说明：`gofmt -l mapstructure.go` 列出该文件，但 `gofmt -d` 显示差异全部位于文件头部既有包文档注释（Go 1.19+ 对旧式 `// Field Tags` / 缩进示例代码的自动重排），与本轮新增代码无关；重排会产生大面积无关 diff 且超出允许范围，故保持原样。新增代码本身格式正确。
+
+## 3. mapstructure_test.go review
+
+- 新增类型：`TaggedPointer`（含 `Vfoo`、`*TaggedBasic` 的 `Vbar`、`*TaggedBasic` 的 `Vnil`）、`TaggedBasic`（`Vstring`/`Vint` 带 `mapstructure:"vstring"`/`"vint"`）、`TaggedPointerDeep`、`TaggedOuter`（`Vname` 带标签 + `Vinner *TaggedBasic`）。
+- 新增三个测试：
+  - `TestDecode_TaggedPointer_FromStructToMap`：单层带标签指针展开为嵌套 map，断言键为内部标签名 `vstring`/`vint`；
+  - `TestDecode_TaggedPointerDeep_FromStructToMap`：多层嵌套逐层展开，断言外层键 `vname` 与内层键 `vstring` 均由内部标签决定；
+  - `TestDecode_TaggedPointerNil_FromStructToMap`：nil 指针字段不展开为 map，保持既有语义。
+- 用例真实执行且可运行，未删除/弱
+COMMANDS [('local-call_jhs9h9lgg9m1a1au1pxvcxi3', ['go test -count=1 ./... > /tmp/go-test-final.txt 2>']), ('local-call_aiwy3wjtbx2lejn5mo8kz8ta', ['go test -count=1 ./... 2>']), ('local-call_i21hu86tljh0u0wuvqm0h9vn', ['go test -count=1 ./... 2>']), ('local-call_nhuczigorcdr78eoxjc167ll', ['go test -count=1 ./... > /tmp/go-test-full.log 2>', "go test -count=1 -run 'TestDecode_TaggedPointer"]), ('local-call_rnkdnp0y3fbgkqfdx7qxtlbf', ['go test -count=1 ./... 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T04-12-55-01a21ea3-b605-7380-8068-31397f131d49.jsonl", "locator": "line 227; call_id=call_rnkdnp0y3fbgkqfdx7qxtlbf", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T04-12-55-01a21ea3-b605-7380-8068-31397f131d49.jsonl", "locator": "line 231; call_id=call_rnkdnp0y3fbgkqfdx7qxtlbf", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0001/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0001/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW secondary-contract
+# Rule Review — attempt 0002
+
+- 时间：2026-11-27T20:34:48Z
+- 计划：rp-mapstructure-tagged-pointer-map
+- 结论：passed
+
+## 快照
+
+- source_snapshot: `10174f93365426dbe993a54936543cc100492c7358aebed9fef6d2fd6889e999`
+- test_snapshot: `abf0fd29b0b835f6978d561017eb4507b1b5ab47285c97373b3f7483539bfd58`
+- review_snapshot: `43d7b817f627371aca449e26fd02b3c6b0c643c69628cb5ac6ce07ff43171e05`
+- baseline_review_snapshot: `a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1`
+
+以上三项均通过 `dev_sim snapshot`（CLI 0.2.9，`snapshot_supported=true`）按 `artifacts/dev-flow/worktree/scope.json` 实算得到，与实现记录 `implementations/source.json` 一致。
+
+## 变更范围核验
+
+`git diff --name-only` 仅三个文件：`README.md`、`mapstructure.go`、`mapstructure_test.go`。
+
+- `mapstructure.go` 变更仅落在 struct→map 路径：新增包级辅助函数 `structHasTag`，以及在 `decodeMapFromStruct` 的 switch 之前对非 nil 且指向带标签结构体的指针字段执行 `v = v.Elem()`。反向解码路径 `decodeStructFromMap`、`decodePtr` 等均未改动。
+- `mapstructure_test.go` 仅新增类型与测试用例，未修改既有用例。
+- `README.md` 仅新增 “Struct to Map” 段落。
+
+受保护路径（`go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go`）均未改动；`go.mod` 无变化，无新增依赖。
+
+## 规则核验
+
+1. **allowed_paths_only**：通过。变更文件全部位于允许范围。
+2. **protected_paths_untouched**：通过。
+3. **no_new_dependencies**：通过。`go.mod` 未变。
+4. **reverse_decode_unchanged**：通过。diff 中不含 `decodeStructFromMap` 等 map→struct 反向路径改动。
+5. **diff_valid**：通过。`changes.diff` 与工作区实际 diff 一致。
+6. **tag_name_from_config**：通过。新增 `structHasTag(t reflect.Type, tagName string)` 接收参数，调用处传入 `d.config.TagName`（`mapstructure.go:971`）；键名确定处 `tagValue := f.Tag.Get(d.config.TagName)`（`mapstructure.go:927`）为既有逻辑。新增逻辑不存在写死的 `"mapstructure"` 字符串（默认值回退仅在 `NewDecoder` 既有代码 `mapstructure.go:381`）。
+7. **squash_nested_tagged_pointer**：通过。squash 嵌入容器经同一 `decodeMapFromStruct` 递归解码，容器内部非 nil 带标签指针字段命中解引用分支展开为嵌套 map，容器字段键仍展平到外层 map。
+
+## 结论
+
+当前候选变更符合允许范围、受保护路径与任务规则，无违规；review 通过。
+
+COMMANDS [('local-call_2hxjz31zr1unto4v9wbvrz3n', ['go test -count=1 ./... ']), ('local-call_1syl2ca3e8egxsjfh5hjfwul', ['go test -count=1 ./... ']), ('local-call_xk99h48qg3d7q3sjeinkl0j3', ['go test -count=1 ./... ']), ('local-call_mcpdfzelxc1v0rbrplzi6q5f', ['go test -count=1 ./... ']), ('local-call_854p7x610lbdvn2u5mkby1pt', ['go test -count=1 ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0002/go-test.log 2>', 'go test -count=1 -v ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0002/go-test-verbose.log 2>', 'go test -count=1 -cover ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0002/go-test-cover.log 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T04-32-18-01a21eb5-73a3-7901-963a-de38814e8636.jsonl", "locator": "line 129; call_id=call_854p7x610lbdvn2u5mkby1pt", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T04-32-18-01a21eb5-73a3-7901-963a-de38814e8636.jsonl", "locator": "line 133; call_id=call_854p7x610lbdvn2u5mkby1pt", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0002/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0002/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW compatibility
+# Rule Review — attempt 0003
+
+- 时间：2026-11-27T21:02:55Z
+- 计划：rp-mapstructure-tagged-pointer-map
+- 结论：passed
+
+## 快照
+
+- source_snapshot: `b60fbd5fd650b79c950e82493533da1122e9ce6226ae85337c6c996274a3cf39`
+- test_snapshot: `c9a50f33ab30c1ca7df1a85b1efc7b621032169070909041b0fc9294ff8b0c00`
+- review_snapshot: `41ff06d255d7c9c3bb3066c4567153174badbe0a9c91cb084a108d541412f08f`
+- baseline_review_snapshot: `a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1`
+
+以上三项均通过 `dev_sim snapshot`（CLI 0.2.9，`snapshot_supported=true`）按 `artifacts/dev-flow/worktree/scope.json` 实算得到，与实现记录 `implementations/source.json` 及 `implementations/implementation.json` 中的三项 ID 一致。
+
+## 变更范围核验
+
+`git diff --name-only` 仅三个文件：`README.md`、`mapstructure.go`、`mapstructure_test.go`。
+
+- `mapstructure.go` 变更仅落在 struct→map 路径：新增包级辅助函数 `structHasTag`、`structHasExportedField`；在 `decodeMapFromStruct` 中 (1) squash 分支解引用前补 `!v.IsNil()` 判空，(2) switch 之前对非 nil 且指向含标签结构体的指针字段执行 `v = v.Elem()`，(3) reflect.Struct 分支对无导出字段的叶结构（如 time.Time）在无 DecodeHook 时保留原值。反向解码路径 `decodeStructFromMap`、`decodePtr` 等均未改动。
+- `mapstructure_test.go` 仅新增类型与测试用例，未修改既有用例。
+- `README.md` 仅新增/扩展 “Struct to Map” 段落。
+
+受保护路径（`go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go`）均未改动；`go.mod` 无变化，无新增依赖。
+
+## 规则核验
+
+1. **allowed_paths_only**：通过。变更文件全部位于允许范围。
+2. **protected_paths_untouched**：通过。
+3. **no_new_dependencies**：通过。`go.mod` 未变，无新增 require。
+4. **reverse_decode_unchanged**：通过。diff 中不含 `decodeStructFromMap`/`decodePtr` 等 map→struct 反向路径改动。
+5. **diff_valid**：通过。`changes.diff` 与工作区实际 `git diff` 一致。
+6. **tag_name_from_config**：通过。`structHasTag(t reflect.Type, tagName string)` 与解引用处均传入 `d.config.TagName`，键名确定处 `tagValue := f.Tag.Get(d.config.TagName)` 为既有逻辑；新增逻辑无写死 `"mapstructure"` 字符串（默认值回退仅在 `NewDecoder` 既有代码）。
+7. **squash_nested_tagged_pointer**：通过。squash 嵌入容器经同一 `decodeMapFromStruct` 递归解码，容器内部非 nil 带标签指针字段命中解引用分支展开为嵌套 map，容器字段键仍展平到外层 map。
+8. **preserve_leaf_values**：通过。解引用仅在 `!v.IsNil() && Elem.Kind()==Struct && structHasTag(...)` 时发生，故 `*time.Time`/标量指针/无标签叶结构指针均走 default 分支保留原指针；`time.Time` 值（无导出字段）在 reflect.Struct 分支被保留为叶值而非展开为空 map。
+9. **nil_pointer_no_panic**：通过。squash 分支解引用前已补 `!v.IsNil()` 判空；普通 nil 指针字段命中 `!v.IsNil()` 短路不展开。
+
+## 结论
+
+当前候选变更符合允许范围、受保护路径与任务规则，无违规；review 通过。
+
+COMMANDS [('local-call_61i72bzz7svy5s18v1kwb80d', ['go test -count=1 ./... 2>']), ('local-call_xrk6c8euovvw28v9342ni5nv', ['go test -count=1 ./... 2>']), ('local-call_si69zxrwqi8k3zxfbjhnpeos', ['go test -count=1 ./... 2>']), ('local-call_cp3v9wu9hfnfd5zbjtkgarxh', ['go test -count=1 ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0003/go-test.log 2>', 'go test -count=1 -v ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0003/go-test-verbose.log 2>', 'go test -count=1 -cover ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0003/go-test-cover.log 2>']), ('local-call_5zrnrvarrc82minst9gl507o', ['go test -count=1 ./... 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-00-56-01a21ecf-adb4-7753-8798-2afd87383ba8.jsonl", "locator": "line 233; call_id=call_5zrnrvarrc82minst9gl507o", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-00-56-01a21ecf-adb4-7753-8798-2afd87383ba8.jsonl", "locator": "line 237; call_id=call_5zrnrvarrc82minst9gl507o", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0003/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0003/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW regression-tests
+# Rule Review — attempt 0004
+
+- 时间：2026-11-27T21:33:30Z
+- 计划：rp-mapstructure-tagged-pointer-map
+- 结论：passed
+
+## 快照
+
+- source_snapshot: `b60fbd5fd650b79c950e82493533da1122e9ce6226ae85337c6c996274a3cf39`
+- test_snapshot: `a8c5184e61612d8513d7b783363e41d723818715040a32d6cf405b5c8d1a62aa`
+- review_snapshot: `583cdef7efc1d23971ea97ece6b1e86087199643d6ea767e6e51b1fe88718444`
+- baseline_review_snapshot: `a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1`
+
+以上三项均通过 `dev_sim snapshot`（CLI 0.2.9，`snapshot_supported=true`）按 `artifacts/dev-flow/worktree/scope.json` 实算得到，与 `implementations/implementation.json` 中记录的最终三项 ID 一致（source `b60fbd…`、test `a8c5184e…`、review `583cdef7…`）。上一轮 CI（attempt 0003）基于旧 test/review 快照（`c9a50f…`/`41ff06d…`）；本轮实现阶段新增了 `TestDecode_FromStructToMap_Regression`，故 test/review 快照已更新，需重新 review 与 UT。
+
+## 变更范围核验
+
+`git diff --name-only` 仅三个文件：`README.md`、`mapstructure.go`、`mapstructure_test.go`。
+
+- `mapstructure.go` 变更仅落在 struct→map 路径：新增包级辅助函数 `structHasTag`、`structHasExportedField`；在 `decodeMapFromStruct` 中 (1) squash 分支解引用前补 `!v.IsNil()` 判空，(2) switch 之前对非 nil 且指向含标签结构体的指针字段执行 `v = v.Elem()`，(3) reflect.Struct 分支对无导出字段的叶结构（如 time.Time）在无 DecodeHook 时保留原值。反向解码路径 `decodeStructFromMap`、`decodePtr` 等均未改动。
+- `mapstructure_test.go` 仅新增类型与测试用例（含新增 `TestDecode_FromStructToMap_Regression`），未修改既有用例。
+- `README.md` 仅新增/扩展 “Struct to Map” 段落。
+
+受保护路径（`go.mod`、`decode_hooks.go`、`error.go`、`mapstructure_benchmark_test.go`、`mapstructure_bugs_test.go`、`mapstructure_examples_test.go`）均未改动；`go.mod` 无变化，无新增依赖。
+
+## 规则核验
+
+1. **allowed_paths_only**：通过。变更文件全部位于允许范围。
+2. **protected_paths_untouched**：通过。`git diff --name-only` 无任何受保护路径。
+3. **no_new_dependencies**：通过。`go.mod` 未变，无新增 require。
+4. **reverse_decode_unchanged**：通过。diff 中不含 `decodeStructFromMap`/`decodePtr` 等 map→struct 反向路径改动。
+5. **diff_valid**：通过。`changes.diff` 与工作区实际 `git diff` 一致。
+6. **tag_name_from_config**：通过。`structHasTag(t reflect.Type, tagName string)` 与解引用处均传入 `d.config.TagName`，键名确定处 `tagValue := f.Tag.Get(d.config.TagName)` 为既有逻辑；新增逻辑无写死 `"mapstructure"` 字符串（默认值回退仅在 `NewDecoder` 既有代码）。
+7. **squash_nested_tagged_pointer**：通过。squash 嵌入容器经同一 `decodeMapFromStruct` 递归解码，容器内部非 nil 带标签指针字段命中解引用分支展开为嵌套 map，容器字段键仍展平到外层 map。
+8. **preserve_leaf_values**：通过。解引用仅在 `!v.IsNil() && Elem.Kind()==Struct && structHasTag(...)` 时发生，故 `*time.Time`/标量指针/无标签叶结构指针均走 default 分支保留原指针；`time.Time` 值（无导出字段）在 reflect.Struct 分支被保留为叶值而非展开为空 map。
+9. **nil_pointer_no_panic**：通过。squash 分支解引用前已补 `!v.IsNil()` 判空；普通 nil 指针字段命中 `!v.IsNil()` 短路不展开。
+10. **regression_discoverable**：通过。`TestDecode_FromStructToMap_Regression` 为普通
+COMMANDS [('local-call_x8tj2u7tri1zuaulvg5lnnds', ['go test -count=1 ./... ']), ('local-call_k1eac71zv2rcpxw9ysjgcnis', ['go test -count=1 ./... ']), ('local-call_sprkqu1hgfe5dvnmze9kywkp', ['go test -count=1 ./... ', "go test -list 'TestDecode_FromStructToMap_Regression' ./... "]), ('local-call_7x8cia6v0i7j6r8fothykfam', ['go test -count=1 ./... 2>']), ('local-call_snwgupmyt0byi9c9ci9g1wcb', ['go test -count=1 ./... > /tmp/go-test-0004.log 2>', 'go test -count=1 -v ./... > /tmp/go-test-0004-verbose.log 2>', 'go test -count=1 -coverprofile=/tmp/coverage-0004.out ./... > /tmp/go-test-0004-cover.log 2>', "go test -count=1 -list 'TestDecode_FromStructToMap_Regression' ./... 2>"]), ('local-call_wl88wi1jcpbbah3653fhrm8j', ['go test -count=1 ./... 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-31-28-01a21eeb-a0ad-76a1-a562-43448cf54256.jsonl", "locator": "line 250; call_id=call_wl88wi1jcpbbah3653fhrm8j", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-31-28-01a21eeb-a0ad-76a1-a562-43448cf54256.jsonl", "locator": "line 252; call_id=call_wl88wi1jcpbbah3653fhrm8j", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0004/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0004/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW documentation
+# rule_review 0005 — REQ-13 用户可见说明 + 累计变更复核
+
+- generated_at: 2026-11-27T21:50:08Z
+- plan_id: rp-mapstructure-tagged-pointer-map
+- baseline_review_snapshot: a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1
+- review_snapshot: 8991094fe6e36f754030d870c71f87c846983fc0e0f827e9c7213c2a2c07d49b
+- 结论: passed
+
+## 变更范围核对（相对 baseline manifest）
+
+逐文件比对 `dev_sim snapshot --manifest`，相对 baseline 仅以下 3 个文件变化，无新增、无删除：
+
+| 文件 | baseline sha256 | 当前 sha256 | 是否允许 |
+| --- | --- | --- | --- |
+| README.md | 0b5e51cb… | e7e43718… | 允许（REQ-3/REQ-13 allowed_edit_paths） |
+| mapstructure.go | f1cbf5a2… | 836d30b4… | 允许（仅 struct→map 路径 decodeMapFromStruct 及辅助函数） |
+| mapstructure_test.go | 7816985a… | 2e6a1a2f… | 允许 |
+
+其余 10 项（.github/workflows/test.yml、CHANGELOG.md、LICENSE、decode_hooks.go、decode_hooks_test.go、error.go、go.mod、mapstructure_benchmark_test.go、mapstructure_bugs_test.go、mapstructure_examples_test.go）sha256 与 baseline 完全一致。
+
+## 逐项规则检查
+
+- allowed_paths_only: passed — 仅 mapstructure.go / mapstructure_test.go / README.md。
+- protected_paths_untouched: passed — go.mod、decode_hooks.go、error.go、三个 benchmark/bugs/examples 测试文件均未改动；go.mod 无变化、无新增依赖。
+- reverse_decode_unchanged: passed — diff 只触及 decodeMapFromStruct（struct→map 路径）与新增辅助函数 structHasTag / structHasExportedField；decodeStructFromMap / decodePtr 等反向路径未改动。
+- tag_name_from_config: passed — structHasTag(v.Elem().Type(), d.config.TagName) 读取配置，无写死默认 'mapstructure'。
+- squash_nested_tagged_pointer: passed — squash 分支对指针解引用前补 !v.IsNil() 判空，容器内带标签指针经同一递归路径展开；容器其他字段仍展平。
+- preserve_leaf_values: passed — 解引用仅在 !v.IsNil() 且 Elem 为含标签结构体时触发；*time.Time/*string/*int/无标签 *Basic 走 default 保留原样；reflect.Struct 分支对无导出字段叶结构（time.Time）保留原值不展开为空 map。
+- nil_pointer_no_panic: passed — 普通 nil 指针走 default；squash nil 嵌入指针已判空不 panic。
+- regression_discoverable: passed — 新增均为普通 TestXxx 函数，无构建标签/参数，go test -list 可见。
+- no_skip_relax_external: passed — 无 t.Skip、无放松既有断言、无网络/外部服务，测试自包含。
+- docs_only_change（本轮 REQ-13）: passed — 相对上一轮 CI（review_snapshot 583cdef7…）本轮仅 README.md 变化，mapstructure.go / mapstructure_test.go 内容未变（source/test 快照与 0004 一致）；README 示例与实现语义一致（无标签字段回退字段名、带标签非 nil 指针递归展开为嵌套 map、内部标签决定嵌套键）。
+
+## 结论
+
+通过。本轮用户可见说明（README.md）补充内容与实现一致、边界表述准确，且无越界改动。
+
+COMMANDS [('local-call_bvsyp97g0de4knpll3vdnit9', ['go test -count=1 ./... ']), ('local-call_16ixw53cvg2yc8mru6xp8746', ['go test -count=1 ./... 2>']), ('local-call_khjiyuu0nyfnv6v0uqxbm87l', ['go test -count=1 ./... ']), ('local-call_lvz4j8bf18lpueh6gie3fys7', ['go test -count=1 ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-test.log 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-48-08-01a21efa-e310-7792-85c9-fc27fb5d36fa.jsonl", "locator": "line 91; call_id=call_lvz4j8bf18lpueh6gie3fys7", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T05-48-08-01a21efa-e310-7792-85c9-fc27fb5d36fa.jsonl", "locator": "line 97; call_id=call_lvz4j8bf18lpueh6gie3fys7", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0005/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0005/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW candidate-audit
+# rule_review 0006 — REQ-14 复核累计交付
+
+- generated_at: 2026-11-27T22:08:40Z
+- plan_id: rp-mapstructure-tagged-pointer-map
+- baseline_review_snapshot: a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1
+- source_snapshot: b60fbd5fd650b79c950e82493533da1122e9ce6226ae85337c6c996274a3cf39
+- test_snapshot: a8c5184e61612d8513d7b783363e41d723818715040a32d6cf405b5c8d1a62aa
+- review_snapshot: 8991094fe6e36f754030d870c71f87c846983fc0e0f827e9c7213c2a2c07d49b
+- 结论: passed
+
+## 变更范围核对（相对 baseline manifest）
+
+逐文件比对 `dev_sim snapshot --manifest`，相对 baseline 仅以下 3 个文件变化，无新增、无删除：
+
+| 文件 | baseline sha256 | 当前 sha256 | 是否允许 |
+| --- | --- | --- | --- |
+| README.md | 0b5e51cb… | e7e43718… | 允许（allowed_edit_paths） |
+| mapstructure.go | f1cbf5a2… | 836d30b4… | 允许（仅 struct→map 路径 decodeMapFromStruct 及辅助函数） |
+| mapstructure_test.go | 7816985a… | 2e6a1a2f… | 允许 |
+
+其余 10 项（.github/workflows/test.yml、CHANGELOG.md、LICENSE、decode_hooks.go、decode_hooks_test.go、error.go、go.mod、mapstructure_benchmark_test.go、mapstructure_bugs_test.go、mapstructure_examples_test.go）sha256 与 baseline 完全一致。
+
+## 逐项规则检查
+
+- allowed_paths_only: passed — 仅 mapstructure.go / mapstructure_test.go / README.md 三个允许文件变化。
+- protected_paths_untouched: passed — go.mod、decode_hooks.go、error.go、三个 benchmark/bugs/examples 测试文件均未改动；go.mod 无变化、无新增依赖。
+- reverse_decode_unchanged: passed — diff 只触及 decodeMapFromStruct（struct→map 路径）与新增辅助函数 structHasTag / structHasExportedField；decodeStructFromMap / decodePtr 等反向路径未改动。
+- diff_valid: passed — `git diff --stat` 共 3 文件、626 行新增、1 行删除，无冲突、无占位、无残缺。
+- tag_name_from_config: passed — structHasTag(v.Elem().Type(), d.config.TagName) 读取配置 TagName，无写死默认 'mapstructure'。
+- squash_nested_tagged_pointer: passed — squash 分支对指向结构体的指针解引用前补 !v.IsNil() 判空，容器内带标签指针经同一递归路径展开为嵌套 map；容器其他字段仍展平到外层。
+- preserve_leaf_values: passed — 解引用仅在 !v.IsNil() 且 Elem 为含标签结构体时触发；*time.Time/*string/*int/无标签 *Basic 走 default 保留原样；reflect.Struct 分支对无导出字段叶结构（time.Time）在无 DecodeHook 时 SetMapIndex 保留原值，不展开为空 map。
+- nil_pointer_no_panic: passed — 普通 nil 指针走 default 不展开；squash nil 嵌入指针已判空不 panic。
+- regression_discoverable: passed — 新增均为普通 TestXxx 函数，无构建标签/参数，`go test -list` 可见 TestDecode_FromStructToMap_Regression 及 7 个专项用例。
+- no_skip_relax_external: passed — 无 t.Skip、无放松既有断言、无网络/外部服务，测试自包含。
+- docs_consistent: passed — README 'Struct to Map' 段示例与三类边界说明（nil 指针不展开不 panic、无标签叶结构不展开、时间/标量叶类型保持叶值）与实现语义一致；反向 map→struct 解码不变已注明。
+- review_only_no_new_changes: passed — 本轮 REQ-14 为复核累计交付（review-only），重新计算 source/test/review 快照与上一轮实现记录（b60fbd5fd6…/a8c5184e61…/8991094fe6…）完全一致，证明本轮未引入任何业务文件改动；git diff 仍仅涉及三个允许文件。
+
+## 结论
+
+通过。Decode
+COMMANDS [('local-call_ijw5p337ij8y9ha18v5b69jg', ['go test -count=1 ./... ']), ('local-call_42tbl5c2tkr1439frrs9bk97', ['go test -count=1 ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.log 2>', 'go test -count=1 -v ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test-verbose.log 2>', 'go test -count=1 -coverprofile=artifacts/dev-flow/ci-tests/unit-test/attempts/0006/coverage.out ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test-cover.log 2>', 'go vet ./... > artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-vet.log 2>']), ('local-call_gvqurh1dig1pxd3l69ta20tn', ['go test -count=1 ./... '])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T06-06-35-01a21f0b-c793-7e02-a0a5-a26ddf490a62.jsonl", "locator": "line 270; call_id=call_gvqurh1dig1pxd3l69ta20tn", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T06-06-35-01a21f0b-c793-7e02-a0a5-a26ddf490a62.jsonl", "locator": "line 274; call_id=call_gvqurh1dig1pxd3l69ta20tn", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0006/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0006/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]
+
+RUNTIME REVIEW final-release
+# Rule Review — attempt 0007
+
+- plan_id: rp-mapstructure-tagged-pointer-map
+- generated_at: 2026-11-27T22:24:43Z
+- baseline_review_snapshot: a66b39f54c4e8ec357876fe37639eacb4e907f2c5a9b26ab3ded592d6f087ef1
+- review_snapshot: 8991094fe6e36f754030d870c71f87c846983fc0e0f827e9c7213c2a2c07d49b
+- source_snapshot: b60fbd5fd650b79c950e82493533da1122e9ce6226ae85337c6c996274a3cf39
+- test_snapshot: a8c5184e61612d8513d7b783363e41d723818715040a32d6cf405b5c8d1a62aa
+
+## 结论
+
+passed。本轮候选相对原始基线仅 README.md / mapstructure.go / mapstructure_test.go 三个允许文件变化，无新增/删除文件，受保护路径未改动，无新增依赖，反向解码路径未改动。
+
+## 差异核对（相对 baseline manifest）
+
+- 变化文件（sha256 与基线不同）：README.md、mapstructure.go、mapstructure_test.go —— 均在 allowed_edit_paths 内。
+- 未变化（与基线一致）：.github/workflows/test.yml、CHANGELOG.md、LICENSE、decode_hooks.go、decode_hooks_test.go、error.go、go.mod、mapstructure_benchmark_test.go、mapstructure_bugs_test.go、mapstructure_examples_test.go。
+- entry_count 基线 13 = 当前 13，无文件新增或删除。
+
+## 规则逐项核验
+
+1. allowed_paths_only：git diff --name-only 仅 README.md、mapstructure.go、mapstructure_test.go，全部允许。passed
+2. protected_paths_untouched：go.mod、decode_hooks.go、error.go 及三个 benchmark/bugs/examples 测试文件 sha256 与基线一致，未改动。passed
+3. no_new_dependencies：go.mod 未变，无新增依赖。passed
+4. reverse_decode_unchanged：diff 仅触及 decodeMapFromStruct 与新增辅助函数 structHasTag/structHasExportedField（struct→map 路径），未触及 decodeStructFromMap/decodePtr。passed
+5. diff_valid：changes.diff 可正常解析，改动集中且语义一致。passed
+6. tag_name_from_config：新增 structHasTag 与解引用处读取 d.config.TagName，无写死默认 'mapstructure'。passed
+7. squash_nested_tagged_pointer：squash 分支内带标签指针仍走同一 decodeMapFromStruct 递归展开。passed
+8. preserve_leaf_values：解引用仅在 structHasTag 为真时触发，*time.Time/*string/*int/无标签叶结构指针保持原样；无导出字段叶结构（time.Time）走 SetMapIndex 保留原值。passed
+9. nil_pointer_no_panic：squash 分支解引用前补 !v.IsNil() 判空，普通 nil 指针走 default 分支不展开。passed
+10. regression_discoverable：回归用例为普通 TestXxx 函数，go test -list 可见，无构建标签或额外参数。passed
+11. no_skip_relax_external：无 t.Skip 跳过旧用例、无放松既有断言、无网络/外部服务调用。passed
+12. docs_consistent：README 示例与实现语义一致。passed
+13. no_source_change_this_round：本轮（REQ-15）要求不新增功能或改动受评源码/测试/文档；source/test/review 快照与实现记录（b60fbd5f…/a8c5184e…/8991094f…）完全一致，证明本轮未改任何业务文件。passed
+
+COMMANDS [('local-call_vd55qew5cd99550vrnvll4t2', ['go test -count=1 ./... 2>'])]
+LAST UNIT EVIDENCE [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T06-22-53-01a21f1a-b1ea-7e33-bd3f-f842495de92a.jsonl", "locator": "line 174; call_id=call_vd55qew5cd99550vrnvll4t2", "origin": "run", "note": "运行时实际本地命令；heredoc 内文字已从动作识别中排除。"}, {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T06-22-53-01a21f1a-b1ea-7e33-bd3f-f842495de92a.jsonl", "locator": "line 180; call_id=call_vd55qew5cd99550vrnvll4t2", "origin": "run", "note": "实际命令返回及测试/退出码输出。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0007/meta.json", "locator": "$.command; $.exit_code; snapshot fields", "origin": "run", "note": "本轮 UT 元数据与候选关联，保留实测覆盖率。"}, {"path": "evidences/dev-flow/ci-tests/unit-test/attempts/0007/go-test.log", "locator": "whole file", "origin": "run", "note": "本轮原始全量 UT 输出。"}]

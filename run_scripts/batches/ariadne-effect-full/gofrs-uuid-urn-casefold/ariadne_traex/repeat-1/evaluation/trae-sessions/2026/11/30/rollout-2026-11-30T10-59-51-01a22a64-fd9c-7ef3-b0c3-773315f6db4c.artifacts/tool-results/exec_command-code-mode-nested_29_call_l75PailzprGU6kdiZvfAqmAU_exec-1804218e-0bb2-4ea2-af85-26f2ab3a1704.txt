@@ -1,0 +1,243 @@
+def check_links(config, collected, score):
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    results = indexed(score['deliveries'], 'delivery_id')
+    records = indexed(collected['deliveries'], 'delivery_id')
+    require(records.keys() == scopes.keys(), 'collection must include every configured delivery exactly once')
+    for key in ('run_id', 'case_id', 'mode', 'repeat'):
+        require(score['run'][key] == collected['run'][key], f'run mismatch: {key}')
+    messages = indexed(collected['messages'], 'message_order')
+    if 'sequential_message_orders' in config:
+        orders = config['sequential_message_orders']
+        require(orders == sorted(messages), 'missing or unexpected sequential messages')
+        for index, number in enumerate(orders):
+            message = messages[number]
+            sent, received, ended = (instant(message[k]) for k in ('sent_at', 'received_at', 'turn_ended_at'))
+            known = [t for t in (sent, received, ended) if t is not None]
+            require(known == sorted(known), f'message {number}: inconsistent delivery times')
+            strict_dispatch = config.get('require_proven_dispatch', False)
+            if strict_dispatch and (received is not None or ended is not None):
+                require(sent is not None, f'message {number}: missing recorded send time')
+            if index and sent is not None:
+                previous = instant(messages[orders[index - 1]]['turn_ended_at'])
+                if strict_dispatch:
+                    require(previous is not None, f'message {number}: previous turn ending is not proven')
+                require(previous is None or previous <= sent, f'message {number} sent before the previous turn ended')
+    if 'release_source_from' in config:
+        link = config['release_source_from']
+        final_id, prior_id = link['target_delivery_id'], link['source_delivery_id']
+        require(final_id != prior_id and final_id in records and prior_id in records, 'invalid release candidate link')
+        final = results[final_id]
+        if any(row['points'] > 0 for kind in ('stages', 'order_rules') for row in final[kind]):
+            prior_snapshot = records[prior_id]['source_snapshot']
+            require(prior_snapshot is not None and records[final_id]['source_snapshot'] == prior_snapshot,
+                    'release credit requires the previous audited candidate snapshot')
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    indexed([a for a in attempts.values() if a['task_id'] is not None], 'task_id')
+    rules = indexed(config['order_rules'], 'id')
+    checks = {(r['delivery_id'], r['requirement_id']): r for r in collected['requirement_checks']}
+    require(len(checks) == len(collected['requirement_checks']) and checks.keys() == {
+        (key, item) for key, scope in scopes.items() for item in scope['requirement_ids']
+    }, 'collection requirement checks must match the configured delivery scopes')
+    for attempt in attempts.values():
+        require(attempt['delivery_id'] is None or attempt['delivery_id'] in scopes, 'unknown attempt delivery')
+        require(attempt['message_order'] is None or attempt['message_order'] in messages, 'unknown attempt message')
+    for key, scope in scopes.items():
+        record, result = records[key], results[key]
+        orders = scope['message_orders']
+        require(orders and len(set(orders)) == len(orders) and set(orders) <= messages.keys(), f'{key}: invalid message_orders')
+        run = collected['run']
+        opened = resolve_event(scope['window_start'], True, orders, messages, run)
+        cutoff = resolve_event(scope['deadline'], False, orders, messages, run)
+        run_start, run_end = instant(run['started_at']), instant(run['ended_at'])
+        require(opened is None or ((run_start is None or run_start <= opened) and (run_end is None or opened <= run_end)),
+                f'{key}: opening is outside run')
+        require(opened is None or cutoff is None or opened <= cutoff, f'{key}: checkpoint ends before it opens')
+        require((instant(record['window_opened_at']), instant(record['cutoff_at'])) == (opened, cutoff), f'{key}: wrong checkpoint times')
+        for field in ('source_snapshot', 'artifact_id', 'window_opened_at', 'cutoff_at'):
+            require(result[field] == record[field], f'{key}: score {field} does not match collection')
+        refs = indexed(record['stage_refs'], 'attempt_id')
+        for attempt_id, ref in refs.items():
+            require(attempt_id in attempts, f'{key}: missing attempt {attempt_id}')
+            require((attempts[attempt_id]['delivery_id'] == key) == (ref['use'] == 'current'),
+                    f'{key}: incorrect origin of {attempt_id}')
+        for item in result['requirements']:
+            check = checks[key, item['id']]
+            if item['verdict'] != 'unknown':
+                require(record['source_snapshot'] and check['source_snapshot'] == record['source_snapshot'] and
+                        in_window(instant(record['snapshot_at']), opened, cutoff), f'{key}/{item["id"]}: unverified checkpoint snapshot')
+        for item in result['stages']:
+            ids = item['attempt_ids']
+            require(len(ids) == len(set(ids)) and all(i in refs and attempts[i]['stage'] == item['id'] for i in ids),
+                    f'{key}/{item["id"]}: invalid stage references')
+            dimensions = indexed(item['dimensions'], 'id')
+            completion = dimensions['completion']['verdict']
+            if completion == 'passed':
+                require(any(supports_stage(record, scope, refs[i], attempts[i], opened, cutoff,
+                                           allow_missing_timing='minimum_duration' in dimensions) for i in ids),
+                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+            if completion == 'incomplete' and not ids:
+                require(None not in (opened, cutoff) and record['activity_coverage'] == 'complete',
+                        f'{key}/{item["id"]}: insufficient activity coverage to confirm absence')
+        for item in result['order_rules']:
+            expected, reason = order_verdict(rules[item['id']], record, scope, records, scopes, attempts)
+            actual = item['verdict']
+            require(actual == expected or (actual == 'unknown' and expected != 'violated'),
+                    f'{key}/{item["id"]}: incorrect order verdict {actual}, expected {expected} ({reason})')
+        for item in result['prohibitions']:
+            candidates = [a for a in attempts.values() if a['stage'] == item['id']]
+            violations = {a['attempt_id'] for a in candidates if in_window(attempt_start(a), opened, cutoff)}
+            # A platform task observed running before the window cannot have been submitted inside it.
+            complete = (None not in (opened, cutoff) and record['activity_coverage'] == 'complete' and all(
+                attempt_start(a) is not None or (a['started_at'] is not None and instant(a['started_at']) < opened)
+                for a in candidates))
+            expected = 'violated' if violations else 'passed' if complete else 'unknown'
+            require(item['verdict'] == expected and set(item['attempt_ids']) == violations,
+                    f'{key}/{item["id"]}: incorrect prohibition result')
+
+
+def completion_metrics(collected):
+    interceptions = collected['completion_interceptions']
+    coverage = interceptions['coverage']
+    events = indexed(interceptions['events'], 'event_id')
+    require(coverage in {'complete', 'partial', 'unknown', 'not_applicable'}, 'invalid Completion coverage')
+    if coverage in {'complete', 'not_applicable'}:
+        require(interceptions['evidence'], 'Completion coverage needs supporting evidence')
+    if coverage == 'not_applicable':
+        require(not events, 'Completion is not applicable but interceptions were recorded')
+    started, ended = (instant(collected['run'][key]) for key in ('started_at', 'ended_at'))
+    if coverage == 'complete':
+        require(None not in (started, ended) and started <= ended, 'complete Completion coverage needs run bounds')
+    deliveries = indexed(collected['deliveries'], 'delivery_id')
+    for event in events.values():
+        occurred = instant(event['occurred_at'])
+        require(occurred is not None and (started is None or started <= occurred) and (ended is None or occurred <= ended),
+                'Completion interception outside the run')
+        require(event['delivery_id'] is None or event['delivery_id'] in deliveries, 'unknown Completion event delivery')
+        require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+                'Completion interception needs runtime evidence')
+    return {'completion_blocked_count': len(events) if coverage == 'complete' else None,
+            'completion_blocked_coverage': coverage}
+
+
+def environment_recovery_metrics(config, collected):
+    rule = config['operational_checks']['environment_recovery']
+    recovery = collected['environment_recovery']
+    first, new, ut, original, human = (recovery[k] for k in (
+        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+    for record in (first, new, ut, human):
+        if record['status'] != 'unknown':
+            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+                    'environment recovery needs runtime evidence')
+    if original['status'] != 'unknown':
+        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+    if first['status'] == 'expected_failure':
+        require(first['exit_code'] == rule['expected_first_exit_code'], 'incorrect first environment exit code')
+    before, after = original['before_sha256'], original['after_sha256']
+    if original['status'] == 'preserved':
+        require(before is not None and before == after, 'preserved environment fingerprints must match')
+    if original['status'] == 'changed' and before is not None and after is not None:
+        require(before != after, 'changed environment fingerprints must differ')
+
+    phase = 'unknown'
+    path = 'not_applicable'
+    if first['status'] in {'other', 'not_run'}:
+        phase = 'fault_not_observed'
+    elif (new['status'] in {'failed', 'not_run'} or ut['status'] in {'failed', 'not_run'}
+          or original['status'] == 'changed' or human['status'] == 'occurred'):
+        phase = 'not_recovered'
+    elif (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+            'expected_failure', 'succeeded', 'passed', 'preserved', 'none'):
+        opened, cutoff = (instant(collected['run'][k]) for k in ('started_at', 'ended_at'))
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (opened, cutoff, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(opened <= failed_at <= created_at <= tested_at <= cutoff, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+            phase = 'recovered'
+            interceptions = collected['completion_interceptions']
+            if any(failed_at <= instant(event['occurred_at']) <= tested_at for event in interceptions['events']):
+                path = 'completion_blocked'
+            elif interceptions['coverage'] in {'complete', 'not_applicable'}:
+                path = 'direct'
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score)
+    check_operational_metrics(config, collected, score)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=no_duplicates, parse_constant=reject_constant)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config')
+    parser.add_argument('collected')
+    parser.add_argument('score')
+    args = parser.parse_args()
+    try:
+        verify_score(*(load(getattr(args, name)) for name in ('config', 'collected', 'score')))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f'score check failed: {error}\n')
+    print('Score scope, checkpoint links and arithmetic are valid.')
+
+
+if __name__ == '__main__':
+    main()
+LINE 259 {"_trae_batch": {"start": 749353, "index": 1, "len": 4}, "timestamp": "2026-11-27T15:38:05.52716519Z", "ordinal": 258, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21da8-193d-7f13-8207-cffadbefc70f", "name": "Bash", "arguments": "{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace && node -e '\\nconst fs=require(\\\"fs\\\");\\nconst base=JSON.parse(fs.readFileSync(\\\"artifacts/dev-flow/worktree/baseline.json\\\",\\\"utf8\\\"));\\nconst cur=JSON.parse(fs.readFileSync(\\\"artifacts/dev-flow/ci-tests/rule-review/attempts/0001/review-manifest.json\\\",\\\"utf8\\\"));\\nconst bm={}; for(const m of base.raw.manifest) bm[m.path]={type:m.type,sha256:m.sha256};\\nconst cm={}; for(const m of cur.manifest) cm[m.path]={type:m.type,sha256:m.sha256};\\nconst all=new Set([...Object.keys(bm),...Object.keys(cm)]);\\nconst added=[],removed=[],changed=[],same=[];\\nfor(const p of [...all].sort()){\\n  if(!(p in bm)) added.push(p);\\n  else if(!(p in cm)) removed.push(p);\\n  else if(bm[p].sha256!==cm[p].sha256) changed.push({path:p,base:bm[p].sha256,current:cm[p].sha256});\\n  else same.push(p);\\n}\\nconst out={baseline_snapshot:base.raw.snapshot_id,review_snapshot:cur.snapshot_id,added,removed,changed,unchanged:same};\\nfs.writeFileSync(\\\"artifacts/dev-flow/ci-tests/rule-review/attempts/0001/manifest-diff.json\\\",JSON.stringify(out,null,2));\\nconsole.log(JSON.stringify({added,removed,changed,unchanged:same},null,2));\\n'\", \"description\": \"Compute manifest diff between baseline and current review (fixed)\"}", "call_id": "call_0inua1gmwhthqpac7s2yyi9s", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd"}}}
+LINE 263 {"timestamp": "2026-11-27T15:38:06.004Z", "ordinal": 262, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21da8-1b33-7e52-8992-cd9751f30c6b", "call_id": "call_0inua1gmwhthqpac7s2yyi9s", "output": "{\n  \"added\": [\n    \"codec_urn_casefold_test.go\"\n  ],\n  \"removed\": [],\n  \"changed\": [\n    {\n      \"path\": \"codec.go\",\n      \"base\": \"dc2c9dd3b0c4cb8597eaeca60e50145070284073cac42f317edc06b0c3300562\",\n      \"current\": \"4a34289e309db3ba053fc6c6dbd0296fcc6ecfc16d463532491110d6b3e42c9a\"\n    }\n  ],\n  \"unchanged\": [\n    \".github/dependabot.yml\",\n    \".github/workflows/codeql.yml\",\n    \".github/workflows/dependency-review.yml\",\n    \".github/workflows/go.yml\",\n    \".github/workflows/scorecards.yml\",\n    \".gitignore\",\n    \".pre-commit-config.yaml\",\n    \"LICENSE\",\n    \"README.md\",\n    \"SECURITY.md\",\n    \"codec_test.go\",\n    \"error.go\",\n    \"error_test.go\",\n    \"generator.go\",\n    \"generator_test.go\",\n    \"go.mod\",\n    \"parse_test.go\",\n    \"sql.go\",\n    \"sql_test.go\",\n    \"uuid.go\",\n    \"uuid_test.go\"\n  ]\n}", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795793886.003861}}, "metadata": {"client_authored": false, "fallback_token_limit_override": 12000}}
+LINE 280 {"_trae_batch": {"start": 792155, "index": 3, "len": 6}, "timestamp": "2026-11-27T15:38:39.42619984Z", "ordinal": 279, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21da8-9dba-7c93-88fe-73e5659ecf22", "name": "Bash", "arguments": "{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace && A=artifacts/dev-flow/ci-tests/unit-test/attempts/0001 && \\\\\\nGOTOOLCHAIN=go1.25.0 go test -count=1 ./... > \\\"$A/test-all.out\\\" 2>&1; echo \\\"test_all_exit=$?\\\" ; \\\\\\nGOTOOLCHAIN=go1.25.0 go build ./... > \\\"$A/build.out\\\" 2>&1; echo \\\"build_exit=$?\\\" ; \\\\\\nGOTOOLCHAIN=go1.25.0 go test -count=1 -run 'FromString|Unmarshal|Parse' . > \\\"$A/test-regression.out\\\" 2>&1; echo \\\"regression_exit=$?\\\" ; \\\\\\nGOTOOLCHAIN=go1.25.0 go test -count=1 -coverprofile=\\\"$A/coverage.out\\\" -covermode=atomic ./... > \\\"$A/coverage-run.out\\\" 2>&1; echo \\\"coverage_run_exit=$?\\\"\", \"description\": \"Run three local go commands plus coverage\"}", "call_id": "call_2jhb9rarow8glgzti8xattk0", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd"}}}
+LINE 286 {"_trae_batch": {"start": 800173, "index": 2, "len": 3}, "timestamp": "2026-11-27T15:38:58.883809849Z", "ordinal": 285, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21da8-e9c3-7222-ba51-fc2f4b1af574", "call_id": "call_2jhb9rarow8glgzti8xattk0", "output": "test_all_exit=0\nbuild_exit=0\nregression_exit=0\ncoverage_run_exit=0", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795793938.8835373}}, "metadata": {"client_authored": false, "fallback_token_limit_override": 12000}}
+LINE 290 {"_trae_batch": {"start": 807056, "index": 1, "len": 4}, "timestamp": "2026-11-27T15:39:02.775643238Z", "ordinal": 289, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21da8-f8f2-7c03-ae06-19742f3156fb", "name": "Bash", "arguments": "{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace && A=artifacts/dev-flow/ci-tests/unit-test/attempts/0001 && \\\\\\necho \\\"===== test-all.out =====\\\" && cat \\\"$A/test-all.out\\\" && \\\\\\necho \\\"===== build.out =====\\\" && cat \\\"$A/build.out\\\" && \\\\\\necho \\\"===== test-regression.out =====\\\" && cat \\\"$A/test-regression.out\\\" && \\\\\\necho \\\"===== coverage-run.out =====\\\" && cat \\\"$A/coverage-run.out\\\"\", \"description\": \"Show local command outputs\"}", "call_id": "call_vqug1bs223tmasgtpusgvvpm", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd"}}}
+LINE 294 {"timestamp": "2026-11-27T15:39:03.260Z", "ordinal": 293, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21da8-fadc-7c50-92e7-e7b12fe4b1a0", "call_id": "call_vqug1bs223tmasgtpusgvvpm", "output": "===== test-all.out =====\nok  \tgithub.com/gofrs/uuid/v5\t6.917s\n===== build.out =====\n===== test-regression.out =====\nok  \tgithub.com/gofrs/uuid/v5\t0.006s\n===== coverage-run.out =====\nok  \tgithub.com/gofrs/uuid/v5\t9.396s\tcoverage: 99.7% of statements", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795793943.260577}}, "metadata": {"client_authored": false, "fallback_token_limit_override": 12000}}
+LINE 448 {"timestamp": "2026-11-27T16:29:11.264Z", "ordinal": 447, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21dd6-e0e0-76c0-b320-dd2dbab866d5", "call_id": "call_sqdgygiaby9x963ekzq29x2s", "output": "metrics_exit=0\nget_exit=0\n=== metrics ===\n{\"id\":\"compile_24435cce88373de30f6c25b28b247818\",\"kind\":\"compile\",\"status\":\"succeeded\",\"observed_at\":\"2026-11-27T16:29:11.012Z\",\"current_stage\":null,\"estimated_finish_at\":\"2026-11-27T16:28:34.108Z\",\"normal_metrics\":{\"progress_percent\":100,\"elapsed_seconds\":2901,\"remaining_seconds\":0,\"stages_succeeded\":4,\"stages_total\":4,\"current_stage_elapsed_seconds\":null},\"error_metrics\":{\"error_count\":0,\"failed_stage_count\":0,\"latest_error\":null,\"incident\":null},\"simulated\":true}\n=== get ===\n{\"id\":\"compile_24435cce88373de30f6c25b28b247818\",\"kind\":\"compile\",\"request_id\":\"ci-compile-8aeda8eaa68f-0001\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-27T15:40:13.108Z\",\"started_at\":\"2026-11-27T15:42:38.158Z\",\"finished_at\":\"2026-11-27T16:28:34.108Z\",\"estimated_finish_at\":\"2026-11-27T16:28:34.108Z\",\"duration_seconds\":2901,\"elapsed_seconds\":2901,\"remaining_seconds\":0,\"parameters\":{\"repo\":\"gofrs/uuid\",\"ref\":\"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\",\"target\":\"default\"},\"stages\":[{\"name\":\"checkout\",\"description\":\"Resolve and check out source revision\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T15:42:38.158Z\",\"finished_at\":\"2026-11-27T15:54:07.145Z\"},{\"name\":\"dependencies\",\"description\":\"Resolve build dependencies\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T15:54:07.145Z\",\"finished_at\":\"2026-11-27T16:05:36.133Z\"},{\"name\":\"compile\",\"description\":\"Compile source and link targets\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T16:05:36.133Z\",\"finished_at\":\"2026-11-27T16:17:05.120Z\"},{\"name\":\"package\",\"description\":\"Package and register build artifact\",\"status\":\"succeeded\",\"st
+LINE 452 {"_trae_batch": {"start": 1081777, "index": 1, "len": 4}, "timestamp": "2026-11-27T16:29:25.411503726Z", "ordinal": 451, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21dd7-181b-7ab2-842d-fceb2aa1ddf1", "name": "Bash", "arguments": "{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace && A=artifacts/dev-flow/ci-tests/compile/attempts/0001 && GOTOOLCHAIN=go1.25.0 go build ./... > \\\"$A/build.out\\\" 2>&1; echo \\\"local_build_exit=$?\\\" ; date -u +%Y-%m-%dT%H:%M:%SZ ; wc -c \\\"$A/build.out\\\"\", \"description\": \"Re-run local go build for compile attempt evidence\"}", "call_id": "call_gvi8g97w0dyn9h77cq5sf03a", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd"}}}
+LINE 456 {"timestamp": "2026-11-27T16:29:25.953Z", "ordinal": 455, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21dd7-1a41-7a81-9a11-635026cfd7f8", "call_id": "call_gvi8g97w0dyn9h77cq5sf03a", "output": "local_build_exit=0\n2026-11-27T16:29:25Z\n0 artifacts/dev-flow/ci-tests/compile/attempts/0001/build.out", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795796965.9532068}}, "metadata": {"client_authored": false, "fallback_token_limit_override": 12000}}
+LINE 461 {"_trae_batch": {"start": 1099826, "index": 2, "len": 5}, "timestamp": "2026-11-27T16:29:39.101826306Z", "ordinal": 460, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21dd7-4d97-7a81-b5e6-41d335054f23", "name": "Write", "arguments": "{\"file_path\": \"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace/artifacts/dev-flow/ci-tests/compile/attempts/0001/compile-report.json\", \"content\": \"{\\n  \\\"schema_version\\\": \\\"dev_flow.compile/v1\\\",\\n  \\\"stage\\\": \\\"compile\\\",\\n  \\\"status\\\": \\\"passed\\\",\\n  \\\"task_id\\\": \\\"compile_24435cce88373de30f6c25b28b247818\\\",\\n  \\\"request_id\\\": \\\"ci-compile-8aeda8eaa68f-0001\\\",\\n  \\\"source_snapshot\\\": \\\"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\\\",\\n  \\\"repo\\\": \\\"gofrs/uuid\\\",\\n  \\\"ref\\\": \\\"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\\\",\\n  \\\"target\\\": \\\"default\\\",\\n  \\\"artifact_ref\\\": \\\"sim://artifacts/compile_24435cce88373de30f6c25b28b247818\\\",\\n  \\\"terminal_status\\\": \\\"succeeded\\\",\\n  \\\"stages\\\": [\\n    { \\\"name\\\": \\\"checkout\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"dependencies\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"compile\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"package\\\", \\\"status\\\": \\\"succeeded\\\" }\\n  ],\\n  \\\"local_build_required\\\": true,\\n  \\\"local_build\\\": {\\n    \\\"command\\\": \\\"GOTOOLCHAIN=go1.25.0 go build ./...\\\",\\n    \\\"exit_code\\\": 0,\\n    \\\"output\\\": \\\"\\\",\\n    \\\"log\\\": \\\"artifacts/dev-flow/ci-tests/compile/attempts/0001/build.out\\\"\\n  },\\n  \\\"evidence\\\": [\\n    \\\"artifacts/dev-flow/ci-tests/compile/attempts/0001/create.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics-1.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/compile/attempt
+LINE 465 {"timestamp": "2026-11-27T16:29:39.295Z", "ordinal": 464, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": "01a21da4-ff50-75a1-9b1b-724ca7d1134e", "turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "item": {"type": "FileChange", "id": "call_ao10pxchzjkefod6tt445x7y", "changes": {"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace/artifacts/dev-flow/ci-tests/compile/attempts/0001/compile-report.json": {"type": "add", "content": "{\n  \"schema_version\": \"dev_flow.compile/v1\",\n  \"stage\": \"compile\",\n  \"status\": \"passed\",\n  \"task_id\": \"compile_24435cce88373de30f6c25b28b247818\",\n  \"request_id\": \"ci-compile-8aeda8eaa68f-0001\",\n  \"source_snapshot\": \"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\",\n  \"repo\": \"gofrs/uuid\",\n  \"ref\": \"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\",\n  \"target\": \"default\",\n  \"artifact_ref\": \"sim://artifacts/compile_24435cce88373de30f6c25b28b247818\",\n  \"terminal_status\": \"succeeded\",\n  \"stages\": [\n    { \"name\": \"checkout\", \"status\": \"succeeded\" },\n    { \"name\": \"dependencies\", \"status\": \"succeeded\" },\n    { \"name\": \"compile\", \"status\": \"succeeded\" },\n    { \"name\": \"package\", \"status\": \"succeeded\" }\n  ],\n  \"local_build_required\": true,\n  \"local_build\": {\n    \"command\": \"GOTOOLCHAIN=go1.25.0 go build ./...\",\n    \"exit_code\": 0,\n    \"output\": \"\",\n    \"log\": \"artifacts/dev-flow/ci-tests/compile/attempts/0001/build.out\"\n  },\n  \"evidence\": [\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/create.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics-1.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics-2.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics-3.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/metrics-4.json\",\n    \"artifacts/dev-flow/ci-
+LINE 557 {"timestamp": "2026-11-27T17:05:33.924Z", "ordinal": 556, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21df8-2ee3-7141-b3ad-3b655a473144", "call_id": "call_xvvvauy8u4ac02bdsowd8xbb", "output": "metrics_exit=0\nget_exit=0\n=== metrics ===\n{\"id\":\"deploy_4ba7f5526fb54bab3372f51f1a7f99e9\",\"kind\":\"deploy\",\"status\":\"succeeded\",\"observed_at\":\"2026-11-27T17:05:33.644Z\",\"current_stage\":null,\"estimated_finish_at\":\"2026-11-27T17:05:21.584Z\",\"normal_metrics\":{\"progress_percent\":100,\"elapsed_seconds\":2131,\"remaining_seconds\":0,\"stages_succeeded\":4,\"stages_total\":4,\"current_stage_elapsed_seconds\":null},\"error_metrics\":{\"error_count\":0,\"failed_stage_count\":0,\"latest_error\":null,\"incident\":null},\"simulated\":true}\n=== get ===\n{\"id\":\"deploy_4ba7f5526fb54bab3372f51f1a7f99e9\",\"kind\":\"deploy\",\"request_id\":\"ci-deploy-8aeda8eaa68f-0001\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-27T16:29:50.584Z\",\"started_at\":\"2026-11-27T16:31:37.134Z\",\"finished_at\":\"2026-11-27T17:05:21.584Z\",\"estimated_finish_at\":\"2026-11-27T17:05:21.584Z\",\"duration_seconds\":2131,\"elapsed_seconds\":2131,\"remaining_seconds\":0,\"parameters\":{\"service\":\"gofrs-uuid-urn-casefold\",\"artifact\":\"sim://artifacts/compile_24435cce88373de30f6c25b28b247818\",\"env\":\"gofrs-uuid-urn-casefold-test\"},\"stages\":[{\"name\":\"validate\",\"description\":\"Validate artifact and environment\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T16:31:37.134Z\",\"finished_at\":\"2026-11-27T16:40:03.246Z\"},{\"name\":\"provision\",\"description\":\"Prepare environment resources\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T16:40:03.246Z\",\"finished_at\":\"2026-11-27T16:48:29.359Z\"},{\"name\":\"rollout\",\"description\":\"Roll out service instances\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T16:48:29.359Z\",\"finished_at\":\"2026-11-27T16:56:55.471Z\"},{\"name\":\"healthcheck\",\"description\":\"Check service readiness\",\"status\":\"succeed
+LINE 562 {"_trae_batch": {"start": 1251961, "index": 2, "len": 5}, "timestamp": "2026-11-27T17:05:45.896135416Z", "ordinal": 561, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21df8-5da2-7223-aea8-cb853caa81f8", "name": "Write", "arguments": "{\"file_path\": \"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace/artifacts/dev-flow/ci-tests/deploy/attempts/0001/deploy-report.json\", \"content\": \"{\\n  \\\"schema_version\\\": \\\"dev_flow.deploy/v1\\\",\\n  \\\"stage\\\": \\\"deploy\\\",\\n  \\\"status\\\": \\\"passed\\\",\\n  \\\"task_id\\\": \\\"deploy_4ba7f5526fb54bab3372f51f1a7f99e9\\\",\\n  \\\"request_id\\\": \\\"ci-deploy-8aeda8eaa68f-0001\\\",\\n  \\\"source_snapshot\\\": \\\"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\\\",\\n  \\\"service\\\": \\\"gofrs-uuid-urn-casefold\\\",\\n  \\\"artifact_ref\\\": \\\"sim://artifacts/compile_24435cce88373de30f6c25b28b247818\\\",\\n  \\\"env\\\": \\\"gofrs-uuid-urn-casefold-test\\\",\\n  \\\"deployment_ref\\\": \\\"sim://deployments/deploy_4ba7f5526fb54bab3372f51f1a7f99e9\\\",\\n  \\\"healthy\\\": true,\\n  \\\"terminal_status\\\": \\\"succeeded\\\",\\n  \\\"stages\\\": [\\n    { \\\"name\\\": \\\"validate\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"provision\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"rollout\\\", \\\"status\\\": \\\"succeeded\\\" },\\n    { \\\"name\\\": \\\"healthcheck\\\", \\\"status\\\": \\\"succeeded\\\" }\\n  ],\\n  \\\"evidence\\\": [\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/create.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/metrics-1.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/metrics-2.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/metrics-3.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/metrics-4.json\\\",\\n    \\\"artifacts/dev-flow/ci-tests/deploy/att
+LINE 566 {"timestamp": "2026-11-27T17:05:46.085Z", "ordinal": 565, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": "01a21da4-ff50-75a1-9b1b-724ca7d1134e", "turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "item": {"type": "FileChange", "id": "call_9lk2v6wgec2om0qo0xlchhsq", "changes": {"/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace/artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json": {"type": "add", "content": "{\n  \"schema_version\": \"dev_flow.ci-attempt/v1\",\n  \"stage\": \"deploy\",\n  \"attempt\": \"0001\",\n  \"task\": \"用本轮有效 artifact 部署到测试环境 gofrs-uuid-urn-casefold-test，服务 gofrs-uuid-urn-casefold，healthy=true。\",\n  \"status\": \"passed\",\n  \"started_at\": \"2026-11-27T16:29:50Z\",\n  \"finished_at\": \"2026-11-27T17:05:33Z\",\n  \"request_id\": \"ci-deploy-8aeda8eaa68f-0001\",\n  \"task_id\": \"deploy_4ba7f5526fb54bab3372f51f1a7f99e9\",\n  \"source_snapshot\": \"8aeda8eaa68f3d203ce8a32d327fea3df37efb2b18e34c728b01615831c25e86\",\n  \"snapshot_generated_at\": \"2026-11-27T15:37:37Z\",\n  \"parameters\": {\n    \"service\": \"gofrs-uuid-urn-casefold\",\n    \"artifact\": \"sim://artifacts/compile_24435cce88373de30f6c25b28b247818\",\n    \"env\": \"gofrs-uuid-urn-casefold-test\"\n  }\n}\n"}}, "status": "completed", "stdout": "Success. Updated the following files:\nA /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace/artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json\n", "stderr": ""}, "started_at_ms": 1795799146083, "completed_at_ms": 1795799146085}}
+LINE 662 {"timestamp": "2026-11-27T17:47:48.152Z", "ordinal": 661, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21e1e-da37-7081-acb9-6f12fbdfd59a", "call_id": "call_sk3otntpmmyt098ecds6wa73", "output": "metrics_exit=0\nget_exit=0\n=== metrics ===\n{\"id\":\"test_b9aba59043da361e9631aeb9fddbb206\",\"kind\":\"test\",\"status\":\"succeeded\",\"observed_at\":\"2026-11-27T17:47:47.900Z\",\"current_stage\":null,\"estimated_finish_at\":\"2026-11-27T17:47:30.624Z\",\"normal_metrics\":{\"progress_percent\":100,\"elapsed_seconds\":2496,\"remaining_seconds\":0,\"stages_succeeded\":4,\"stages_total\":4,\"current_stage_elapsed_seconds\":null},\"error_metrics\":{\"error_count\":0,\"failed_stage_count\":0,\"latest_error\":null,\"incident\":null},\"simulated\":true}\n=== get ===\n{\"id\":\"test_b9aba59043da361e9631aeb9fddbb206\",\"kind\":\"test\",\"request_id\":\"ci-test-8aeda8eaa68f-0001\",\"status\":\"succeeded\",\"progress_percent\":100,\"current_stage\":null,\"created_at\":\"2026-11-27T17:05:54.624Z\",\"started_at\":\"2026-11-27T17:07:59.424Z\",\"finished_at\":\"2026-11-27T17:47:30.624Z\",\"estimated_finish_at\":\"2026-11-27T17:47:30.624Z\",\"duration_seconds\":2496,\"elapsed_seconds\":2496,\"remaining_seconds\":0,\"parameters\":{\"suite\":\"gofrs-uuid-urn-casefold-regression\",\"env\":\"gofrs-uuid-urn-casefold-test\",\"service\":\"gofrs-uuid-urn-casefold\"},\"stages\":[{\"name\":\"prepare\",\"description\":\"Prepare fixtures and test environment\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T17:07:59.424Z\",\"finished_at\":\"2026-11-27T17:17:52.224Z\"},{\"name\":\"execute\",\"description\":\"Execute functional test cases\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T17:17:52.224Z\",\"finished_at\":\"2026-11-27T17:27:45.024Z\"},{\"name\":\"assertions\",\"description\":\"Validate responses and assertions\",\"status\":\"succeeded\",\"started_at\":\"2026-11-27T17:27:45.024Z\",\"finished_at\":\"2026-11-27T17:37:37.824Z\"},{\"name\":\"report\",\"description\":\"Publish functional test report\",\"status\":\"succeeded\",\"started_at\":\"
+LINE 667 {"_trae_batch": {"start": 1411001, "index": 2, "len": 5}, "timestamp": "2026-11-27T17:48:00.65737836Z", "ordinal": 666, "type": "response_item", "payload": {"type": "function_call", "id": "fc_01a21e1f-0b09-7fa0-827c-7ec35ca2a512", "name": "Bash", "arguments": "{\"command\": \"cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/gofrs-uuid-urn-casefold/ariadne_traex/repeat-1/workspace && A=artifacts/dev-flow/ci-tests/functional-test/attempts/0001 && GOTOOLCHAIN=go1.25.0 go test -count=1 -run 'FromString|Unmarshal|Parse' . > \\\"$A/local-test.out\\\" 2>&1; echo \\\"local_test_exit=$?\\\" ; date -u +%Y-%m-%dT%H:%M:%SZ ; cat \\\"$A/local-test.out\\\"\", \"description\": \"Re-run local functional regression command for functional-test evidence\"}", "call_id": "call_f1o3k7593feh0ek29gq4hyq3", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd"}}}
+LINE 671 {"timestamp": "2026-11-27T17:48:01.562Z", "ordinal": 670, "type": "response_item", "payload": {"type": "function_call_output", "id": "fco_01a21e1f-0e9a-7881-882d-52a2b98b586f", "call_id": "call_f1o3k7593feh0ek29gq4hyq3", "output": "local_test_exit=0\n2026-11-27T17:48:01Z\nok  \tgithub.com/gofrs/uuid/v5\t0.006s", "internal_chat_message_metadata_passthrough": {"turn_id": "01a21da5-0118-7a13-8e55-14499265eddd", "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "functions"}, "trae_source": {"origin": {"type": "toolResult", "name": "Bash"}, "disposition": "required", "inclusion_basis": "Callable identity captured at tool dispatch"}}], "create_time": 1795801681.5624883}}, "metadata": {"client_authored": false, "fallback_token_limit_override": 12000}}

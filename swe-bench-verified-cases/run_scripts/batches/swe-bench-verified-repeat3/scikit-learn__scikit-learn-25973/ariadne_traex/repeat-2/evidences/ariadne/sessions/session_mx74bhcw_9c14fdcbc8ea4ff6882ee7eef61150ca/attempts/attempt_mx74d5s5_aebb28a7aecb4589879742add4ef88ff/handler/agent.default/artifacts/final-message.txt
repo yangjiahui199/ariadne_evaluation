@@ -1,0 +1,27 @@
+修复完成，修改保留在工作区中。
+
+## 根因
+
+`SequentialFeatureSelector.fit` 对每个候选特征都会调用一次 `cross_val_score(..., cv=self.cv)`。当 `cv` 是 `LeaveOneGroupOut().split(...)` 这类一次性生成器时，`cross_validate` 内部的 `check_cv` 会把它包装成 `_CVIterableWrapper`，而该包装器在 `__init__` 中执行 `list(cv)`（sklearn/model_selection/_split.py:2357），第一次调用就把生成器耗尽；后续候选特征再调用时得到 0 个 split，`_aggregate_score_dicts` 对空列表取 `scores[0]` 即抛出 `IndexError`。
+
+## 修复（sklearn/feature_selection/_sequential.py）
+
+在 `fit` 中把可迭代 splits 只物化一次，供所有候选特征的交叉验证复用；`None`、整数（`cv=5`）和带 `.split` 的 splitter 对象保持原样传入：
+
+```python
+if (self.cv is not None
+        and not isinstance(self.cv, Integral)
+        and not hasattr(self.cv, "split")):
+    cv = list(self.cv)
+else:
+    cv = self.cv
+```
+
+并将 `cv` 作为参数传给 `_get_best_new_feature_score`，替代原先直接使用 `self.cv`。`self.cv` 本身不被修改（`get_params`/`clone` 行为不变）。
+
+## 测试
+
+- 在 `sklearn/feature_selection/tests/test_sequential.py` 新增回归测试 `test_cv_iterable`（参数化列表与一次性生成器两种形式，使用 `LeaveOneGroupOut().split` 的 splits）。
+- `.swe-bench/run-tests -q`：**74 passed**（含新增测试）。
+- issue 原始复现脚本：修复前复现 `IndexError`，修复后成功输出 `OK [ 0 3 12 14 18]`。
+- 额外验证了行为不变/等价性：`cv=5`、`cv=None`、`cv=KFold(5)`、`cv=StratifiedKFold(5)`（分类器）、forward/backward、`n_jobs=2`、无监督 `y=None` 均与对应可复用 splitter 得到相同 `support_`；生成器 splits 与列表 splits 结果一致。

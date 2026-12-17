@@ -1,0 +1,39 @@
+完成。本轮按 FIFO 淘汰策略完成变更、本地 review 与单元测试，结果如下。
+
+## 变更内容
+
+**1. `jmespath/parser.py`（缓存逻辑）**
+
+审查发现基线已有正确的 FIFO 淘汰实现，`parse()` 缓存命中时直接返回（不重排），未命中时插入后 `_free_cache_entries()` 通过 `next(iter(self._CACHE))` 删除最早插入的一项（Python 3.7+ dict 保持插入序），满足“满时淘汰最旧项 / 命中不重排 / 不批量清空”三项要求，默认上限 `_MAX_SIZE = 512` 保留。本轮仅移除因改用 FIFO 而失效的死代码 `import random`（原随机抽样淘汰的遗留，全文件已无引用）。
+
+**2. `tests/test_parser.py`（回归测试）**
+
+新增 `TestParserCacheFIFO`，三条用例：
+- `test_evicts_oldest_entry_when_full` —— 满时淘汰最旧项
+- `test_cache_hit_does_not_reorder_entries` —— 命中不重排（命中最旧项后它仍是最先被淘汰的）
+- `test_eviction_removes_one_entry_at_a_time` —— 不批量清空（连续插入后缓存恒为容量上限，仅保留最近 N 项）
+
+**3. `CHANGELOG.rst`**
+
+新增 `Unreleased` 段落，记录 FIFO 淘汰行为：容量达 512 时先淘汰单个最旧项再加入新结果，命中不重排。
+
+三条新增回归测试单独运行全部通过（`Ran 3 tests ... OK`）。
+
+## 单元测试结果（已保存）
+
+命令：
+```
+python3 -m unittest tests.test_parser tests.test_search
+```
+
+- 退出码：`1`
+- 结果：`Ran 50 tests in 0.134s — FAILED (failures=1, skipped=1)`
+
+唯一失败为**预先存在**的并发竞争用例，与本轮 FIFO 变更无关：
+
+```
+FAIL: test_thread_safety_of_cache (tests.test_parser.TestParserCaching.test_thread_safety_of_cache)
+AssertionError: Lists differ: [KeyError('MUV')] != []
+```
+
+该用例暴露的是背景中已提示的缓存淘汰竞争：`_free_cache_entries()` 在多线程并发下，`del self._CACHE[oldest_key]` 可能因最旧项已被另一执行者移除而抛 `KeyError`（或 `RuntimeError: dictionary changed size during iteration`，多次运行可复现两种形态）。这属于缓存淘汰的并发安全，不在本轮“FIFO 淘汰策略”范围内，因此未在本轮改动。本轮新增的 FIFO 回归测试及其余用例均通过。

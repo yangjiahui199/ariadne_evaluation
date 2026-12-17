@@ -1,0 +1,170 @@
+1241:    def build_filter(self, filter_expr, branch_negated=False, current_negated=False,
+1242-                     can_reuse=None, allow_joins=True, split_subq=True,
+1243-                     check_filterable=True):
+1244-        """
+1245-        Build a WhereNode for a single filter clause but don't add it
+1246-        to this Query. Query.add_q() will then add this filter to the where
+1247-        Node.
+1248-
+1249-        The 'branch_negated' tells us if the current branch contains any
+1250-        negations. This will be used to determine if subqueries are needed.
+1251-
+1252-        The 'current_negated' is used to determine if the current filter is
+1253-        negated or not and this will be used to determine if IS NULL filtering
+1254-        is needed.
+1255-
+1256-        The difference between current_negated and branch_negated is that
+1257-        branch_negated is set on first negation, but current_negated is
+1258-        flipped for each negation.
+1259-
+1260-        Note that add_filter will not do any negating itself, that is done
+1261-        upper in the code by add_q().
+1262-
+1263-        The 'can_reuse' is a set of reusable joins for multijoins.
+1264-
+1265-        The method will create a filter clause that can be added to the current
+1266-        query. However, if the filter isn't added to the query then the caller
+1267-        is responsible for unreffing the joins used.
+1268-        """
+1269-        if isinstance(filter_expr, dict):
+1270-            raise FieldError("Cannot parse keyword query as dict")
+1271-        if isinstance(filter_expr, Q):
+1272-            return self._add_q(
+1273-                filter_expr,
+1274-                branch_negated=branch_negated,
+1275-                current_negated=current_negated,
+1276-                used_aliases=can_reuse,
+1277-                allow_joins=allow_joins,
+1278-                split_subq=split_subq,
+1279-                check_filterable=check_filterable,
+1280-            )
+1281-        if hasattr(filter_expr, 'resolve_expression'):
+1282-            if not getattr(filter_expr, 'conditional', False):
+1283-                raise TypeError('Cannot filter against a non-conditional expression.')
+1284-            condition = filter_expr.resolve_expression(self, allow_joins=allow_joins)
+1285-            if not isinstance(condition, Lookup):
+1286-                condition = self.build_lookup(['exact'], condition, True)
+1287-            return WhereNode([condition], connector=AND), []
+1288-        arg, value = filter_expr
+1289-        if not arg:
+1290-            raise FieldError("Cannot parse keyword query %r" % arg)
+1291-        lookups, parts, reffed_expression = self.solve_lookup_type(arg)
+1292-
+1293-        if check_filterable:
+1294-            self.check_filterable(reffed_expression)
+1295-
+1296-        if not allow_joins and len(parts) > 1:
+1297-            raise FieldError("Joined field references are not permitted in this query")
+1298-
+1299-        pre_joins = self.alias_refcount.copy()
+1300-        value = self.resolve_lookup_value(value, can_reuse, allow_joins)
+1301-        used_joins = {k for k, v in self.alias_refcount.items() if v > pre_joins.get(k, 0)}
+1302-
+1303-        if check_filterable:
+1304-            self.check_filterable(value)
+1305-
+1306-        if reffed_expression:
+1307-            condition = self.build_lookup(lookups, reffed_expression, value)
+1308-            return WhereNode([condition], connector=AND), []
+1309-
+1310-        opts = self.get_meta()
+1311-        alias = self.get_initial_alias()
+1312-        allow_many = not branch_negated or not split_subq
+1313-
+1314-        try:
+1315-            join_info = self.setup_joins(
+1316-                parts, opts, alias, can_reuse=can_reuse, allow_many=allow_many,
+1317-            )
+1318-
+1319-            # Prevent iterator from being consumed by check_related_objects()
+1320-            if isinstance(value, Iterator):
+1321-                value = list(value)
+1322-            self.check_related_objects(join_info.final_field, value, join_info.opts)
+1323-
+1324-            # split_exclude() needs to know which joins were generated for the
+1325-            # lookup parts
+1326-            self._lookup_joins = join_info.joins
+1327-        except MultiJoin as e:
+1328-            return self.split_exclude(filter_expr, can_reuse, e.names_with_path)
+1329-
+1330-        # Update used_joins before trimming since they are reused to determine
+1331-        # which joins could be later promoted to INNER.
+1332-        used_joins.update(join_info.joins)
+1333-        targets, alias, join_list = self.trim_joins(join_info.targets, join_info.joins, join_info.path)
+1334-        if can_reuse is not None:
+1335-            can_reuse.update(join_list)
+1336-
+1337-        if join_info.final_field.is_relation:
+1338-            # No support for transforms for relational fields
+1339-            num_lookups = len(lookups)
+1340-            if num_lookups > 1:
+1341-                raise FieldError('Related Field got invalid lookup: {}'.format(lookups[0]))
+1342-            if len(targets) == 1:
+1343-                col = self._get_col(targets[0], join_info.final_field, alias)
+1344-            else:
+1345-                col = MultiColSource(alias, targets, join_info.targets, join_info.final_field)
+1346-        else:
+1347-            col = self._get_col(targets[0], join_info.final_field, alias)
+1348-
+1349-        condition = self.build_lookup(lookups, col, value)
+1350-        lookup_type = condition.lookup_name
+1351-        clause = WhereNode([condition], connector=AND)
+1352-
+1353-        require_outer = lookup_type == 'isnull' and condition.rhs is True and not current_negated
+1354-        if current_negated and (lookup_type != 'isnull' or condition.rhs is False) and condition.rhs is not None:
+1355-            require_outer = True
+1356-            if lookup_type != 'isnull':
+1357-                # The condition added here will be SQL like this:
+1358-                # NOT (col IS NOT NULL), where the first NOT is added in
+1359-                # upper layers of code. The reason for addition is that if col
+1360-                # is null, then col != someval will result in SQL "unknown"
+1361-                # which isn't the same as in Python. The Python None handling
+--
+1427:    def build_filtered_relation_q(self, q_object, reuse, branch_negated=False, current_negated=False):
+1428-        """Add a FilteredRelation object to the current filter."""
+1429-        connector = q_object.connector
+1430-        current_negated ^= q_object.negated
+1431-        branch_negated = branch_negated or q_object.negated
+1432-        target_clause = WhereNode(connector=connector, negated=q_object.negated)
+1433-        for child in q_object.children:
+1434-            if isinstance(child, Node):
+1435-                child_clause = self.build_filtered_relation_q(
+1436-                    child, reuse=reuse, branch_negated=branch_negated,
+1437-                    current_negated=current_negated,
+1438-                )
+1439-            else:
+1440-                child_clause, _ = self.build_filter(
+1441-                    child, can_reuse=reuse, branch_negated=branch_negated,
+1442-                    current_negated=current_negated,
+1443-                    allow_joins=True, split_subq=False,
+1444-                )
+1445-            target_clause.add(child_clause, connector)
+1446-        return target_clause
+1447-
+1448-    def add_filtered_relation(self, filtered_relation, alias):
+1449-        filtered_relation.alias = alias
+1450-        lookups = dict(get_children_from_q(filtered_relation.condition))
+1451-        relation_lookup_parts, relation_field_parts, _ = self.solve_lookup_type(filtered_relation.relation_name)
+1452-        if relation_lookup_parts:
+1453-            raise ValueError(
+1454-                "FilteredRelation's relation_name cannot contain lookups "
+1455-                "(got %r)." % filtered_relation.relation_name
+1456-            )
+1457-        for lookup in chain(lookups):
+1458-            lookup_parts, lookup_field_parts, _ = self.solve_lookup_type(lookup)
+1459-            shift = 2 if not lookup_parts else 1
+1460-            lookup_field_path = lookup_field_parts[:-shift]
+1461-            for idx, lookup_field_part in enumerate(lookup_field_path):
+1462-                if len(relation_field_parts) > idx:
+1463-                    if relation_field_parts[idx] != lookup_field_part:
+1464-                        raise ValueError(
+1465-                            "FilteredRelation's condition doesn't support "
+1466-                            "relations outside the %r (got %r)."
+1467-                            % (filtered_relation.relation_name, lookup)
+1468-                        )
+1469-                else:
+1470-                    raise ValueError(
+1471-                        "FilteredRelation's condition doesn't support nested "
+1472-                        "relations deeper than the relation_name (got %r for "
+1473-                        "%r)." % (lookup, filtered_relation.relation_name)
+1474-                    )

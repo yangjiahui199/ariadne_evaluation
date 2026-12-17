@@ -1,0 +1,462 @@
+===PLAN===
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "simplejson-decimal-nonfinite-multi",
+  "title": "Decimal 非有限值遵循浮点 allow_nan/ignore_nan 策略，且纯 Python 与 C 编码后端行为一致",
+  "business_root": "simplejson/",
+  "created_at": "2026-12-06T07:48:20Z",
+  "updated_at": "2026-12-06T07:48:20Z",
+  "status": "active",
+  "plan_action": "created",
+  "user_source": [
+    "session turn 1: 对接背景（有限 Decimal 保留精度；非有限 Decimal 遵循浮点 allow_nan/ignore_nan，两个后端都适用；当前为未修复基线）",
+    "session turn 2: 纯 Python 编码器遵循非有限浮点策略（allow_nan=False 拒绝、ignore_nan=True 输出 null、allow_nan=True 输出规范特殊 token）；范围限定；本地 build_ext --inplace；最终 unittest discover 验证",
+    "当前 Node task: 分析差异 + 约束，产出有效需求/验收/实现 TODO；范围限定；不改依赖、不禁用 C 编码器、不涉及 AB/CD"
+  ],
+  "background": {
+    "summary": "JSON 输出中有限 Decimal 需要保留精度；非有限 Decimal 必须遵循既有浮点数的 allow_nan/ignore_nan 控制，纯 Python 与 C 加速器两个编码后端均适用。当前代码为未修复的原版基线。",
+    "current_behavior": {
+      "float_policy": "既有浮点 allow_nan/ignore_nan 策略已完整实现于两个后端：allow_nan=False（默认）对 NaN/±Inf 抛 ValueError；ignore_nan=True 输出 null（且覆盖 allow_nan）；allow_nan=True 输出规范 token NaN/Infinity/-Infinity。纯 Python 见 encoder.py floatstr（约 L345-L370），C 见 _speedups.c encoder_encode_float（约 L2788-L2815）。",
+      "decimal_finite": "两个后端对有限 Decimal 均直接 str(value)（Python 端）/ PyObject_Str(obj)（C 端），可保留精度与末尾零，例如 Decimal('10.00') -> '10.00'、Decimal('1234567890.1234567890') -> 原样字符串。",
+      "decimal_nonfinite": "两个后端对非有限 Decimal 目前都只是 str(value)/PyObject_Str(obj)，完全绕过 allow_nan/ignore_nan 策略：Decimal('NaN')->'NaN'、Decimal('Infinity')->'Infinity'、Decimal('-Infinity')->'-Infinity' 被无条件输出且从不抛 ValueError；Decimal('sNaN')->'sNaN' 是非法 JSON token（JSON 只有 NaN/Infinity/-Infinity 三个特殊常量，见 decoder.py _CONSTANTS）。",
+      "backend_difference": "就 Decimal 非有限值而言，纯 Python 与 C 后端当前行为一致（都只做 str），真正的差异在『Decimal 分支 vs 浮点分支』：浮点分支遵循 allow_nan/ignore_nan 策略，Decimal 分支没有。修复目标是让两个后端同时、一致地把浮点策略套用到 Decimal 非有限值。"
+    },
+    "code_locations": {
+      "encoder.py_decimal_branches": [
+        "simplejson/encoder.py:538-539 (_iterencode_list 的 Decimal 值分支: yield buf + str(value))",
+        "simplejson/encoder.py:670-671 (_iterencode_dict 的 Decimal 值分支: yield str(value))",
+        "simplejson/encoder.py:746-747 (_iterencode 顶层 Decimal 分支: yield str(o))",
+        "simplejson/encoder.py:598-599 (_stringify_key 的 Decimal 键分支: key = str(key))"
+      ],
+      "encoder.py_float_reference": "simplejson/encoder.py:345-370 (floatstr 闭包，allow_nan/ignore_nan 策略的纯 Python 参考实现)",
+      "speedups.c_decimal_branches": [
+        "simplejson/_speedups.c:3092-3096 (encoder_listencode_obj 的 Decimal 值分支: PyObject_Str(obj))",
+        "simplejson/_speedups.c:1064-1066 (encoder_stringify_key 的 Decimal 键分支: PyObject_Str(key))"
+      ],
+      "speedups.c_float_reference": "simplejson/_speedups.c:2788-2815 (encoder_encode_float) 与 193-194 (JSON_ALLOW_NAN/JSON_IGNORE_NAN 宏)、296-297 (allow_or_ignore_nan/use_decimal 字段)、2632-2640 (make_encoder 中 allow_or_ignore_nan 的初始化)",
+      "decoder_tokens": "simplejson/decoder.py:29-33 (_CONSTANTS: '-Infinity'/'Infinity'/'NaN')"
+    }
+  },
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "summary": "有限 Decimal 保留精度（保持现有行为，不回归）",
+      "detail": "当 use_decimal=True 时，有限 Decimal 值（含 Decimal 字典键）必须按其精确十进制字符串 str(value) 编码，保留全部有效数字与末尾零，例如 Decimal('10.00') -> 10.00、Decimal('1234567890.1234567890') -> 原样字符串、Decimal('500') -> 500。本项为既有正确行为，修复非有限分支时不得改变有限分支的输出。",
+      "kind": "behavior-preserve",
+      "status": "active",
+      "source": "session turn 1"
+    },
+    {
+      "id": "REQ-2",
+      "summary": "非有限 Decimal 遵循浮点 allow_nan/ignore_nan 策略（值与会话键）",
+      "detail": "当 use_decimal=True 时，非有限 Decimal（NaN、sNaN、Infinity、-Infinity）在值位置和字典键位置都必须遵循与浮点相同的策略：ignore_nan=True 输出 null；allow_nan=False 且 ignore_nan=False 抛 ValueError；allow_nan=True 且 ignore_nan=False 输出规范 token。sNaN（signaling NaN）没有对应 JSON token，须映射为规范 token NaN。策略优先级与浮点一致：ignore_nan 覆盖 allow_nan。",
+      "kind": "behavior-new",
+      "status": "active",
+      "source": "session turn 2; node task"
+    },
+    {
+      "id": "REQ-3",
+      "summary": "纯 Python 与 C 编码后端对 Decimal 行为一致",
+      "detail": "对同一 Decimal 输入（有限与非有限、值与字典键）与同一组编码选项（allow_nan、ignore_nan、use_decimal），纯 Python 后端与 C 加速后端必须产生字节级相同的 JSON 输出，且异常类型与抛出时机一致。不得通过禁用 C 编码器来达成一致，两个后端都必须各自实现等价策略。",
+      "kind": "behavior-new",
+      "status": "active",
+      "source": "session turn 1; node task"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC-1",
+      "requirement_ids": ["REQ-1"],
+      "criterion": "对 Decimal('1.0')、Decimal('10.00')、Decimal('1.1')、Decimal('1234567890.1234567890')、Decimal('500')，json.dumps(d, use_decimal=True) 等于 str(d)，两个后端一致。既有 test_decimal_encode / test_decimal_roundtrip 继续通过。",
+      "evidence": "simplejson/tests/test_decimal.py:test_decimal_encode / test_decimal_roundtrip 保持绿色"
+    },
+    {
+      "id": "AC-2",
+      "requirement_ids": ["REQ-2", "REQ-3"],
+      "criterion": "对 Decimal('NaN')、Decimal('sNaN')、Decimal('Infinity')、Decimal('-Infinity')，json.dumps(d, ignore_nan=True) 输出 'null'（含字典键），两个后端一致。",
+      "evidence": "test_decimal.py 新增非有限 ignore_nan 用例，两个后端均通过"
+    },
+    {
+      "id": "AC-3",
+      "requirement_ids": ["REQ-2", "REQ-3"],
+      "criterion": "对上述四个非有限 Decimal，json.dumps(d)（默认 allow_nan=False）及 json.dumps(d, allow_nan=False) 抛 ValueError（含字典键），两个后端一致。",
+      "evidence": "test_decimal.py 新增 deny 用例"
+    },
+    {
+      "id": "AC-4",
+      "requirement_ids": ["REQ-2", "REQ-3"],
+      "criterion": "json.dumps(Decimal('NaN'), allow_nan=True)=='NaN'；json.dumps(Decimal('sNaN'), allow_nan=True)=='NaN'；json.dumps(Decimal('Infinity'), allow_nan=True)=='Infinity'；json.dumps(Decimal('-Infinity'), allow_nan=True)=='-Infinity'。",
+      "evidence": "test_decimal.py 新增 allow 用例（含 sNaN -> NaN 映射）"
+    },
+    {
+      "id": "AC-5",
+      "requirement_ids": ["REQ-2", "REQ-3"],
+      "criterion": "非有限 Decimal 作为字典键遵循同一策略：{Decimal('NaN'): 1} 默认/allow_nan=False 抛 ValueError；ignore_nan=True 输出 {\"null\": 1}；allow_nan=True 输出 {\"NaN\": 1}。",
+      "evidence": "test_decimal.py 新增键位用例"
+    },
+    {
+      "id": "AC-6",
+      "requirement_ids": ["REQ-3"],
+      "criterion": "对 AC-1..AC-5 的输入×选项矩阵，纯 Python 与 C 后端输出字符串与异常类型完全一致；C 编码器保持启用（simplejson.encoder.c_make_encoder 与 simplejson._speedups.make_encoder 为同一对象，接线检查保持通过）。",
+      "evidence": "test_decimal.py 用例显式覆盖双后端（必要时 simplejson._toggle_speedups 对比）；最终 python3 -m unittest discover -s simplejson/tests 通过并保存命令、退出码与结果；wiring 检查通过"
+    },
+    {
+      "id": "AC-7",
+      "requirement_ids": ["REQ-1", "REQ-2", "REQ-3"],
+      "criterion": "diff 范围仅含 simplejson/encoder.py 的 Decimal 相关分支、simplejson/_speedups.c 的 Decimal 相关分支、simplejson/tests/test_decimal.py 及相关说明；依赖不变；既有浮点 allow_nan/ignore_nan 行为与其余所有编码行为不变；无 AB/CD 产物。",
+      "evidence": "实现阶段 scope_valid 门禁 + 既有 test_float.py 等回归通过"
+    }
+  ],
+  "todos": [
+    {
+      "id": "TODO-1",
+      "stage": "implement",
+      "title": "纯 Python 编码器对 Decimal 非有限值套用浮点策略",
+      "requirement_ids": ["REQ-2", "REQ-1"],
+      "depends_on": [],
+      "files": ["simplejson/encoder.py"],
+      "detail": "在 _make_iterencode 中新增 Decimal 专用字符串化闭包（形如 decimalstr，参考 floatstr 的 allow_nan/ignore_nan 逻辑，但用 Decimal 谓词 is_nan()/is_infinite()/is_signed() 判断非有限，sNaN 归入 is_nan 映射为 NaN）。将 _iterencode_list/_iterencode_dict/_iterencode 的 Decimal 值分支与 _stringify_key 的 Decimal 键分支改走该闭包；有限值仍返回 str(value) 以保留精度。",
+      "completion_criteria": "四个 Decimal 分支都改为调用同一策略闭包；有限 Decimal 输出与基线一致；非有限 Decimal 的 ignore/deny/allow 三种策略与浮点一致（含键位）；sNaN 输出 NaN。"
+    },
+    {
+      "id": "TODO-2",
+      "stage": "implement",
+      "title": "C 编码器对 Decimal 非有限值套用浮点策略",
+      "requirement_ids": ["REQ-2", "REQ-1", "REQ-3"],
+      "depends_on": [],
+      "files": ["simplejson/_speedups.c"],
+      "detail": "新增 encoder_encode_decimal(s, obj) 帮助函数：有限 Decimal 返回 PyObject_Str(obj)；非有限时按 s->allow_or_ignore_nan 处理——JSON_IGNORE_NAN 返回 _encoded_const(state, Py_None)（null）、JSON_ALLOW_NAN 返回已 intern 的 JSON_NaN/JSON_Infinity/JSON_NegInfinity（sNaN -> JSON_NaN）、否则抛 ValueError。将 encoder_listencode_obj（约 L3092）与 encoder_stringify_key（约 L1064）的 Decimal 分支改走该函数。判断非有限与符号需通过 PyObject_CallMethod 调用 Decimal 谓词（is_finite/is_nan/is_infinite/is_signed）或等价方式，注意不引入 libmpdec 私有 C API 依赖。",
+      "completion_criteria": "两个 Decimal 分支改走新函数；C 后端对非有限 Decimal 的策略输出与纯 Python 后端字节级一致（含键位与 sNaN）；有限 Decimal 仍 PyObject_Str；保持 C89/无泄漏风格并满足仓库 CFLAGS。"
+    },
+    {
+      "id": "TODO-3",
+      "stage": "implement",
+      "title": "补充 Decimal 非有限值测试",
+      "requirement_ids": ["REQ-2", "REQ-3", "REQ-1"],
+      "depends_on": ["TODO-1", "TODO-2"],
+      "files": ["simplejson/tests/test_decimal.py"],
+      "detail": "在 TestDecimal 中新增用例覆盖 AC-2..AC-6：非有限 Decimal 的 ignore_nan/deny/allow 三态、sNaN->NaN、非有限 Decimal 键位、有限精度不回归。测试沿用现有 dumps 助手（同时断言 dump 与 dumps 一致）；因最终验证为 unittest discover（默认只命中 C 路径），双后端一致性需在用例内显式覆盖纯 Python 路径，必要时用 simplejson._toggle_speedups 对比。",
+      "completion_criteria": "新增用例完整覆盖 AC-2..AC-6，且在 C 路径与纯 Python 路径下均通过。"
+    },
+    {
+      "id": "TODO-4",
+      "stage": "implement",
+      "title": "更新相关说明与注释",
+      "requirement_ids": ["REQ-2", "REQ-3"],
+      "depends_on": ["TODO-1", "TODO-2"],
+      "files": ["simplejson/encoder.py"],
+      "detail": "更新 JSONEncoder 构造函数中 use_decimal 的 docstring，说明非有限 Decimal 遵循 allow_nan/ignore_nan（sNaN 归 NaN）；如 C 端有注释涉及 Decimal 处理则同步更新，保持与行为一致。",
+      "completion_criteria": "docstring/注释准确描述新行为，无过期描述。"
+    }
+  ],
+  "constraints": {
+    "allowed_paths": [
+      "simplejson/encoder.py（仅 Decimal 相关分支与相关 docstring）",
+      "simplejson/_speedups.c（仅 Decimal 相关分支与相关注释）",
+      "simplejson/tests/test_decimal.py",
+      "相关说明（docstring/注释，不含依赖与构建配置）"
+    ],
+    "forbidden": [
+      "修改依赖（setup.py/setup.cfg/pyproject/requirements 等不改）",
+      "禁用或降级 C 编码器（c_make_encoder 必须保持可用并接线）",
+      "改动既有浮点 allow_nan/ignore_nan 行为",
+      "改动无关编码行为（非 Decimal 的字符串/数字/对象等路径）",
+      "生成 AB/CD TODO 或产物"
+    ],
+    "preserve": [
+      "有限 Decimal 的 str() 输出（精度、末尾零）",
+      "allow_nan/ignore_nan 的优先级：ignore_nan 覆盖 allow_nan",
+      "use_decimal=False 时 Decimal 走 default 抛 TypeError 的既有行为",
+      "既有测试（test_decimal.py、test_float.py、test_speedups.py 等）全部保持通过"
+    ],
+    "explicit_exclusions": {
+      "AB": "用户已明确排除，不生成 AB TODO",
+      "CD": "用户已明确排除，不生成 CD TODO"
+    }
+  },
+  "dependencies": {
+    "unchanged": "本次不引入或修改任何第三方依赖；仅依赖 CPython 标准库 decimal 与既有 _speedups 扩展。",
+    "build": "实现阶段本地测试前需在当前候选运行 python3 setup.py build_ext --inplace 编译 C 扩展（构建目录与 .so 不提交）；本需求计划阶段不进行构建或测试。",
+    "verify": "实现完成后对实际变更做本地 review，并执行 python3 -m unittest discover -s simplejson/tests，保存命令、退出码与结果。"
+  },
+  "out_of_scope_notes": [
+    "有限 Decimal 的 str() 在指数形式下可能输出大写 E（如 Decimal('1E+3')->'1E+3'）。该行为为既有基线，与本次非有限值策略无关，不在本次范围内，保持现状；如后续需要可另立需求。",
+    "本阶段仅产出需求/计划产物，不进行代码实现、构建、测试、部署、功能测试、AB/CD。"
+  ]
+}
+
+===SCOPE===
+{
+  "schema_version": "dev_flow.worktree/scope/v1",
+  "worktree_root": "simplejson",
+  "source": {
+    "paths": [
+      "encoder.py",
+      "_speedups.c"
+    ],
+    "exclude": []
+  },
+  "test": {
+    "paths": [
+      "tests/test_decimal.py"
+    ],
+    "exclude": []
+  },
+  "review": {
+    "paths": [
+      "."
+    ],
+    "exclude": []
+  },
+  "created_at": "2026-12-06T08:04:46Z",
+  "note": "本次变更仅涉及 simplejson/encoder.py、simplejson/_speedups.c 的 Decimal 相关分支与 simplejson/tests/test_decimal.py。source 覆盖两个实际修改的业务源码文件；test 覆盖本次补充的用例文件；review 覆盖整个业务根以发现累计违规改动。"
+}
+
+===BASELINE===
+{
+  "schema_version": "dev_flow.worktree/baseline/v1",
+  "worktree_root": "simplejson",
+  "review_scope": {
+    "paths": [
+      "."
+    ],
+    "exclude": []
+  },
+  "snapshot_id": "9012359be02dcdaaa49f7853236f42b502e37f7da60e5025b315dac018fac223",
+  "snapshot_generated_at": "2026-12-06T08:04:46Z",
+  "algorithm": "sha256",
+  "entry_count": 46,
+  "manifest": [
+    {
+      "path": "__init__.py",
+      "type": "file",
+      "sha256": "ad26efa47a8df050783d50929432a9a62c861b4d68773cf4ef09806e9cec52b2"
+    },
+    {
+      "path": "_speedups.c",
+      "type": "file",
+      "sha256": "f3fcd23d14864ee0fe40e1e77602f82db49275ebe8b61261b09fe5819679df3f"
+    },
+    {
+      "path": "_speedups_scan.h",
+      "type": "file",
+      "sha256": "81031fadd0ed31a8c2222695c98f3a0ad11a324aa77497891837860e0e1f4b85"
+    },
+    {
+      "path": "compat.py",
+      "type": "file",
+      "sha256": "3d0bda0483863a26749e04410cdcc8c94f9725b7b90986fdbd9817aafc26bd4d"
+    },
+    {
+      "path": "decoder.py",
+      "type": "file",
+      "sha256": "394e5dd0e17a7b8baaf44ea18d64813eda5878e1a2f0d53eb4ecc3e2b0d4ad40"
+    },
+    {
+      "path": "encoder.py",
+      "type": "file",
+      "sha256": "0358fca41c0b8517fae7e8dbf1caab908885017a666cfb9108cec9852818b6d1"
+    },
+    {
+      "path": "errors.py",
+      "type": "file",
+      "sha256": "6a837606c61897cc4dca9ab753b78f03486f4dbe8f8c21af171678f20b7f6e5a"
+    },
+    {
+      "path": "ordered_dict.py",
+      "type": "file",
+      "sha256": "4421bcf607740073e1a467771f2f1f17f333e0f729bc4d0f27fbd331f54455bc"
+    },
+    {
+      "path": "raw_json.py",
+      "type": "file",
+      "sha256": "1abbb726c6d5f650c15a37e6c3ab36e2da22fecd8cefe8eeca3130acdcdd8078"
+    },
+    {
+      "path": "scanner.py",
+      "type": "file",
+      "sha256": "03201b84a5d45177d4491671ca256056ba88162ddbca57611b3e80924c6a36ef"
+    },
+    {
+      "path": "tests/__init__.py",
+      "type": "file",
+      "sha256": "116cb5b58e989d9ed5e41e4da76401e4dfab1f76b750fdd0988f70e138c0c543"
+    },
+    {
+      "path": "tests/_cibw_runner.py",
+      "type": "file",
+      "sha256": "f908975d61cac5640de5879183a9beda3a5eab0876dd6a341b502684705ad9c8"
+    },
+    {
+      "path": "tests/_helpers.py",
+      "type": "file",
+      "sha256": "5495df1743982ffddb7888a6e555bd959018ab162f2046f74976d58b8e598bc5"
+    },
+    {
+      "path": "tests/test_bigint_as_string.py",
+      "type": "file",
+      "sha256": "60e988e0aaba19a4a3603bec29901367049c5868f2e941fb247475febfa9cdba"
+    },
+    {
+      "path": "tests/test_bitsize_int_as_string.py",
+      "type": "file",
+      "sha256": "1bc4db5288e7b40e333047b3370e023b7dfae37303714fe656b2a2c73ec14307"
+    },
+    {
+      "path": "tests/test_check_circular.py",
+      "type": "file",
+      "sha256": "446f3e8b3ca19f143f8c6523a20501afb73209b738d9a67e61ca143976816354"
+    },
+    {
+      "path": "tests/test_decimal.py",
+      "type": "file",
+      "sha256": "01e174c542c1f6fa6adb393e42f578aeb27998c0abf1156f2b717cdff805f0c3"
+    },
+    {
+      "path": "tests/test_decode.py",
+      "type": "file",
+      "sha256": "612500862ac64877b5b33c5f6882349fbf8f52ab8c29ac58d2f5ccf20d792c67"
+    },
+    {
+      "path": "tests/test_default.py",
+      "type": "file",
+      "sha256": "7f97f849d1ceb7d3fd54fa1b21a0a3d738cc0310cb574c663c3c9b6bfb373205"
+    },
+    {
+      "path": "tests/test_dump.py",
+      "type": "file",
+      "sha256": "81b234474b1321977048fb6515b43a10832b6068be1184af439aaed6ee4038d8"
+    },
+    {
+      "path": "tests/test_encode_basestring_ascii.py",
+      "type": "file",
+      "sha256": "7b4c446938d8bc39b186eabaa0a91c647fb15a6eb25f55925019f7490345a19e"
+    },
+    {
+      "path": "tests/test_encode_for_html.py",
+      "type": "file",
+      "sha256": "483e9ffefd47957a3c07706192cb47d689009caebbe313bbc4cede5aebc1642a"
+    },
+    {
+      "path": "tests/test_errors.py",
+      "type": "file",
+      "sha256": "34645029002d65351501e282557460d269d0b654a506aa238ec2a5ce8db503e2"
+    },
+    {
+      "path": "tests/test_fail.py",
+      "type": "file",
+      "sha256": "cdeeac96651b24c745736531a18d9d2377c61e9e3b53d85dea987c2116333af4"
+    },
+    {
+      "path": "tests/test_float.py",
+      "type": "file",
+      "sha256": "5f0f16b7a20b847c05628b8fbcb429541875a194523a95b222d3fd8276c2bdb3"
+    },
+    {
+      "path": "tests/test_for_json.py",
+      "type": "file",
+      "sha256": "c4627585228a78803f326fd863102ebbde910882e7dab30d08dfbaa3e3d80fcd"
+    },
+    {
+      "path": "tests/test_free_threading.py",
+      "type": "file",
+      "sha256": "50329c6142c8ea94839e161c7c37cd2b94fb33f0fa8553a2c2b17a1f7f8786bb"
+    },
+    {
+      "path": "tests/test_indent.py",
+      "type": "file",
+      "sha256": "1e3ab4ee108225d9ffac2805650428ff56accab1306e518677f8834fd5704fb3"
+    },
+    {
+      "path": "tests/test_item_sort_key.py",
+      "type": "file",
+      "sha256": "83ccf4a133c498b654dfee74510a639144cceb6e4f9c4f2c2abb5f03dc0d484d"
+    },
+    {
+      "path": "tests/test_iterable.py",
+      "type": "file",
+      "sha256": "fc9eb901b3ea6cdd9cc644f581b0ab43450b8257339070ef91eb51bc0b936ba1"
+    },
+    {
+      "path": "tests/test_namedtuple.py",
+      "type": "file",
+      "sha256": "87432f07f99cedd93df72c385d82e38767bc84e26a389509e820a76c8735292e"
+    },
+    {
+      "path": "tests/test_pass1.py",
+      "type": "file",
+      "sha256": "c5dd1c51a5fd5b9352bf4417cdc6b8618d9d960ba1ee856eda8841fbea35edb1"
+    },
+    {
+      "path": "tests/test_pass2.py",
+      "type": "file",
+      "sha256": "582e497fff666886076d8e285dacf8f10463f5bb2a3f23b82a4eaecdad4d40df"
+    },
+    {
+      "path": "tests/test_pass3.py",
+      "type": "file",
+      "sha256": "848826ccb434fffa21de793b2d55357af07f71aa63a39832a7734db552839228"
+    },
+    {
+      "path": "tests/test_raw_json.py",
+      "type": "file",
+      "sha256": "25b156a3aad73d7c46a790041246656a3699e2a9a5ddd6250ce2cf29d50baf6d"
+    },
+    {
+      "path": "tests/test_recursion.py",
+      "type": "file",
+      "sha256": "5c3a990e921dbda503f83cab3dbea525c5845ee2c88b1ebb2e3745420dcffcf0"
+    },
+    {
+      "path": "tests/test_scanstring.py",
+      "type": "file",
+      "sha256": "e524dc26eeba4ca6dafbc6239bb2901889f6974f30cb361a3514908629e23660"
+    },
+    {
+      "path": "tests/test_separators.py",
+      "type": "file",
+      "sha256": "754dea3b65a2ccb6e63944faab1af8918ad1f2ff1b68e3978d6e2a445ad8316e"
+    },
+    {
+      "path": "tests/test_speedups.py",
+      "type": "file",
+      "sha256": "9205f6492e2a287660993a013d244b56a26c3a60ef36499d8c002c50e02c7b9c"
+    },
+    {
+      "path": "tests/test_str_subclass.py",
+      "type": "file",
+      "sha256": "71dbed13b2eea79be480f16e68fa2eef9747ccfb45e72c96561a6d003b1203e6"
+    },
+    {
+      "path": "tests/test_subclass.py",
+      "type": "file",
+      "sha256": "5e53989302b9eeafd9e55599188748ac1fe0007c52bd06e0ffc9b99009d63002"
+    },
+    {
+      "path": "tests/test_subinterpreters.py",
+      "type": "file",
+      "sha256": "a954c43971bba07e5baf3a355d71b179f7574201051643ceaf57bc48475f5683"
+    },
+    {
+      "path": "tests/test_tool.py",
+      "type": "file",
+      "sha256": "d8c3baa9a2931022b9f8f1b4089bc0b167d89ab65abd9ed8e414da9c41aae78b"
+    },
+    {
+      "path": "tests/test_tuple.py",
+      "type": "file",
+      "sha256": "7c99470780c30e532763ab8ea3ad06994d78bd501870a58943705c42a5c9a4d3"
+    },
+    {
+      "path": "tests/test_unicode.py",
+      "type": "file",
+      "sha256": "70a2c62e3d9e802aa2ffbc41fe957e995681e44428bde0142032879422ce959a"
+    },
+    {
+      "path": "tool.py",
+      "type": "file",
+      "sha256": "72f235ce84b4e583932fead7aaaa407cf7ffaffece06725495d26d41b4a1f2b7"
+    }
+  ],
+  "note": "\u6539\u52a8\u524d\u7531 git HEAD\uff087a494442 Benchmark baseline\uff09\u91cd\u5efa\u7684 review \u8303\u56f4\u57fa\u7ebf\uff0c\u7528\u4e8e\u540e\u7eed ci_test \u7684\u7d2f\u8ba1\u8fdd\u89c4\u6bd4\u5bf9\u3002"
+}

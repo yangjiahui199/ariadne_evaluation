@@ -1,0 +1,97 @@
+ CHANGELOG.rst        |  20 ++++++
+ jmespath/parser.py   |  69 +++++++++++++++++--
+ tests/test_parser.py | 190 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 275 insertions(+), 4 deletions(-)
+=====DIFF parser=====
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..2b063fa 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -82,13 +82,55 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse a JMESPath expression into a ``ParsedResult``.
++
++        Parsed results are memoized in a bounded FIFO cache
++        (``Parser._CACHE``, default upper bound ``Parser._MAX_SIZE = 512``)
++        keyed by the expression string.
++
++        * A cache hit returns the cached ``ParsedResult`` and does not
++          change its insertion order: a hit never promotes an entry to the
++          most-recently-inserted position.
++        * When the cache is full, only the oldest inserted entry (the first
++          key in insertion order) is evicted before the new result is
++          stored.  Exactly one entry is removed at a time; the whole cache
++          is never cleared.
++        * Eviction is best-effort under concurrency.  If eviction fails --
++          the oldest key was already removed by another parser
++          (``KeyError``), the cache changed size during iteration
++          (``RuntimeError``), or the cache was emptied -- this method still
++          returns the freshly parsed result for ``expression`` but does not
++          write it back to the cache.  The cache is never enlarged past its
++          bound, and the race is never surfaced to the caller.
++
++        Boundary and compatibility examples:
++
++        * The cache holds at most 512 entries.  After parsing 600 distinct
++          expressions, only the most recently inserted 512 remain: the
++          earliest 88 were dropped one at a time, in FIFO order.
++        * A cache hit returns the identical object (``first is
++          p.parse('foo')``), with no re-parse or clone.
++        * Eviction failure still returns a correct, freshly parsed result
++          for the requested expression: the caller only observes the normal
++          return value, never a cache-related exception, and the result is
++          simply not cached.
++        * Existing contracts are unchanged: ``Parser.purge()`` still clears
++          the whole cache, normal expression results are unchanged, and
++          syntax errors still raise the original exception types.
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                # Eviction raced with a concurrent modification (the
++                # oldest entry was already removed, the cache changed
++                # size during iteration, or it was emptied).  Return the
++                # freshly parsed result without writing it back and
++                # without surfacing the race to the caller.
++                return parsed_result
+         self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -489,8 +531,27 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict a single entry, the oldest one (first key in insertion
++        # order).  This is best-effort under concurrency: the oldest key
++        # may already have been removed by a concurrent parser, the cache
++        # may change size while we read it, or it may have been emptied.
++        # Return True only when an entry was actually removed; otherwise
++        # the caller skips writing the result back so an eviction race
++        # never affects the parsed result or propagates to the caller.
++        try:
++            oldest_key = next(iter(self._CACHE), None)
++        except RuntimeError:
++            # The cache changed size during iteration.
++            return False
++        if oldest_key is None:
++            # The cache is empty.
++            return False
++        try:
++            del self._CACHE[oldest_key]
++        except KeyError:
++            # The oldest entry was already removed by a concurrent parser.
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):

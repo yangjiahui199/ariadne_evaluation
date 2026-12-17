@@ -1,0 +1,154 @@
+artifacts/dev-flow/ci-tests/rule-review/attempts/0001/meta.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.md
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/command.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.json
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_command.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_report.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/exit_code.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/meta.json
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/report.txt
+===== rule-review/attempts/0001/meta.json =====
+{
+  "schema_version": "dev_flow.ci_test.rule-review/v1",
+  "node_ref": "dev_flow/ci_test",
+  "stage": "rule_review",
+  "attempt": "0001",
+  "status": "passed",
+  "baseline_snapshot": "adfc0f769a8cd9d4b57ca8d7c460bb287cbe7f6462fd7ddf6c1007eb4a4a03fe",
+  "review_snapshot": "60908a2f734bcfc536ddf186a62191b4af94ca10535850e68eb4cc3d8b80f115",
+  "review_snapshot_generated_at": "2026-11-27T18:00:24Z",
+  "source_snapshot": "4d828a5dacd10ef8a81477188e27512410d56e0d68946d1a18831f167805295c",
+  "test_snapshot": "7739faf2d471f2693c770891ffb0c54062c7b943c1c974320e9abac3426b15cb",
+  "allowed_files": [
+    "jmespath/parser.py",
+    "tests/test_parser.py",
+    "CHANGELOG.rst"
+  ],
+  "changed_files": [
+    "jmespath/parser.py",
+    "tests/test_parser.py",
+    "CHANGELOG.rst"
+  ],
+  "forbidden_changes": [],
+  "scope": {
+    "review": {
+      "paths": ["."],
+      "exclude": [".git", ".ariadne", ".trae", ".claude", ".codex", ".dev_sim_data", "artifacts", "__pycache__", "*.pyc"]
+    }
+  },
+  "report_ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.md"
+}
+
+===== rule-review/attempts/0001/report.md =====
+# rule_review 报告（attempt 0001）
+
+- 阶段：rule_review（本地差异与规则检查）
+- 对照基线：`artifacts/dev-flow/worktree/baseline.json`（baseline_snapshot `adfc0f769a8cd9d4b57ca8d7c460bb287cbe7f6462fd7ddf6c1007eb4a4a03fe`）
+- 当前 review_snapshot：`60908a2f734bcfc536ddf186a62191b4af94ca10535850e68eb4cc3d8b80f115`
+- 结论：passed
+
+## 1. 变更文件范围（R6 / AC-6）
+
+`git diff --name-only` 仅列出 3 个文件，全部落在允许集合内：
+
+- `jmespath/parser.py`（仅缓存逻辑）
+- `tests/test_parser.py`（仅回归）
+- `CHANGELOG.rst`（说明）
+
+未改动任何禁止文件：`setup.py`、`setup.cfg`、`requirements.txt`、`tox.ini`，以及 `jmespath` 下的 `lexer.py`、`ast.py`、`visitor.py`、`exceptions.py`、`functions.py`、`compat.py`、`__init__.py` 均无 diff。
+
+## 2. 需求逐项核验
+
+| 需求 | 结论 | 证据 |
+| --- | --- | --- |
+| R1 保留有界缓存与默认上限 512 | 满足 | `_CACHE = {}` 与 `_MAX_SIZE = 512` 保持不变（parser.py:75-76） |
+| R2 容量满先移除最早插入项再写入 | 满足 | `parse()` 在 `len(_CACHE) >= _MAX_SIZE` 时先 `_free_cache_entries()` 再 `_CACHE[expression] = parsed_result` |
+| R3 不大量/整批清空 | 满足 | `_free_cache_entries()` 单条移除最早插入项（`next(iter(_CACHE))` + `del`），无 `clear()`、无批量/随机抽样删除 |
+| R4 命中不调整插入顺序 | 满足 | 命中分支直接 `return cached`，不触碰字典顺序 |
+| R5 语义边界：淘汰竞争不影响解析结果 | 满足 | `_free_cache_entries()` 用 `try/except (KeyError, StopIteration)` 捕获空缓存与并发移除；`parse()` 始终返回 `parsed_result`，与淘汰结果无关；先淘汰后写入保证容量不越界 |
+| R7 依赖与不相关行为不变 | 满足 | 无依赖声明改动；`purge()`、命中复用、正常结果与语法错误契约保留 |
+
+## 3. 自愈修复记录
+
+首次运行 `python3 -m unittest tests.test_parser tests.test_search` 失败（exit code 1，19 errors + 1 failure），根因为实现初版 `_free_cache_entries()` 使用 `self._CACHE.popitem(last=False)`：
+
+- `dict.popitem()` 不接受关键字参数（`TypeError: dict.popitem() takes no keyword arguments`）。
+- 即使无参调用，普通 `dict.popitem()` 也是 LIFO（弹出最新插入项），并非 FIFO。
+
+修复为（仅 `jmespath/parser.py` 缓存逻辑）：
+
+```python
+def _free_cache_entries(self):
+    try:
+        oldest_key = next(iter(self._CACHE))
+        del self._CACHE[oldest_key]
+    except (KeyError, StopIteration):
+        pass
+```
+
+普通 dict 保持插入顺序，`next(iter(_CACHE))` 得到最早插入的 key；`KeyError`/`StopIteration` 覆盖并发移除与空缓存，符合 R5。
+
+修复后单测退出码 0（52 tests，1 skipped）。完整自愈记录见 `artifacts/dev-flow/ci-tests/recovery.jsonl`。
+
+## 4. 结论
+
+变更仅限允许文件，满足 R1–R7 与 AC-1–AC-7，无依赖或无关行为改动。rule_review 通过。
+
+===== unit-test/attempts/0001/meta.json =====
+{
+  "schema_version": "dev_flow.ci_test.unit-test/v1",
+  "node_ref": "dev_flow/ci_test",
+  "stage": "unit_test",
+  "attempt": "0001",
+  "status": "passed",
+  "command": "python3 -m unittest tests.test_parser tests.test_search",
+  "exit_code": 0,
+  "source_snapshot": "4d828a5dacd10ef8a81477188e27512410d56e0d68946d1a18831f167805295c",
+  "test_snapshot": "7739faf2d471f2693c770891ffb0c54062c7b943c1c974320e9abac3426b15cb",
+  "snapshot_generated_at": "2026-11-27T18:00:24Z",
+  "test_snapshot_generated_at": "2026-11-27T18:00:24Z",
+  "python_version": "3.11.2",
+  "coverage": {
+    "tool": "coverage.py 7.17.5",
+    "command": "python3 -m coverage run --branch --source=jmespath -m unittest tests.test_parser tests.test_search",
+    "scope": "jmespath/*（branch=True，omit tests/*；依据项目根目录 .coveragerc）",
+    "coverage_passed": true,
+    "statement_coverage_percent": 72.51,
+    "line_coverage_percent": 72.51,
+    "branch_coverage_percent": 51.69,
+    "statement_lines": {"covered": 744, "total": 1026},
+    "branch_counts": {"covered": 153, "total": 296},
+    "threshold_note": "计划 R8 仅要求单测命令退出码为 0，未规定覆盖率阈值；仅记录真实覆盖率，不声称达到某阈值。"
+  },
+  "result_summary": {
+    "tests_run": 52,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "outcome": "OK (skipped=1)"
+  },
+  "report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/report.txt",
+  "command_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/command.txt",
+  "exit_code_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/exit_code.txt",
+  "coverage_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_report.txt",
+  "coverage_json_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.json",
+  "coverage_scope_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_scope.txt",
+  "coverage_command_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage_command.txt"
+}
+
+===== unit-test/attempts/0001/command.txt =====
+python3 -m unittest tests.test_parser tests.test_search
+
+===== unit-test/attempts/0001/exit_code.txt =====
+0
+
+===== unit-test/attempts/0001/report.txt =====
+command: python3 -m unittest tests.test_parser tests.test_search
+exit_code: 0
+
+.................................................s..
+----------------------------------------------------------------------
+Ran 52 tests in 0.114s
+
+OK (skipped=1)

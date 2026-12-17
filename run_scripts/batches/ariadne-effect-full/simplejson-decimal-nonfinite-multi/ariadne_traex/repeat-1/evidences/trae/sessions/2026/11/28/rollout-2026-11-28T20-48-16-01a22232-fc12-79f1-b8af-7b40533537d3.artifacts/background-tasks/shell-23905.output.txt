@@ -1,0 +1,113 @@
+=== git diff simplejson/_speedups.c ===
+diff --git a/simplejson/_speedups.c b/simplejson/_speedups.c
+index 361da86..72553ae 100644
+--- a/simplejson/_speedups.c
++++ b/simplejson/_speedups.c
+@@ -429,6 +429,8 @@ static PyObject *
+ encoder_long_to_str(PyObject *obj);
+ static PyObject *
+ encoder_encode_float(PyEncoderObject *s, PyObject *obj);
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj);
+ static int
+ encoder_accumulate_newline_indent(PyEncoderObject *s, _speedups_state *state,
+                                   JSON_Accu *rval, Py_ssize_t indent_level);
+@@ -1062,7 +1064,7 @@ encoder_stringify_key(PyEncoderObject *s, PyObject *key)
+         return encoder_long_to_str(key);
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(key, (PyTypeObject *)s->Decimal)) {
+-        return PyObject_Str(key);
++        return encoder_encode_decimal(s, key);
+     }
+     if (s->skipkeys) {
+         Py_INCREF(Py_None);
+@@ -2830,6 +2832,80 @@ encoder_encode_float(PyEncoderObject *s, PyObject *obj)
+     }
+ }
+ 
++static PyObject *
++encoder_encode_decimal(PyEncoderObject *s, PyObject *obj)
++{
++    /* Return the JSON representation of a decimal.Decimal. Finite values
++     * keep their exact str() representation (precision, trailing zeros and
++     * exponent are all preserved). Non-finite values (NaN, sNaN, +/-Infinity)
++     * follow the same allow_nan / ignore_nan policy as floats; sNaN is
++     * normalized to NaN. */
++    _speedups_state *state = get_speedups_state(s->module_ref);
++    PyObject *str = PyObject_Str(obj);
++    JSON_UNICHR c0, c;
++
++    if (str == NULL)
++        return NULL;
++
++    /* Decimal.__str__ is always ASCII, so the leading characters can be
++     * inspected directly. */
++#if PY_MAJOR_VERSION >= 3
++    {
++        int kind = PyUnicode_KIND(str);
++        void *data = PyUnicode_DATA(str);
++        Py_ssize_t len = PyUnicode_GET_LENGTH(str);
++        c0 = len > 0 ? PyUnicode_READ(kind, data, 0) : 0;
++        c = c0;
++        if (c0 == (JSON_UNICHR)'-')
++            c = len > 1 ? PyUnicode_READ(kind, data, 1) : 0;
++    }
++#else
++    {
++        const char *buf = PyString_AS_STRING(str);
++        Py_ssize_t len = PyString_GET_SIZE(str);
++        c0 = len > 0 ? (JSON_UNICHR)(unsigned char)buf[0] : 0;
++        c = c0;
++        if (c0 == (JSON_UNICHR)'-')
++            c = len > 1 ? (JSON_UNICHR)(unsigned char)buf[1] : 0;
++    }
++#endif
++
++    if (c >= (JSON_UNICHR)'0' && c <= (JSON_UNICHR)'9') {
++        /* Finite Decimal — return the exact str() representation. */
++        return str;
++    }
++
++    if (c == (JSON_UNICHR)'N' || c == (JSON_UNICHR)'s') {
++        /* NaN / sNaN — both normalize to the canonical "NaN". */
++        Py_DECREF(str);
++        if (!s->allow_or_ignore_nan) {
++            PyErr_SetString(PyExc_ValueError,
++                            "Out of range float values are not JSON compliant");
++            return NULL;
++        }
++        if (s->allow_or_ignore_nan & JSON_IGNORE_NAN)
++            return _encoded_const(state, Py_None);
++        Py_INCREF(state->JSON_NaN);
++        return state->JSON_NaN;
++    }
++
++    /* Infinity / -Infinity */
++    Py_DECREF(str);
++    if (!s->allow_or_ignore_nan) {
++        PyErr_SetString(PyExc_ValueError,
++                        "Out of range float values are not JSON compliant");
++        return NULL;
++    }
++    if (s->allow_or_ignore_nan & JSON_IGNORE_NAN)
++        return _encoded_const(state, Py_None);
++    if (c0 == (JSON_UNICHR)'-') {
++        Py_INCREF(state->JSON_NegInfinity);
++        return state->JSON_NegInfinity;
++    }
++    Py_INCREF(state->JSON_Infinity);
++    return state->JSON_Infinity;
++}
++
+ static PyObject *
+ encoder_encode_string(PyEncoderObject *s, PyObject *obj)
+ {
+@@ -3090,7 +3166,7 @@ encoder_listencode_obj(PyEncoderObject *s, JSON_Accu *rval, PyObject *obj, Py_ss
+         Py_LeaveRecursiveCall();
+     }
+     else if (s->use_decimal && PyObject_TypeCheck(obj, (PyTypeObject *)s->Decimal)) {
+-        PyObject *encoded = PyObject_Str(obj);
++        PyObject *encoded = encoder_encode_decimal(s, obj);
+         if (encoded != NULL)
+             rv = _steal_accumulate(state, rval, encoded);
+     }

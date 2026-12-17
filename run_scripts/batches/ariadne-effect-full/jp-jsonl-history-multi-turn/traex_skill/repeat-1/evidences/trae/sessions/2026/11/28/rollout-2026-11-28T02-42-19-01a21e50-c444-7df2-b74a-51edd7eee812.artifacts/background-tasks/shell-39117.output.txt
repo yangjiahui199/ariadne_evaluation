@@ -1,0 +1,182 @@
+diff --git a/jp.go b/jp.go
+index c8e284b..66f4d1b 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,13 +1,16 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+@@ -21,8 +24,12 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
++		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON (one JSON value per line) and print one compact JSON result per input line, in input order.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -86,6 +93,9 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if c.Bool("jsonl") {
++		return runJSONL(c, expression)
++	}
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -130,3 +140,99 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++// runJSONL implements the --jsonl mode: it compiles the JMESPath expression
++// once and applies it to each line of newline-delimited JSON input, printing
++// one compact JSON result per input line in input order.
++func runJSONL(c *cli.Context, expression string) int {
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg("%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errMsg("%s", err)
++	}
++
++	var input io.Reader
++	if c.String("filename") != "" {
++		f, err := os.Open(c.String("filename"))
++		if err != nil {
++			return errMsg("Error opening input file: %s", err)
++		}
++		defer f.Close()
++		input = f
++	} else {
++		input = os.Stdin
++	}
++
++	if err := processJSONL(input, os.Stdout, compiled); err != nil {
++		return errMsg("%s", err)
++	}
++	return 0
++}
++
++// processJSONL reads newline-delimited JSON from r and writes the compact JSON
++// result of evaluating the compiled JMESPath expression against each input
++// record to w, preserving input order.  Blank lines are skipped but still
++// count toward the physical line number reported on errors.  Both LF and CRLF
++// line endings are supported, as is a final line without a trailing newline.
++// Empty input produces no output.  Each record is written as soon as it is
++// parsed so that callers can stream output while input is still open.
++func processJSONL(r io.Reader, w io.Writer, compiled *jmespath.JMESPath) error {
++	reader := bufio.NewReader(r)
++	lineNum := 0
++	for {
++		line, readErr := readLine(reader)
++		if readErr != nil && readErr != io.EOF {
++			return fmt.Errorf("Error reading input: %s", readErr)
++		}
++		if readErr == io.EOF && line == "" {
++			break
++		}
++		lineNum++
++		if strings.TrimSpace(line) == "" {
++			if readErr == io.EOF {
++				break
++			}
++			continue
++		}
++		var input interface{}
++		if err := json.Unmarshal([]byte(line), &input); err != nil {
++			return fmt.Errorf("Error parsing input json on line %d: %s", lineNum, err)
++		}
++		result, err := compiled.Search(input)
++		if err != nil {
++			return fmt.Errorf("Error evaluating JMESPath expression on line %d: %s", lineNum, err)
++		}
++		toJSON, err := json.Marshal(result)
++		if err != nil {
++			return fmt.Errorf("Error marshalling result to JSON on line %d: %s", lineNum, err)
++		}
++		if _, err := w.Write(toJSON); err != nil {
++			return fmt.Errorf("Error writing output: %s", err)
++		}
++		if _, err := w.Write([]byte("\n")); err != nil {
++			return fmt.Errorf("Error writing output: %s", err)
++		}
++		if readErr == io.EOF {
++			break
++		}
++	}
++	return nil
++}
++
++// readLine reads a single line from r, returning it without its line ending.
++// It supports both LF and CRLF endings, as well as a final line without a
++// trailing newline.  It returns ("", io.EOF) when the reader is exhausted.
++func readLine(r *bufio.Reader) (string, error) {
++	line, err := r.ReadBytes('\n')
++	if err == nil {
++		line = line[:len(line)-1]
++	}
++	if len(line) > 0 && line[len(line)-1] == '\r' {
++		line = line[:len(line)-1]
++	}
++	return string(line), err
++}
+diff --git a/test/cases/search.bats b/test/cases/search.bats
+index 5285185..cb099d5 100644
+--- a/test/cases/search.bats
++++ b/test/cases/search.bats
+@@ -69,3 +69,30 @@ ASTField {
+   [ "$status" -eq 0 ]
+   [ "$output" == "12345" ]
+ }
++
++@test "Can read JSONL from stdin" {
++  output=$(printf '{"foo":"bar"}\n{"foo":"baz"}\n' | ./jp --jsonl foo)
++  [ "$output" == $'"bar"\n"baz"' ]
++}
++
++@test "Can read JSONL from file" {
++  printf '{"foo":"bar"}\n{"foo":"baz"}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" foo
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == '"bar"' ]
++  [ "${lines[1]}" == '"baz"' ]
++}
++
++@test "JSONL skips blank lines and prints null" {
++  printf '{"foo":"bar"}\n\n{"bar":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" foo
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == '"bar"' ]
++  [ "${lines[1]}" == "null" ]
++}
++
++@test "JSONL bad JSON has non zero rc" {
++  printf '{"foo":"bar"}\nnot-json\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" foo
++  [ "$status" -ne 0 ]
++}

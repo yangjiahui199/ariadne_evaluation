@@ -1,0 +1,51 @@
+        install_mode(job.mode,workspace)
+        adapter = make_adapter(job.mode, workspace, evidence, runtime, call, trae_home=Path(env['TRAECLI_HOME']))
+        await adapter.start()
+        if model_call is not None:
+            model_call['status'] = 'success'
+        for msg, observed_msg in zip(messages, observed):
+            model_call = None
+            number = msg['order']
+            text, task_file = message_input(snapshot, msg)
+            observed_msg['sent_at'] = utc()
+            record = await adapter.send(number, text, task_file=task_file)
+            if model_call is not None:
+                model_call['status'] = record.get('status') or 'incomplete'
+            observed_msg.update(record)
+            append_json(evidence/'turns.jsonl', observed_msg)
+            require(record.get('turn_ended_at') is not None, record.get('reason','turn never reached a terminal result'))
+            if record.get('status') != 'success':
+                errors.append(f'message {number}: {record.get("status")}')
+            for d in config['deliveries']:
+                if max(d['message_orders']) == number:
+                    delivery_id = identifier(d['delivery_id'],'delivery ID')
+                    progress_step(f'snapshot {delivery_id}')
+                    dst = evidence/'delivery-snapshots'/delivery_id
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    digest = snapshot_workspace(workspace,dst)
+                    snapshots.append(dict(delivery_id=delivery_id, source_snapshot=None, archive_tree_sha256=digest,
+                                          snapshot_at=record['turn_ended_at'], archived_at=utc(),
+                                          path=str(dst.relative_to(repeat))))
+        result = 'finished_with_errors' if errors else 'finished'
+    except Exception as error:
+        errors.append(str(error))
+    finally:
+        progress_step('archive evidence', evidence)
+        if not childfile.exists():
+            record_fixture(workspace,evidence,'after')
+            archive_evidence(runtime,workspace,evidence,Path(env['TRAECLI_HOME']))
+        write_json(evidence/'messages.json',observed)
+        session_rows = []
+        for path in sorted((evidence/'ariadne/sessions').glob('*/session.json')):
+            session_rows.append({'session_id': path.parent.name, 'path': str(path.parent.relative_to(repeat))})
+        session_index = evidence/'trae/session-index.json'
+        if session_index.is_file():
+            for row in obj(session_index)['sessions']:
+                session_rows.append({'session_id':row['session_id'],
+                                     'path':str((evidence/row['path']).relative_to(repeat))})
+        write_json(evidence/'collect-input.json',{
+            'case_root': str(snapshot),'run_dir':str(repeat),'workspace':str(workspace),
+            'run':dict(run_id=repeat.parents[2].name+'/'+job.label,case_id=job.case_id,mode=job.mode['id'],repeat=job.repeat,
+                       started_at=started,ended_at=utc(),status='finished' if result.startswith('finished') else 'failed'),
+            'mode_description':job.mode['id'],'artifact_description':'运行日志、实际消息事件、候选快照与本次会话归档均保存在 evidences。archive_tree_sha256 为归档指纹，不替代运行时声明的源码快照。',
+            'sources':[{'path':'evidences','description':'本次运行的原始命令、会话与交付证据'}],

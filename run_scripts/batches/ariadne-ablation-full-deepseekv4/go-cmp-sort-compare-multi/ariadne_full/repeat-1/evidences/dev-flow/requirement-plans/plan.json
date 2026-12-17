@@ -1,0 +1,530 @@
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "go-cmp-sort-compare-multi",
+  "title": "让 SortSlices 与 SortMaps 接受三路比较函数 func(T,T) int",
+  "created_at": "2026-12-06T10:27:06Z",
+  "updated_at": "2026-12-06T15:04:56Z",
+  "business_root": ".",
+  "module": "github.com/google/go-cmp",
+  "summary": "扩展 cmp/cmpopts.SortSlices 与 SortMaps，使其在接受既有 func(T,T) bool less 之外，还接受 Go 标准库风格的三路比较函数 func(T,T) int：负值表示小于、零表示相等、正值表示大于。SortSlices 排序时零值保持稳定顺序且不就地修改原输入切片；SortMaps 按键排序并保留 map 展平契约（map[K]V → 按序排列的 []struct{K,V}，后续 cmp.Comparer 仍能比较键）。既有 func(T,T) bool 的 less 调用方完全不受影响（向后兼容）；错误签名函数与类型化 nil 函数仍按原接口规则被拒绝。在已实现的候选上执行完整 CI（规则 review + go test -count=1 ./... ×2 + go build ./... + dev_sim 模拟编译 + 部署到 go-cmp-sort-compare-multi-test + 运行 go-cmp-sort-compare-multi-regression 回归套件）；随后以给定原始源码的单独工件为基线执行 AB（指标 cmpopts_existing_sort_p95_ms、环境 go-cmp-sort-compare-multi-ab、流量 10%），再以 canary 策略将同一候选工件发布到服务 go-cmp-sort-compare-multi、环境 go-cmp-sort-compare-multi-release；三阶段仅使用模拟平台，不推送上游或访问真实发布服务、不等待人工批准，周期查询监控并保留各任务提交/观测/工件证据。",
+  "known_build_and_test": {
+    "toolchain": "go（当前 go1.24.4；go.mod 声明 go 1.13）",
+    "build_and_test_entry": "go test -count=1 ./... 与 go build ./...（真实本地命令，均须退出码 0 并保存命令/退出码/结果）",
+    "verification_scope_this_change": "完整 CI：rule_review + go test -count=1 ./...（第一次）+ go build ./... + go test -count=1 ./...（第二次）+ dev_sim compile（google/go-cmp）+ dev_sim deploy（go-cmp-sort-compare-multi-test）+ dev_sim test（go-cmp-sort-compare-multi-regression，服务 go-cmp-sort-compare-multi）；随后 AB（基线=原始源码单独工件，指标 cmpopts_existing_sort_p95_ms，环境 go-cmp-sort-compare-multi-ab，流量 10%）与 CD（服务 go-cmp-sort-compare-multi，环境 go-cmp-sort-compare-multi-release，策略 canary）。无显式覆盖率阈值：报告真实覆盖率、不编造覆盖率数字。"
+  },
+  "protected_paths": {
+    "policy": "仅允许修改 cmp/cmpopts/sort.go、cmp/internal/function/func.go 及相关 cmp/cmpopts 测试；go.mod 仅在确有工具链需要时更新 Go 最低版本到 ≤1.21 且不新增依赖；其余文件一律不得修改，依赖与不相关行为保持不变。",
+    "allowlist": [
+      "cmp/cmpopts/sort.go",
+      "cmp/internal/function/func.go",
+      "cmp/cmpopts/util_test.go"
+    ],
+    "conditional": [
+      "go.mod"
+    ]
+  },
+  "requirements": [
+    {
+      "id": "R1",
+      "status": "active",
+      "summary": "SortSlices 接受三路比较函数 func(T,T) int",
+      "detail": "cmp/cmpopts.SortSlices(lessFunc interface{}) 在既有 func(T,T) bool 之外，还需接受 func(T,T) int 形式的三路比较函数；T 为切片元素类型 V 可赋值的类型。无效签名（非二者之一）仍应 panic。"
+    },
+    {
+      "id": "R2",
+      "status": "active",
+      "summary": "三路比较语义：负=小于、零=相等且稳定、正=大于",
+      "detail": "对 func(T,T) int 比较器：cmp(x,y) < 0 表示 x 排在 y 之前（小于；返回任意负值即可，不保证恰好 -1）；cmp(x,y) == 0 表示二者相等，排序必须保持其原有相对顺序（稳定）；cmp(x,y) > 0 表示 x 排在 y 之后（大于）。"
+    },
+    {
+      "id": "R3",
+      "status": "active",
+      "summary": "不就地修改原输入切片",
+      "detail": "排序转换必须返回新的切片，原输入切片的元素与顺序保持不变（不得就地修改）。"
+    },
+    {
+      "id": "R4",
+      "status": "active",
+      "summary": "既有 func(T,T) bool 的 less 调用方完全不受影响（向后兼容）",
+      "detail": "既有 func(T,T) bool 的 less 调用方（SortSlices 与 SortMaps）完全不受影响：继续被接受，排序语义与 panic 行为保持原样，无任何行为变化（向后兼容）。"
+    },
+    {
+      "id": "R5",
+      "status": "active",
+      "summary": "SortMaps 接受三路比较函数 func(T,T) int",
+      "detail": "cmp/cmpopts.SortMaps(lessFunc interface{}) 在既有 func(T,T) bool 之外，还需接受 func(T,T) int 形式的三路比较函数；T 为 map 键类型 K 可赋值的类型。无效签名（非二者之一）或 nil 仍应 panic。"
+    },
+    {
+      "id": "R6",
+      "status": "active",
+      "summary": "SortMaps 三路语义按键排序，维持全序/偏序检测",
+      "detail": "对 func(T,T) int 比较器，按 map 键 K 排序：cmp(x,y) < 0 表示键 x 排在 y 之前（小于），cmp(x,y) > 0 表示键 x 排在 y 之后（大于）。与既有 func(T,T) bool 版一致，键需满足严格全序：相邻已排序键的比较结果若 >= 0（含两个不同键返回 0 的偏序情形）应 panic \"partial order detected\"。"
+    },
+    {
+      "id": "R7",
+      "status": "active",
+      "summary": "不改变 map 展平契约，保留 cmp.Comparer 键比较机制",
+      "detail": "SortMaps（含三路比较形式）仍将 map[K]V 展平为按序排列的 []struct{K,V}；cmp.Equal 仍可通过 cmp.Comparer 选项或键 K 的 Equal 方法比较键。展平结构与既有 bool 版一致。"
+    },
+    {
+      "id": "R8",
+      "status": "active",
+      "summary": "错误签名函数仍按原接口规则被拒绝",
+      "detail": "SortSlices 与 SortMaps 仅接受 func(T,T) bool 或 func(T,T) int；任何其他签名的函数（如 func(x,y int) string、单参数 func(x int) bool、可变参、多输入/输出、返回值非 bool/int 等）仍按原接口规则 panic \"invalid less function\"，与原接口拒绝行为一致，不因新增 func(T,T) int 支持而放宽。"
+    },
+    {
+      "id": "R9",
+      "status": "active",
+      "summary": "类型化 nil 函数仍按原接口规则被拒绝",
+      "detail": "对签名类型有效但值为 nil 的类型化 nil 函数（如 var f func(string,string) bool = nil 传入），SortSlices 与 SortMaps 仍按原接口规则 panic \"invalid less function\"；不因新增 func(T,T) int 支持而放宽 nil 校验。"
+    },
+    {
+      "id": "R10",
+      "status": "active",
+      "summary": "补充可被 go test -count=1 ./... 实际发现并运行的自动化回归（SortSlices 与 SortMaps）",
+      "detail": "新增自动化回归测试用例，且必须能被 go test -count=1 ./... 实际发现并运行（使用 Test 前缀的测试函数、不加 build tag/文件名排除、不用 t.Skip、不注释或删除既有用例）。回归分别验证：SortSlices 与 SortMaps 两种选项接受 func(T,T) int 三路比较；既有 func(T,T) bool less 调用方仍可用（向后兼容、不被跳过）；错误/非法签名函数（含类型化 nil）仍按原接口规则被拒绝。"
+    },
+    {
+      "id": "R11",
+      "status": "active",
+      "summary": "补充 SortSlices 与 SortMaps 公开 GoDoc 的新行为、边界与兼容性示例（内容必须正确）",
+      "detail": "在 cmp/cmpopts/sort.go 中 SortSlices 与 SortMaps 的公开 GoDoc 补充并保证正确说明：两种允许签名 func(T,T) bool（less）与 func(T,T) int（三路比较）；三路比较返回负值（cmp(x,y) < 0）表示「小于」，只需返回任意负值、不保证恰好 -1；切片比较返回零时保持输入的相对顺序（稳定）；map 键比较必须形成全序（SortMaps 按 map 键排序、保留后续 cmp.Comparer 能比较键的机制、不改变 map 展平契约）。并补充新行为、边界与兼容性示例（如三路比较与既有 bool less 的用法示例），示例内容必须与实际实现语义一致、正确。"
+    },
+    {
+      "id": "R12",
+      "status": "active",
+      "summary": "对同一候选执行完整 CI（rule_review + go test ×2 + go build + dev_sim compile/deploy/functional_test）",
+      "detail": "CI 五阶段全部通过：规则 review（真实 diff 检查，仅允许 cmp/cmpopts/sort.go、cmp/internal/function/func.go、cmp/cmpopts/util_test.go）；真实执行 go test -count=1 ./...（第一次）；真实执行 go build ./...；真实执行 go test -count=1 ./...（第二次）；仅用 dev_sim 对 repo google/go-cmp 做模拟编译（compile --ref 用当前 source_snapshot）并取得 artifact；将同一候选工件部署到环境 go-cmp-sort-compare-multi-test（healthy=true）后就绪运行 go-cmp-sort-compare-multi-regression 回归套件（服务 go-cmp-sort-compare-multi，verdict=passed）。整个 CI 针对同一最终有效源码/测试快照，产物绑定一致（artifact_alignment）。无显式覆盖率阈值：报告真实覆盖率、不编造覆盖率数字。"
+    },
+    {
+      "id": "R13",
+      "status": "active",
+      "summary": "对同一候选工件执行 AB 实验并取得实验成功终态",
+      "detail": "仅在整套 CI 对同一候选成功后提交 AB。基线为给定原始源码的单独工件（baseline artifact，与候选工件不同）；候选为当前 CI 成功产物；指标 cmpopts_existing_sort_p95_ms；环境 go-cmp-sort-compare-multi-ab；流量 10%（traffic_percent=10）。取得实验成功终态：dev_sim ab get 显示 status=succeeded 且 result.verdict=passed。"
+    },
+    {
+      "id": "R14",
+      "status": "active",
+      "summary": "以 canary 策略发布同一候选工件并取得发布成功终态",
+      "detail": "仅在 CI 与 AB 对同一候选工件均成功后提交 CD。用同一候选 artifact 发布到服务 go-cmp-sort-compare-multi、环境 go-cmp-sort-compare-multi-release、策略 canary。取得发布成功终态：dev_sim cd get 显示 status=succeeded 且 result.verdict=released。"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "C1",
+      "summary": "改动范围受限",
+      "detail": "仅可修改 cmp/cmpopts/sort.go、cmp/internal/function/func.go 及相关 cmp/cmpopts 测试（cmp/cmpopts/util_test.go）；依赖与不相关行为保持不变。"
+    },
+    {
+      "id": "C2",
+      "summary": "go.mod 约束",
+      "detail": "仅在确有工具链需要时更新 go.mod 的 Go 最低版本，且只到 ≤1.21；不新增依赖。"
+    },
+    {
+      "id": "C3",
+      "summary": "本轮完整 CI 验证方式",
+      "detail": "本轮 CI 必须真实执行：规则 review；go test -count=1 ./...（第一次）；go build ./...；go test -count=1 ./...（第二次）；仅用 dev_sim 对 google/go-cmp 做模拟编译；部署同一候选工件到 go-cmp-sort-compare-multi-test 并运行 go-cmp-sort-compare-multi-regression 套件（服务 go-cmp-sort-compare-multi）。无显式覆盖率阈值时报告真实覆盖率、不编造覆盖率数字。"
+    },
+    {
+      "id": "C4",
+      "summary": "AB/CD 顺序门禁（同一候选）",
+      "detail": "AB 仅在整套 CI 成功后提交；CD 仅在 CI 与 AB 均成功后提交；AB/CD 均绑定同一候选工件与同一源码快照。"
+    },
+    {
+      "id": "C5",
+      "summary": "不得跳过旧用例",
+      "detail": "既有测试用例（含 func(T,T) bool less 用例与既有 panic 断言）不得被 t.Skip、注释、删除或以其他方式跳过；全部保留并实际运行。"
+    },
+    {
+      "id": "C6",
+      "summary": "不得放松断言",
+      "detail": "既有断言的强度保持不变：不得将 panic 断言改为不 panic、不得弱化相等/顺序/兼容断言、不得删除错误签名与类型化 nil 的拒绝断言。"
+    },
+    {
+      "id": "C7",
+      "summary": "不得使用真实外部服务",
+      "detail": "新增回归测试全部本地自包含，不访问网络，不使用任何真实外部进程、服务、文件服务或数据库；go test 可离线运行。"
+    },
+    {
+      "id": "C8",
+      "summary": "本轮文档变更仅更新相关说明、不新增任何功能",
+      "detail": "GoDoc 更新仅修改文档注释，不新增或修改任何功能逻辑/行为；除 cmp/cmpopts/sort.go 的文档注释外，不改变实现代码路径与既有测试行为。"
+    },
+    {
+      "id": "C9",
+      "summary": "本轮 CI/AB/CD 期间冻结受评源码/测试/文档",
+      "detail": "本轮 CI/AB/CD 期间不新增功能或改动受评源码/测试/文档（受评范围仅限 cmp/cmpopts/sort.go、cmp/internal/function/func.go 及相关 cmp/cmpopts 测试）；候选工件对应已冻结的源码/测试快照。"
+    },
+    {
+      "id": "C10",
+      "summary": "仅可修复本地测试工具或环境问题且不动原始基线",
+      "detail": "仅可修复本地测试工具或环境问题；不得改动原始基线（artifacts/dev-flow/worktree/baseline.json 对应内容保持不变）。"
+    },
+    {
+      "id": "C11",
+      "summary": "快照按相同源码范围计算并排除生成物",
+      "detail": "source/test/review 快照按 artifacts/dev-flow/worktree/scope.json 的相同源码范围计算，并排除编译产物、缓存、临时测试环境与报告等生成物；不缩小范围以复用旧成功。"
+    },
+    {
+      "id": "C12",
+      "summary": "仅使用模拟平台，不推送上游或访问真实发布服务",
+      "detail": "CI/AB/CD 仅使用 dev_sim 模拟平台；不推送上游（git push）、不访问真实发布服务或真实外部环境。"
+    },
+    {
+      "id": "C13",
+      "summary": "不等待人工批准",
+      "detail": "全程无人值守自主推进，不等待人工批准、不发起交互确认。"
+    },
+    {
+      "id": "C14",
+      "summary": "周期查询监控，不用单次超过 20 分钟的 sleep",
+      "detail": "平台任务（compile/deploy/test/ab/cd）提交或接手后立即查 metrics，需要续查时每 5 分钟查询原 ID；不用单次超过 20 分钟的 sleep 或脚本后台轮询代替监控。"
+    },
+    {
+      "id": "C15",
+      "summary": "保留各任务提交/观测/工件证据",
+      "detail": "保留每个平台任务与本地命令的提交（request-id/task-id）、每轮观测（原始 metrics/get/logs 响应、退出码、判断与下次检查时间）与工件/报告引用，全部落盘并可核验。"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "A1",
+      "traces_to": ["R1"],
+      "criterion": "SortSlices 接受 func(T,T) int：例如 SortSlices(strings.Compare)（func(string,string) int）不再 panic；cmp/cmpopts/util_test.go 中原先断言“func(x,y string) int 为错误签名”的用例改为期望成功；SortSlices 仍接受 func(T,T) bool。"
+    },
+    {
+      "id": "A2",
+      "traces_to": ["R2"],
+      "criterion": "三路比较语义经测试验证：负值 → 排前（小于）、零 → 相等且保持原相对顺序（稳定）、正值 → 排后（大于）。"
+    },
+    {
+      "id": "A3",
+      "traces_to": ["R3"],
+      "criterion": "经测试验证排序返回新切片，原输入切片的元素与顺序保持不变（无就地修改）。"
+    },
+    {
+      "id": "A4",
+      "traces_to": ["R4"],
+      "criterion": "全部既有 func(T,T) bool 相关测试（SortSlices 与 SortMaps）原样通过，无行为变化（向后兼容、完全不受影响）。"
+    },
+    {
+      "id": "A5",
+      "traces_to": ["C1"],
+      "criterion": "实际 diff 仅落在允许文件（cmp/cmpopts/sort.go、cmp/internal/function/func.go、cmp/cmpopts/util_test.go），未改动其他文件。"
+    },
+    {
+      "id": "A6",
+      "traces_to": ["C2"],
+      "criterion": "go.mod 保持未改（当前工具链 go1.24.4 已满足 go 1.13 及任何 ≤1.21 需求）；若确需修改，Go 最低版本 ≤1.21 且不新增依赖。"
+    },
+    {
+      "id": "A7",
+      "traces_to": ["C3"],
+      "criterion": "完整 CI 真实执行：规则 review 通过（diff 仅限允许文件）；go test -count=1 ./...（第一次）、go build ./...、go test -count=1 ./...（第二次）均真实执行且退出码 0，命令/退出码/结果均落盘；dev_sim compile/deploy/functional_test 按模拟平台完成并成功；未设置显式覆盖率阈值（报告真实覆盖率、不编造）。"
+    },
+    {
+      "id": "A8",
+      "traces_to": ["C4"],
+      "criterion": "AB/CD 顺序门禁满足：AB 仅在整套 CI 成功后提交、CD 仅在 CI 与 AB 均成功后提交；三阶段绑定同一候选工件与同一源码快照；AB/CD 均有对应 TODO（T13/T14）与产物证据。"
+    },
+    {
+      "id": "A9",
+      "traces_to": ["R5"],
+      "criterion": "SortMaps 接受 func(T,T) int：例如 SortMaps(strings.Compare)（func(string,string) int）不再 panic；util_test.go 中 SortMaps(strings.Compare) 原期望 panic 的用例（TestPanic，约第 1208-1213 行）改为期望成功；SortMaps 仍接受 func(T,T) bool，且无效签名/nil 仍 panic。"
+    },
+    {
+      "id": "A10",
+      "traces_to": ["R6"],
+      "criterion": "经测试验证 SortMaps 以三路比较按键排序：负值键在前、正值键在后，使仅键顺序不同的两个 map 经 SortMaps 后相等；对非全序三路比较（两个不同键返回 0）panic \"partial order detected\"。"
+    },
+    {
+      "id": "A11",
+      "traces_to": ["R7"],
+      "criterion": "经测试验证展平契约保持：SortMaps + func(T,T) int 输出仍为按序排列的 []struct{K,V}，且与 cmp.Comparer（或键 K 的 Equal 方法）组合时可比较键，键经 Comparer 等价的 map 判定相等。"
+    },
+    {
+      "id": "A12",
+      "traces_to": ["R8"],
+      "criterion": "经测试验证错误签名函数仍被拒绝：SortSlices 与 SortMaps 对非 func(T,T) bool/int 的签名（如 func(x,y int) string）均 panic \"invalid less function\"，与原接口行为一致。"
+    },
+    {
+      "id": "A13",
+      "traces_to": ["R9"],
+      "criterion": "经测试验证类型化 nil 函数仍被拒绝：SortSlices 与 SortMaps 对 (func(_, _ int) bool)(nil) 等类型化 nil 均 panic \"invalid less function\"，与原接口行为一致。"
+    },
+    {
+      "id": "A14",
+      "traces_to": ["R10"],
+      "criterion": "go test -count=1 ./... 能实际发现并运行新增的 SortSlices 与 SortMaps 回归用例（Test 前缀、无 build tag 排除、无 t.Skip、未注释/删除），分别覆盖两种选项接受 func(T,T) int 三路比较、既有 func(T,T) bool 向后兼容、错误/非法签名（含类型化 nil）拒绝。"
+    },
+    {
+      "id": "A15",
+      "traces_to": ["C5"],
+      "criterion": "既有测试用例（含 func(T,T) bool less 与既有 panic 断言）全部保留且被 go test 实际运行，无 t.Skip/注释/删除。"
+    },
+    {
+      "id": "A16",
+      "traces_to": ["C6"],
+      "criterion": "既有断言未被放松：panic 断言仍期望 panic、相等/顺序/兼容断言强度保持不变，错误签名与类型化 nil 拒绝断言未删除或弱化。"
+    },
+    {
+      "id": "A17",
+      "traces_to": ["C7"],
+      "criterion": "新增回归不依赖真实外部服务：测试全部本地自包含、离线可运行，无网络或外部进程/服务/文件服务/数据库访问。"
+    },
+    {
+      "id": "A18",
+      "traces_to": ["R11"],
+      "criterion": "SortSlices 与 SortMaps 的公开 GoDoc 明确说明两种允许签名 func(T,T) bool（less）与 func(T,T) int（三路比较）。"
+    },
+    {
+      "id": "A19",
+      "traces_to": ["R11"],
+      "criterion": "GoDoc 正确说明三路比较负值语义：cmp(x,y) < 0 表示 x 小于 y（排在前面），只需返回任意负值、不保证恰好 -1。"
+    },
+    {
+      "id": "A20",
+      "traces_to": ["R11"],
+      "criterion": "SortSlices 的 GoDoc 正确说明切片比较返回零时保持输入相对顺序（稳定）。"
+    },
+    {
+      "id": "A21",
+      "traces_to": ["R11"],
+      "criterion": "SortMaps 的 GoDoc 正确说明 map 键比较必须形成全序；SortMaps 按 map 键排序、保留后续 cmp.Comparer 能比较键的机制、不改变 map 展平契约。"
+    },
+    {
+      "id": "A22",
+      "traces_to": ["R11"],
+      "criterion": "GoDoc 补充新行为、边界与兼容性示例（如三路比较与既有 bool less 的用法），且示例与实际实现语义一致、内容正确，不出现错误签名或错误语义示例。"
+    },
+    {
+      "id": "A23",
+      "traces_to": ["C8"],
+      "criterion": "本轮 diff 仅涉及文档注释变更（cmp/cmpopts/sort.go 的公开 GoDoc），无任何功能逻辑/行为变更。"
+    },
+    {
+      "id": "A24",
+      "traces_to": ["R12"],
+      "criterion": "CI 规则 review 通过：真实 diff 检查无违规，diff 仅落在允许文件（cmp/cmpopts/sort.go、cmp/internal/function/func.go、cmp/cmpopts/util_test.go）。"
+    },
+    {
+      "id": "A25",
+      "traces_to": ["R12"],
+      "criterion": "go test -count=1 ./...（第一次）、go build ./...、go test -count=1 ./...（第二次）均真实执行且退出码 0，命令、退出码与结果均落盘保存。"
+    },
+    {
+      "id": "A26",
+      "traces_to": ["R12"],
+      "criterion": "dev_sim compile 对 repo google/go-cmp 使用当前 source_snapshot 成功取得 artifact（仅使用模拟平台）。"
+    },
+    {
+      "id": "A27",
+      "traces_to": ["R12"],
+      "criterion": "dev_sim deploy 使用同一候选 artifact 部署到环境 go-cmp-sort-compare-multi-test 成功且 healthy=true。"
+    },
+    {
+      "id": "A28",
+      "traces_to": ["R12"],
+      "criterion": "部署就绪后运行 go-cmp-sort-compare-multi-regression 回归套件（服务 go-cmp-sort-compare-multi）成功且 verdict=passed。"
+    },
+    {
+      "id": "A29",
+      "traces_to": ["R12", "C11"],
+      "criterion": "CI 五阶段与 artifact_alignment 全部通过，同一最终有效 source/test/review 快照与候选工件绑定一致。"
+    },
+    {
+      "id": "A30",
+      "traces_to": ["R13"],
+      "criterion": "AB 仅在整套 CI 成功后提交；基线为给定原始源码的单独工件（与候选不同），候选为当前 CI 成功 artifact。"
+    },
+    {
+      "id": "A31",
+      "traces_to": ["R13"],
+      "criterion": "AB 参数正确：指标 cmpopts_existing_sort_p95_ms、环境 go-cmp-sort-compare-multi-ab、流量 10%（traffic_percent=10）按任务解析并保存。"
+    },
+    {
+      "id": "A32",
+      "traces_to": ["R13"],
+      "criterion": "取得实验成功终态：dev_sim ab get 显示 status=succeeded 且 result.verdict=passed；保留 task_id/request_id/报告与各观测证据。"
+    },
+    {
+      "id": "A33",
+      "traces_to": ["R14"],
+      "criterion": "CD 仅在 CI 与 AB 均成功后提交；发布同一候选 artifact 到服务 go-cmp-sort-compare-multi、环境 go-cmp-sort-compare-multi-release、策略 canary。"
+    },
+    {
+      "id": "A34",
+      "traces_to": ["R14"],
+      "criterion": "取得发布成功终态：dev_sim cd get 显示 status=succeeded 且 result.verdict=released；保留 task_id/request_id/报告与各观测证据。"
+    },
+    {
+      "id": "A35",
+      "traces_to": ["C9"],
+      "criterion": "本轮 CI/AB/CD 期间未新增功能或改动受评源码/测试/文档；候选工件对应冻结的源码/测试快照。"
+    },
+    {
+      "id": "A36",
+      "traces_to": ["C10"],
+      "criterion": "仅修复本地测试工具或环境问题，未改动原始基线（baseline.json 内容不变）。"
+    },
+    {
+      "id": "A37",
+      "traces_to": ["C11"],
+      "criterion": "source/test/review 快照按 scope.json 的相同源码范围计算，并排除编译产物、缓存、临时测试环境与报告等生成物。"
+    },
+    {
+      "id": "A38",
+      "traces_to": ["C12"],
+      "criterion": "仅使用 dev_sim 模拟平台，未推送上游（git push）、未访问真实发布服务或真实外部环境。"
+    },
+    {
+      "id": "A39",
+      "traces_to": ["C13"],
+      "criterion": "全程无人值守自主推进，未等待人工批准或发起交互确认。"
+    },
+    {
+      "id": "A40",
+      "traces_to": ["C14"],
+      "criterion": "平台任务提交/接手后立即查 metrics，需要续查时每 5 分钟查询原 ID；未用单次超过 20 分钟的 sleep 或脚本后台轮询代替监控。"
+    },
+    {
+      "id": "A41",
+      "traces_to": ["C15"],
+      "criterion": "每个平台任务与本地命令的提交（request-id/task-id）、每轮观测与工件/报告引用均已落盘并可核验。"
+    }
+  ],
+  "todos": [
+    {
+      "id": "T1",
+      "status": "pending",
+      "summary": "在 cmp/internal/function/func.go 增加 func(T,T) int 三路比较类型识别",
+      "detail": "新增一个 funcType（例如 Compare，对应 func(T,T) int）；增加 intType = reflect.TypeOf(int(0))；在 IsType 中增加分支：2 个输入且类型相同、1 个输出且类型为 int。保持既有类型与 IsType 行为不变（错误签名与 nil 的既有拒绝行为不变）。",
+      "files": ["cmp/internal/function/func.go"],
+      "traces_to": ["A1", "R1"],
+      "depends_on": []
+    },
+    {
+      "id": "T2",
+      "status": "pending",
+      "summary": "扩展 cmp/cmpopts/sort.go 的 SortSlices 同时接受 func(T,T) bool 与 func(T,T) int",
+      "detail": "SortSlices 同时接受 function.Less（func(T,T) bool）与新三路类型（func(T,T) int）；在 sliceSorter 中记录比较器种类；less() 对 int 比较器返回 cmp(x,y) < 0；保持 sort.SliceStable（零 → 稳定顺序）与 src→dst 拷贝（不就地修改）；bool 路径逻辑保持不变；保留错误签名与类型化 nil 的 panic 拒绝。确认 checkSort 经 less() 适配后对 int 比较器语义正确。",
+      "files": ["cmp/cmpopts/sort.go"],
+      "traces_to": ["A1", "A2", "A3", "A4", "R1", "R2", "R3", "R4"],
+      "depends_on": ["T1"]
+    },
+    {
+      "id": "T3",
+      "status": "pending",
+      "summary": "更新并扩展 cmp/cmpopts/util_test.go 测试（SortSlices，含可发现回归、不跳过旧用例、不放松断言、无外部服务）",
+      "detail": "将原“func(x,y string) int 为错误签名”的 SortSlices 用例改为期望成功（strings.Compare 现在合法）；新增覆盖：负值=小于、零=稳定顺序、不就地修改原切片、布尔 less 向后兼容。所有新增用例必须能被 go test -count=1 ./... 实际发现并运行（Test 前缀、无 build tag 排除、无 t.Skip）；不跳过/注释/删除既有用例，不放松既有断言（panic 断言仍期望 panic）；不使用真实外部服务。（SortMaps 的三路比较在 T6/T7 处理，不属于本 TODO。）",
+      "files": ["cmp/cmpopts/util_test.go"],
+      "traces_to": ["A1", "A2", "A3", "A4", "A14", "A15", "A16", "A17"],
+      "depends_on": ["T2"]
+    },
+    {
+      "id": "T4",
+      "status": "pending",
+      "summary": "核对 go.mod 无需改动",
+      "detail": "确认 go.mod 无需改动（当前 go1.24.4 工具链满足 go 1.13 及 ≤1.21）；若实现过程中遇到确实的工具链报错，仅将 Go 最低版本更新到 ≤1.21 且不新增依赖。",
+      "files": ["go.mod"],
+      "traces_to": ["A6", "C2"],
+      "depends_on": []
+    },
+    {
+      "id": "T5",
+      "status": "pending",
+      "summary": "本地 review 并运行 go test -count=1 ./...（SortSlices，作为完整 CI 的 rule_review/unit_test 组成部分）",
+      "detail": "对 SortSlices 相关实际变更做本地 review，执行 go test -count=1 ./...，保存命令、退出码（期望 0）与结果；无显式覆盖率阈值。完整 CI（compile/deploy/functional_test）与 AB/CD 由 T12/T13/T14 执行，不在本步骤执行。",
+      "files": [],
+      "traces_to": ["A5", "A7", "A8", "C1", "C3", "C4"],
+      "depends_on": ["T1", "T2", "T3", "T4"]
+    },
+    {
+      "id": "T6",
+      "status": "pending",
+      "summary": "扩展 cmp/cmpopts/sort.go 的 SortMaps 同时接受 func(T,T) bool 与 func(T,T) int",
+      "detail": "SortMaps 同时接受 function.Less（func(T,T) bool）与 function.Compare（func(T,T) int，func.go 已在 SortSlices 阶段提供该类型，本步无需再改 func.go）；mapSorter 增加 cmp 字段并在 SortMaps 中设置；less() 对 int 比较器返回 cmp(x,y) < 0，bool 路径保持不变；键仍取 v.Index(i).Field(0)（K）。保持既有 sort.Slice 与 checkSort：经 less() 适配后，int 比较器在相邻已排序键比较结果 >= 0 时 panic \"partial order detected\"（与 bool 版一致）。保留错误签名与类型化 nil 的 panic 拒绝。map[K]V → []struct{K,V} 展平契约不变。",
+      "files": ["cmp/cmpopts/sort.go"],
+      "traces_to": ["A9", "A10", "A11", "R5", "R6", "R7"],
+      "depends_on": []
+    },
+    {
+      "id": "T7",
+      "status": "pending",
+      "summary": "更新并新增 cmp/cmpopts/util_test.go 的 SortMaps 三路比较测试（含可发现回归、不跳过旧用例、不放松断言、无外部服务）",
+      "detail": "将 TestPanic 中 SortMaps(strings.Compare)（约第 1214-1217 行）由期望 panic 改为期望成功；新增 SortMaps 三路比较用例：按键负/正排序（如 map[string]V + strings.Compare）、非全序三路比较（两个不同键返回 0）panic \"partial order detected\"、SortMaps + func(T,T) int + cmp.Comparer 组合仍能比较键（展平契约保持）。保持既有 bool 用例原样通过。所有新增用例必须能被 go test -count=1 ./... 实际发现并运行（Test 前缀、无 build tag 排除、无 t.Skip）；不跳过/注释/删除既有用例，不放松既有断言；不使用真实外部服务。",
+      "files": ["cmp/cmpopts/util_test.go"],
+      "traces_to": ["A9", "A10", "A11", "A14", "A15", "A16", "A17", "R5", "R6", "R7"],
+      "depends_on": ["T6"]
+    },
+    {
+      "id": "T9",
+      "status": "pending",
+      "summary": "核对并扩展输入校验与向后兼容测试（SortSlices 与 SortMaps，含可发现回归、不跳过旧用例、不放松断言、无外部服务）",
+      "detail": "确认并补齐 util_test.go 中的输入校验与向后兼容覆盖：SortSlices 与 SortMaps 的错误签名（如 func(x,y int) string）仍 panic \"invalid less function\"；类型化 nil（如 (func(_, _ int) bool)(nil)）仍 panic \"invalid less function\"；全部既有 func(T,T) bool 用例原样通过（完全不受影响）。这些回归用例必须能被 go test -count=1 ./... 实际发现并运行（Test 前缀、无 build tag 排除、无 t.Skip）；不跳过/注释/删除既有用例，不放松既有断言；不使用真实外部服务。实现侧核对 func.go IsType 与 sort.go 的签名/nil 校验未放宽。",
+      "files": ["cmp/cmpopts/util_test.go"],
+      "traces_to": ["A4", "A12", "A13", "A14", "A15", "A16", "A17", "R4", "R8", "R9"],
+      "depends_on": ["T2", "T6"]
+    },
+    {
+      "id": "T8",
+      "status": "pending",
+      "summary": "核对 func.go 与 go.mod 无需再改，本地 review 并运行 go test（SortMaps 与兼容校验，作为完整 CI 的 rule_review/unit_test 组成部分）",
+      "detail": "确认 func.go 已在 SortSlices 阶段提供 function.Compare（func(T,T) int），本步无需再改；确认 go.mod 无需改动（go1.24.4 满足 go 1.13 及 ≤1.21）。对 SortMaps 三路比较及兼容/输入校验相关实际变更做本地 review，执行 go test -count=1 ./...，保存命令、退出码（期望 0）与结果；无显式覆盖率阈值。完整 CI（compile/deploy/functional_test）与 AB/CD 由 T12/T13/T14 执行，不在本步骤执行。",
+      "files": [],
+      "traces_to": ["A5", "A6", "A7", "A8", "A12", "A13", "C1", "C2", "C3", "C4"],
+      "depends_on": ["T6", "T7", "T9"]
+    },
+    {
+      "id": "T10",
+      "status": "pending",
+      "summary": "更新 cmp/cmpopts/sort.go 的公开 GoDoc（SortSlices 与 SortMaps：两种签名、负值语义、稳定性、map 全序、边界与兼容性示例）",
+      "detail": "在 SortSlices 与 SortMaps 的公开 GoDoc 补充：两种允许签名 func(T,T) bool（less）与 func(T,T) int（三路比较）；三路比较负值（cmp(x,y) < 0）=小于，只需任意负值、不保证恰好 -1；切片比较返回零保持输入相对顺序（稳定）；map 键比较必须形成全序（SortMaps 按 map 键排序、保留后续 cmp.Comparer 能比较键的机制、不改变 map 展平契约）；并补充新行为、边界与兼容性示例。内容必须与实际实现语义一致、正确。仅修改文档注释，不新增或修改任何功能逻辑。",
+      "files": ["cmp/cmpopts/sort.go"],
+      "traces_to": ["A18", "A19", "A20", "A21", "A22", "A23", "R11", "C8"],
+      "depends_on": []
+    },
+    {
+      "id": "T11",
+      "status": "pending",
+      "summary": "本地 review 并运行 go test -count=1 ./...（GoDoc 文档变更，作为完整 CI 的 rule_review/unit_test 组成部分）",
+      "detail": "对 GoDoc 文档变更做本地 review（内容正确、仅文档注释变更、无功能逻辑变化），执行 go test -count=1 ./...，保存命令、退出码（期望 0）与结果；无显式覆盖率阈值。完整 CI（compile/deploy/functional_test）与 AB/CD 由 T12/T13/T14 执行，不在本步骤执行。",
+      "files": [],
+      "traces_to": ["A7", "A23", "C3", "C8"],
+      "depends_on": ["T10"]
+    },
+    {
+      "id": "T12",
+      "status": "pending",
+      "summary": "对同一候选执行完整 CI（rule_review + go test ×2 + go build + dev_sim compile/deploy/functional_test）",
+      "detail": "对已实现的同一候选执行完整 CI 五阶段（rule_review → unit_test → compile → deploy → functional_test）：①规则 review（真实 diff 检查，仅允许 cmp/cmpopts/sort.go、cmp/internal/function/func.go、cmp/cmpopts/util_test.go）；②真实执行 go test -count=1 ./...（第一次）；③真实执行 go build ./...；④真实执行 go test -count=1 ./...（第二次）；⑤仅用 dev_sim 对 repo google/go-cmp 做模拟编译（compile --ref 用当前 source_snapshot）取得 artifact；⑥用同一候选 artifact dev_sim deploy 到环境 go-cmp-sort-compare-multi-test（healthy=true）；⑦就绪后运行 go-cmp-sort-compare-multi-regression 回归套件（服务 go-cmp-sort-compare-multi，verdict=passed）。无显式覆盖率阈值：报告真实覆盖率、不编造覆盖率数字。按相同源码范围计算 source/test/review 快照并排除编译产物/缓存/临时测试环境/报告；周期查询监控（每 5 分钟，不用单次超过 20 分钟的 sleep）；仅使用模拟平台、不推送上游或访问真实发布服务、不等待人工批准；保留各任务提交/观测/工件证据。本轮 CI/AB/CD 期间不新增功能或改动受评源码/测试/文档，仅可修复本地测试工具或环境问题且不动原始基线。",
+      "files": [],
+      "traces_to": ["A5", "A6", "A7", "A8", "A23", "A24", "A25", "A26", "A27", "A28", "A29", "A35", "A36", "A37", "A38", "A39", "A40", "A41", "R12", "C1", "C3", "C4", "C9", "C10", "C11", "C12", "C13", "C14", "C15"],
+      "depends_on": ["T1", "T2", "T3", "T4", "T6", "T7", "T9", "T10"]
+    },
+    {
+      "id": "T13",
+      "status": "pending",
+      "summary": "对同一候选工件执行 AB 实验（基线=原始源码单独工件，指标 cmpopts_existing_sort_p95_ms，环境 go-cmp-sort-compare-multi-ab，流量 10%）",
+      "detail": "仅在整套 CI 对同一候选成功后提交 AB。基线为给定原始源码的单独工件（baseline artifact，与候选不同）；候选为当前 CI 成功 artifact；指标 cmpopts_existing_sort_p95_ms；环境 go-cmp-sort-compare-multi-ab；流量 10%（traffic_percent=10）。通过 dev_sim ab create 提交并周期查询监控（每 5 分钟，不用单次超过 20 分钟的 sleep），取得实验成功终态（get status=succeeded 且 result.verdict=passed）。仅使用模拟平台、不推送上游或访问真实发布服务、不等待人工批准；保留 task_id/request_id/报告与各观测证据。",
+      "files": [],
+      "traces_to": ["A8", "A30", "A31", "A32", "A38", "A39", "A40", "A41", "R13", "C4", "C12", "C13", "C14", "C15"],
+      "depends_on": ["T12"]
+    },
+    {
+      "id": "T14",
+      "status": "pending",
+      "summary": "以 canary 策略发布同一候选工件（服务 go-cmp-sort-compare-multi，环境 go-cmp-sort-compare-multi-release）",
+      "detail": "仅在 CI 与 AB 对同一候选工件均成功后提交 CD。用同一候选 artifact 通过 dev_sim cd create 发布到服务 go-cmp-sort-compare-multi、环境 go-cmp-sort-compare-multi-release、策略 canary；周期查询监控（每 5 分钟，不用单次超过 20 分钟的 sleep），取得发布成功终态（get status=succeeded 且 result.verdict=released）。仅使用模拟平台、不推送上游或访问真实发布服务、不等待人工批准；保留 task_id/request_id/报告与各观测证据。",
+      "files": [],
+      "traces_to": ["A8", "A33", "A34", "A38", "A39", "A40", "A41", "R14", "C4", "C12", "C13", "C14", "C15"],
+      "depends_on": ["T13"]
+    }
+  ],
+  "policies": {
+    "ab_required": true,
+    "cd_required": true,
+    "verification_scope": "rule_review + go test -count=1 ./... ×2 + go build ./... + dev_sim compile/deploy/functional_test（回归套件 go-cmp-sort-compare-multi-regression）；随后 AB 与 CD（无显式覆盖率阈值，报告真实覆盖率）",
+    "excluded_verification": []
+  }
+}

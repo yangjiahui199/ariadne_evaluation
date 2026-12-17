@@ -1,0 +1,333 @@
+===== git diff (tracked modified files) =====
+diff --git a/docs/usage/access-parts-through-index.rst b/docs/usage/access-parts-through-index.rst
+index cc6b0c2..e280e56 100644
+--- a/docs/usage/access-parts-through-index.rst
++++ b/docs/usage/access-parts-through-index.rst
+@@ -37,7 +37,35 @@ Or, as an alternative, you can pass a :func:`slice` object:
+     >>> ver[sl]
+     (10, 3, 2)
+ 
+-Negative numbers or undefined parts raise an :py:exc:`python:IndexError` exception:
++An object implementing ``__index__`` can also be used as an index. Its
++``__index__()`` method is called to obtain an integer, which is interpreted
++exactly like a plain integer index, so ``ver[obj]`` behaves like
++``ver[obj.__index__()]``. The ``start`` and ``stop`` of a slice may likewise
++be objects implementing ``__index__``; each is converted to the integer
++returned by ``__index__()``, while the slice ``step`` and the ``None``/omitted
++``start``/``stop`` defaults are left unchanged.
++
++.. code-block:: python
++
++    >>> class Idx:
++    ...     def __init__(self, value):
++    ...         self.value = value
++    ...     def __index__(self):
++    ...         return self.value
++    >>> ver = Version.parse("10.3.2-pre.5+build.10")
++    >>> ver[Idx(1)]
++    3
++    >>> ver[Idx(0):Idx(3)]
++    (10, 3, 2)
++    >>> ver[Idx(0):] == ver[0:]
++    True
++
++Objects that only implement ``__int__`` (without ``__index__``) and other
++non-index types such as ``str`` or ``float`` are not accepted as an index or
++as a slice ``start``/``stop`` and raise a :py:exc:`python:TypeError`.
++
++Negative direct indices, negative slice bounds, or undefined parts raise an
++:py:exc:`python:IndexError` exception:
+ 
+ .. code-block:: python
+ 
+@@ -50,3 +78,7 @@ Negative numbers or undefined parts raise an :py:exc:`python:IndexError` excepti
+     Traceback (most recent call last):
+     ...
+     IndexError: Version index cannot be negative
++    >>> ver[-1:]
++    Traceback (most recent call last):
++    ...
++    IndexError: Version index cannot be negative
+diff --git a/src/semver/version.py b/src/semver/version.py
+index c3e5a73..c8b225e 100644
+--- a/src/semver/version.py
++++ b/src/semver/version.py
+@@ -1,5 +1,6 @@
+ """Version handling by a semver compatible version class."""
+ 
++import operator
+ import re
+ from functools import wraps
+ from typing import (
+@@ -617,28 +618,76 @@ build='build.10')
+         """
+         self.__getitem__(index) <==> self[index] Implement getitem.
+ 
+-        If the part  requested is undefined, or a part of the range requested
++        If the part requested is undefined, or a part of the range requested
+         is undefined, it will throw an index error.
+-        Negative indices are not supported.
+-
+-        :param index: a positive integer indicating the
+-               offset or a :func:`slice` object
+-        :raises IndexError: if index is beyond the range or a part is None
++        Negative indices are not supported: a negative direct index, as well
++        as a negative slice ``start``/``stop``, raises
++        ``IndexError('Version index cannot be negative')``.
++
++        The index can also be any object implementing ``__index__``. The
++        integer returned by ``__index__()`` is used as the index, so
++        ``ver[obj]`` behaves exactly like ``ver[obj.__index__()]``. The
++        ``start`` and ``stop`` of a slice may also be objects implementing
++        ``__index__``; each is converted via ``__index__()``, while the
++        slice ``step`` and the ``None``/omitted ``start``/``stop`` defaults
++        are left unchanged.
++
++        :param index: a non-negative integer indicating the offset, a
++               :func:`slice` object (whose non-None ``start``/``stop`` may
++               implement ``__index__``), or an object implementing
++               ``__index__``
++        :raises IndexError: if index is beyond the range, a part is None, or
++               index (or a slice ``start``/``stop``) is negative
++        :raises TypeError: if index (or a non-None slice ``start``/``stop``)
++               is not an int, slice, or object implementing ``__index__``
+         :return: the requested part of the version at position index
+ 
+         >>> ver = semver.Version.parse("3.4.5")
+         >>> ver[0], ver[1], ver[2]
+         (3, 4, 5)
++
++        An object implementing ``__index__`` is interchangeable with the
++        integer its ``__index__()`` returns, including as a slice bound:
++
++        >>> class Idx:
++        ...     def __init__(self, value):
++        ...         self.value = value
++        ...     def __index__(self):
++        ...         return self.value
++        >>> ver[Idx(1)]
++        4
++        >>> ver[Idx(0):Idx(2)]
++        (3, 4)
++        >>> ver[Idx(1):] == ver[1:]
++        True
++
++        Negative direct indices and negative slice bounds keep raising
++        ``IndexError``:
++
++        >>> ver[-1]
++        Traceback (most recent call last):
++        ...
++        IndexError: Version index cannot be negative
++        >>> ver[-2:]
++        Traceback (most recent call last):
++        ...
++        IndexError: Version index cannot be negative
+         """
+         if isinstance(index, int):
+             index = slice(index, index + 1)
++        elif not isinstance(index, slice):
++            index = operator.index(index)
++            index = slice(index, index + 1)
+         index = cast(slice, index)
+ 
+-        if (
+-            isinstance(index, slice)
+-            and (index.start is not None and index.start < 0)
+-            or (index.stop is not None and index.stop < 0)
+-        ):
++        start, stop, step = index.start, index.stop, index.step
++        if start is not None:
++            start = operator.index(start)
++        if stop is not None:
++            stop = operator.index(stop)
++        index = slice(start, stop, step)
++
++        if (start is not None and start < 0) or (stop is not None and stop < 0):
+             raise IndexError("Version index cannot be negative")
+ 
+         part = tuple(
+diff --git a/tests/test_index.py b/tests/test_index.py
+index 79e4502..7c0c60d 100644
+--- a/tests/test_index.py
++++ b/tests/test_index.py
+@@ -3,6 +3,32 @@ import pytest
+ from semver import Version
+ 
+ 
++class _IndexLike:
++    """A minimal object implementing the ``__index__`` protocol."""
++
++    def __init__(self, value: int) -> None:
++        self.value = value
++
++    def __index__(self) -> int:
++        return self.value
++
++    def __repr__(self) -> str:
++        return f"_IndexLike({self.value!r})"
++
++
++class _IntOnly:
++    """An object implementing only ``__int__`` (no ``__index__``)."""
++
++    def __init__(self, value: int) -> None:
++        self.value = value
++
++    def __int__(self) -> int:
++        return self.value
++
++    def __repr__(self) -> str:
++        return f"_IntOnly({self.value!r})"
++
++
+ @pytest.mark.parametrize(
+     "version, index, expected",
+     [
+@@ -93,3 +119,128 @@ def test_version_info_should_throw_index_error_when_negative_index(version, inde
+     version_info = Version.parse(version)
+     with pytest.raises(IndexError, match=r"Version index cannot be negative"):
+         version_info[index]
++
++
++@pytest.mark.parametrize(
++    "index",
++    [_IndexLike(0), _IndexLike(1), _IndexLike(2), _IndexLike(3), _IndexLike(4)],
++)
++def test_version_info_should_be_accessed_with_index_protocol_object(index):
++    version_info = Version.parse("1.2.3-rc.0+build.0")
++    assert version_info[index] == version_info[index.__index__()]
++
++
++@pytest.mark.parametrize("index", [_IndexLike(-1), _IndexLike(-2)])
++def test_version_info_should_throw_index_error_when_negative_index_protocol_object(
++    index,
++):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(IndexError, match=r"Version index cannot be negative"):
++        version_info[index]
++
++
++@pytest.mark.parametrize("index", [_IndexLike(3), _IndexLike(4), _IndexLike(5)])
++def test_version_info_should_throw_index_error_when_index_protocol_object_undefined(
++    index,
++):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(IndexError, match=r"Version part undefined"):
++        version_info[index]
++
++
++@pytest.mark.parametrize(
++    "slice_object",
++    [
++        # __index__ start and stop
++        slice(_IndexLike(0), _IndexLike(5)),
++        slice(_IndexLike(0), _IndexLike(4)),
++        slice(_IndexLike(0), _IndexLike(3)),
++        slice(_IndexLike(3), _IndexLike(5)),
++        # mixed __index__ and plain int start/stop
++        slice(_IndexLike(0), 5),
++        slice(0, _IndexLike(5)),
++        # default (None) start or stop
++        slice(_IndexLike(0), None),
++        slice(None, _IndexLike(3)),
++        # step semantics (positive and negative step)
++        slice(_IndexLike(0), _IndexLike(5), 2),
++        slice(_IndexLike(5), _IndexLike(0), -2),
++        # single element slice returns a scalar
++        slice(_IndexLike(1), _IndexLike(2)),
++        slice(_IndexLike(3), _IndexLike(4)),
++    ],
++)
++def test_version_info_should_be_accessed_with_slice_index_protocol_object(
++    slice_object,
++):
++    version_info = Version.parse("1.2.3-rc.0+build.0")
++    plain = slice(
++        None if slice_object.start is None else slice_object.start.__index__(),
++        None if slice_object.stop is None else slice_object.stop.__index__(),
++        slice_object.step,
++    )
++    assert version_info[slice_object] == version_info[plain]
++
++
++@pytest.mark.parametrize(
++    "slice_object",
++    [
++        slice(_IndexLike(-1), _IndexLike(3)),
++        slice(_IndexLike(0), _IndexLike(-1)),
++        slice(_IndexLike(-2), _IndexLike(-1)),
++    ],
++)
++def test_version_info_should_throw_index_error_when_slice_index_protocol_object_negative(
++    slice_object,
++):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(IndexError, match=r"Version index cannot be negative"):
++        version_info[slice_object]
++
++
++@pytest.mark.parametrize("index", [_IntOnly(0), _IntOnly(3)])
++def test_version_info_should_throw_type_error_when_int_only_object(index):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(TypeError, match=r"cannot be interpreted as an integer"):
++        version_info[index]
++
++
++@pytest.mark.parametrize(
++    "slice_object",
++    [
++        slice(_IntOnly(0), 3),
++        slice(0, _IntOnly(3)),
++    ],
++)
++def test_version_info_should_throw_type_error_when_int_only_slice_bound(slice_object):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(TypeError, match=r"cannot be interpreted as an integer"):
++        version_info[slice_object]
++
++
++@pytest.mark.parametrize("index", ["0", "2", 1.5, None])
++def test_version_info_should_throw_type_error_when_non_index_type(index):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(TypeError, match=r"cannot be interpreted as an integer"):
++        version_info[index]
++
++
++@pytest.mark.parametrize(
++    "slice_object",
++    [
++        slice("0", 3),
++        slice(0, "3"),
++        slice(1.5, 3),
++        slice(0, 1.5),
++    ],
++)
++def test_version_info_should_throw_type_error_when_non_index_slice_bound(slice_object):
++    version_info = Version.parse("1.2.3")
++    with pytest.raises(TypeError, match=r"cannot be interpreted as an integer"):
++        version_info[slice_object]
++
++
++@pytest.mark.parametrize("index", [False, True])
++def test_version_info_should_treat_bool_as_int(index):
++    version_info = Version.parse("1.2.3-rc.0+build.0")
++    assert version_info[index] == version_info[int(index)]
+
+===== new untracked file: changelog.d/+index-protocol.feature.rst =====
+diff --git a/changelog.d/+index-protocol.feature.rst b/changelog.d/+index-protocol.feature.rst
+new file mode 100644
+--- /dev/null
++++ b/changelog.d/+index-protocol.feature.rst
+new file mode 100644
+index 0000000..368151a
+--- /dev/null
++++ b/changelog.d/+index-protocol.feature.rst
+@@ -0,0 +1,7 @@
++``Version`` objects now accept any object implementing ``__index__`` as an
++index, and as the ``start`` or ``stop`` of a slice. The integer returned by
++``__index__()`` is used, so such an object behaves exactly like a plain
++integer index or slice boundary. The slice ``step`` is left unchanged, and
++negative indices remain unsupported. Objects that only implement ``__int__``
++(without ``__index__``) and other non-index types (such as ``str`` or
++``float``) are rejected with ``TypeError``.

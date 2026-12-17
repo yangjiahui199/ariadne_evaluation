@@ -1,0 +1,203 @@
+453 2026-12-06T08:35:46.619508896Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/simplejson-decimal-nonfinite-multi/ariadne_skill_only/repeat-2/workspace && git diff -- simplejson/encoder.py simplejson/tests/test_decimal.py", "description": "Review encoder.py and test_decimal.py diff"}
+456 2026-12-06T08:35:46.884Z item_completed diff --git a/simplejson/encoder.py b/simplejson/encoder.py
+index c2d22da..f937d65 100644
+--- a/simplejson/encoder.py
++++ b/simplejson/encoder.py
+@@ -369,6 +369,27 @@ class JSONEncoder(object):
+ 
+             return text
+ 
++        def decimalstr(o, allow_nan=self.allow_nan,
++                ignore_nan=self.ignore_nan):
++            # Decimal NaN / sNaN / ±Infinity follow the same policy as
++            # out-of-range floats (see floatstr above). sNaN is canonicalized
++            # to the plain NaN token, matching float('nan').
++            if not o.is_finite():
++                if o.is_nan():
++                    text = 'NaN'
++                elif o.is_signed():
++                    text = '-Infinity'
++                else:
++                    text = 'Infinity'
++                if ignore_nan:
++                    text = 'null'
++                elif not allow_nan:
++                    raise ValueError(
++                        "Out of range decimal values are not JSON compliant: " +
++                        repr(o))
++                return text
++            return str(o)
++
+         key_memo = {}
+         int_as_string_bitcount = (
+             53 if self.bigint_as_string else self.int_as_string_bitcount)
+@@ -384,8 +405,8 @@ class JSONEncoder(object):
+         else:
+             _iterencode = _make_iterencode(
+                 markers, self.default, _encoder, self.indent, floatstr,
+-                self.key_separator, self.item_separator, self.sort_keys,
+-                self.skipkeys, self.use_decimal,
++                decimalstr, self.key_separator, self.item_separator,
++                self.sort_keys, self.skipkeys, self.use_decimal,
+                 self.namedtuple_as_object, self.tuple_as_array,
+                 int_as_string_bitcount,
+                 self.item_sort_key, self.encoding, self.for_json,
+@@ -434,7 +455,7 @@ class JSONEncoderForHTML(JSONEncoder):
+ 
+ 
+ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
+-        _key_separator, _item_separator, _sort_keys, _skipkeys,
++        _decimalstr, _key_separator, _item_separator, _sort_keys, _skipkeys,
+         _use_decimal, _namedtuple_as_object, _tuple_as_array,
+         _int_as_string_bitcount, _item_sort_key,
+         _encoding,_for_json,
+@@ -536,7 +557,7 @@ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
+                 elif isinstance(value, float):
+                     yield buf + _floatstr(value)
+                 elif _use_decimal and isinstance(value, Decimal):
+-                    yield buf + str(value)
++                    yield buf + _decimalstr(value)
+                 else:
+                     yield buf
+                     for_json = _for_json and call_method(value, 'for_json')
+@@ -596,7 +617,7 @@ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
+                 key = int(key)
+             key = str(key)
+         elif _use_decimal and isinstance(key, Decimal):
+-            key = str(key)
++            key = _decimalstr(key)
+         elif _skipkeys:
+             key = None
+         else:
+@@ -668,7 +689,7 @@ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
+                 elif isinstance(value, float):
+                     yield _floatstr(value)
+                 elif _use_decimal and isinstance(value, Decimal):
+-                    yield str(value)
++                    yield _decimalstr(value)
+                 else:
+                     for_json = _for_json and call_method(value, 'for_json')
+                     if for_json:
+@@ -744,7 +765,7 @@ def _make_iterencode(markers, _default, _encoder, _indent, _floatstr,
+                     for chunk in _iterencode_dict(o, _current_indent_level):
+                         yield chunk
+                 elif _use_decimal and isinstance(o, Decimal):
+-                    yield str(o)
++                    yield _decimalstr(o)
+                 else:
+                     while _iterable_as_array:
+                         # Markers are not checked here because it is valid for
+diff --git a/simplejson/tests/test_decimal.py b/simplejson/tests/test_decimal.py
+index 2b0940b..6f33ddd 100644
+--- a/simplejson/tests/test_decimal.py
++++ b/simplejson/tests/test_decimal.py
+@@ -69,3 +69,93 @@ class TestDecimal(TestCase):
+         import simplejson.encoder
+         simplejson.encoder.Decimal = Decimal
+         self.test_decimal_roundtrip()
++
++    def _each_backend(self, fn):
++        # Exercise both the C-accelerated encoder (when built) and the
++        # pure-Python fallback so the non-finite Decimal policy is
++        # verified to be identical across backends.
++        for enabled in (True, False):
++            json._toggle_speedups(enabled)
++            try:
++                fn()
++            finally:
++                json._toggle_speedups(True)
++
++    def test_decimal_nonfinite_allow(self):
++        cases = (
++            (Decimal('NaN'), 'NaN'),
++            (Decimal('sNaN'), 'NaN'),
++            (Decimal('Infinity'), 'Infinity'),
++            (Decimal('-Infinity'), '-Infinity'),
++        )
++        def check():
++            for d, expected in cases:
++                self.assertEqual(
++                    self.dumps(d, use_decimal=True, allow_nan=True),
++                    expected)
++        self._each_backend(check)
++
++    def test_decimal_nonfinite_ignore(self):
++        values = (Decimal('NaN'), Decimal('sNaN'),
++                  Decimal('Infinity'), Decimal('-Infinity'))
++        def check():
++            for d in values:
++                self.assertEqual(
++                    self.dumps(d, use_decimal=True, ignore_nan=True),
++                    'null')
++                # ignore_nan overrides allow_nan
++                self.assertEqual(
++                    self.dumps(d, use_decimal=True, allow_nan=True,
++                               ignore_nan=True),
++                    'null')
++        self._each_backend(check)
++
++    def test_decimal_nonfinite_deny(self):
++        values = (Decimal('NaN'), Decimal('sNaN'),
++                  Decimal('Infinity'), Decimal('-Infinity'))
++        def check():
++            for d in values:
++                self.assertRaises(ValueError, self.dumps, d,
++                                  use_decimal=True, allow_nan=False)
++                # allow_nan defaults to False
++                self.assertRaises(ValueError, self.dumps, d,
++                                  use_decimal=True)
++        self._each_backend(check)
++
++    def test_decimal_nonfinite_matches_float(self):
++        pairs = (
++            (Decimal('NaN'), float('nan')),
++            (Decimal('sNaN'), float('nan')),
++            (Decimal('Infinity'), float('inf')),
++            (Decimal('-Infinity'), float('-inf')),
++        )
++        def check():
++            for d, f in pairs:
++                self.assertEqual(
++                    self.dumps(d, use_decimal=True, allow_nan=True),
++                    self.dumps(f, allow_nan=True))
++                self.assertEqual(
++                    self.dumps(d, use_decimal=True, ignore_nan=True),
++                    self.dumps(f, ignore_nan=True))
++        self._each_backend(check)
++
++    def test_decimal_nonfinite_containers(self):
++        def check():
++            self.assertEqual(
++                self.dumps([Decimal('NaN'), Decimal('Infinity'),
++                            Decimal('-Infinity')],
++                           use_decimal=True, allow_nan=True),
++                '[NaN, Infinity, -Infinity]')
++            self.assertEqual(
++                self.dumps({'v': Decimal('NaN')},
++                           use_decimal=True, allow_nan=True),
++                '{"v": NaN}')
++            self.assertEqual(
++                self.dumps({Decimal('Infinity'): 1},
++                           use_decimal=True, allow_nan=True),
++                '{"Infinity": 1}')
++            self.assertEqual(
++                self.dumps([Decimal('sNaN')],
++                           use_decimal=True, ignore_nan=True),
++                '[null]')
++        self._each_backend(check)
+
+933 2026-12-06T09:16:29.211Z function_call {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/simplejson-decimal-nonfinite-multi/ariadne_skill_only/repeat-2/workspace && python3 -m unittest discover -s simplejson/tests 2>&1; echo \"DISCOVER_EXIT_CODE=$?\"; echo \"=====================\"; python3 -m unittest simplejson.tests.test_decimal 2>&1; echo \"TEST_DECIMAL_EXIT_CODE=$?\"", "description": "Run local unit tests (discover + test_decimal)", "timeout": 600000}
+934 2026-12-06T09:16:30.203Z item_completed ................................................................................sss............................................................................................sssssssssssssssssssss...ssssss.......................
+----------------------------------------------------------------------
+Ran 228 tests in 0.532s
+
+OK (skipped=30)
+DISCOVER_EXIT_CODE=0
+=====================
+..............
+----------------------------------------------------------------------
+Ran 14 tests in 0.006s
+
+OK
+TEST_DECIMAL_EXIT_CODE=0
+

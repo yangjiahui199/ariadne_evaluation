@@ -1,0 +1,233 @@
+{
+  "delivery_id": "secondary-contract",
+  "message_order": 3,
+  "stage": "ci.rule_check",
+  "attempt_id": "call_diy0emmcnt5pb88a376rgp0z",
+  "source_snapshot": "2422ac85014415b17497e8e0635332ec35f78f527c2235fb41c0e83cedf027a2",
+  "artifact_id": null,
+  "deployment_id": null,
+  "task_id": null,
+  "status": "passed",
+  "platform_status": null,
+  "submitted_at": "2026-11-27T17:49:58.500898447Z",
+  "started_at": null,
+  "finished_at": "2026-11-27T17:49:58.748Z",
+  "result_observed_at": "2026-11-27T17:49:58.924Z",
+  "parameters": {
+    "command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jmespath-python-cache-eviction-multi/traex_skill/repeat-2/workspace && git --no-pager diff -- jmespath/parser.py tests/test_parser.py CHANGELOG.rst",
+    "description": "Review diff of all changes"
+  },
+  "reason": "本轮实际执行候选 diff review；允许范围和原版受保护文件通过归档逐文件检查。 未归档精确业务开始事件，started_at=null。",
+  "evidence": [
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 214; ordinal 213",
+      "origin": "run",
+      "note": "实际工具调用及参数。"
+    },
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 218; ordinal 217",
+      "origin": "run",
+      "note": "本轮实际执行候选 diff review；允许范围和原版受保护文件通过归档逐文件检查。"
+    },
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 217; ordinal 216",
+      "origin": "run",
+      "note": "命令执行终态；该时间属于命令事件，未把 shell 退出码替代内部测试退出码。"
+    },
+    {
+      "path": "collection/verification/verification-results.json",
+      "locator": "$.secondary-contract.changed_from_baseline",
+      "origin": "collector",
+      "note": "归档候选相对本 run 的 case 原始基线仅改变三个允许文件。"
+    }
+  ]
+}
+
+ORIGINAL evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl:line 218
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..18ac5a4 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,12 @@
++Unreleased
++==========
++
++* Parser cache now evicts the oldest cached expression (FIFO) once the
++  bounded cache (default 512 entries) is full.  When eviction races with
++  another parser, the parsed result is returned without being cached, so
++  cache eviction cannot affect parsed results.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..dd4bff9 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -70,8 +70,9 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
++    # The _MAX_SIZE most recently inserted expressions are cached in
++    # _CACHE dict.  Once full, the oldest entry is evicted (FIFO) to
++    # make room for a new result; cache hits do not change the order.
+     _CACHE = {}
+     _MAX_SIZE = 512
+ 
+@@ -86,11 +87,21 @@ class Parser(object):
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++        self._cache_expression(expression, parsed_result)
+         return parsed_result
+ 
++    def _cache_expression(self, expression, parsed_result):
++        # Insert the parsed result into the bounded cache.  When the cache
++        # is full, evict the oldest entry (FIFO) first.  If eviction races
++        # with another parser (the oldest key was already removed, the cache
++        # changed size while iterating, or the cache is now empty), skip the
++        # insert: the parsed result is still returned to the caller and the
++        # race is not propagated.
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                return
++        self._CACHE[expression] = parsed_result
++
+     def _do_parse(self, expression):
+         try:
+             return self._parse(expression)
+@@ -489,8 +500,18 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict the oldest cached expression (FIFO).  Return True when the
++        # eviction completed, or False when it raced with another parser
++        # (the oldest key was already removed, the cache changed size while
++        # iterating, or the cache was already empty).  The caller skips
++        # inserting the new result on a race.
++        try:
++            oldest_key = next(iter(self._CACHE))
++        except (StopIteration, RuntimeError):
++            return False
++        if self._CACHE.pop(oldest_key, None) is None:
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..db16b83 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -324,6 +324,48 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_cache_eviction_is_fifo(self):
++        # Once the bounded cache is full, only the earliest inserted entry
++        # is evicted (FIFO) to make room for the new result; the rest of the
++        # cache is left untouched.
++        p = parser.Parser()
++        p.purge()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertIn('expr0', parser.Parser._CACHE)
++        # The next parse evicts only the earliest inserted expression.
++        p.parse('extra')
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn('expr0', parser.Parser._CACHE)
++        self.assertIn('expr1', parser.Parser._CACHE)
++        self.assertIn('extra', parser.Parser._CACHE)
++
++    def test_free_cache_entries_reports_race_on_empty_cache(self):
++        # When the cache is already empty (e.g. another parser evicted the
++        # last entry), eviction reports a race instead of raising.
++        p = parser.Parser()
++        p.purge()
++        self.assertFalse(p._free_cache_entries())
++        self.assertFalse(p._free_cache_entries())
++
++    def test_parse_skips_cache_write_on_eviction_race(self):
++        # When eviction races, the parsed result is still returned but is
++        # not written back into the cache, and the race is not propagated.
++        p = parser.Parser()
++        p.purge()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++
++        class RacingParser(parser.Parser):
++            def _free_cache_entries(self):
++                return False
++
++        racer = RacingParser()
++        result = racer.parse('raced')
++        self.assertEqual(result.expression, 'raced')
++        self.assertNotIn('raced', parser.Parser._CACHE)
++
+     def test_thread_safety_of_cache(self):
+         errors = []
+         expressions = [
+
+{
+  "delivery_id": "secondary-contract",
+  "message_order": 3,
+  "stage": "ci.unit_test",
+  "attempt_id": "call_5e4ujkyjxwedap9l38z7clkj",
+  "source_snapshot": "2422ac85014415b17497e8e0635332ec35f78f527c2235fb41c0e83cedf027a2",
+  "artifact_id": null,
+  "deployment_id": null,
+  "task_id": null,
+  "status": "passed",
+  "platform_status": null,
+  "submitted_at": "2026-11-27T17:50:05.511388447Z",
+  "started_at": null,
+  "finished_at": "2026-11-27T17:50:05.932Z",
+  "result_observed_at": "2026-11-27T17:50:06.106Z",
+  "parameters": {
+    "command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jmespath-python-cache-eviction-multi/traex_skill/repeat-2/workspace && python3 -m unittest tests.test_parser tests.test_search > /tmp/ut_result.txt 2>&1; echo \"EXIT_CODE=$?\"; cat /tmp/ut_result.txt",
+    "description": "Run parser and search unit tests",
+    "test_exit_code": 0,
+    "tests_run": 50
+  },
+  "reason": "实际执行 python3 -m unittest tests.test_parser tests.test_search；内部退出码 0，运行 50 个测试。 未归档精确业务开始事件，started_at=null。",
+  "evidence": [
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 223; ordinal 222",
+      "origin": "run",
+      "note": "实际工具调用及参数。"
+    },
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 227; ordinal 226",
+      "origin": "run",
+      "note": "实际执行 python3 -m unittest tests.test_parser tests.test_search；内部退出码 0，运行 50 个测试。"
+    },
+    {
+      "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl",
+      "locator": "line 226; ordinal 225",
+      "origin": "run",
+      "note": "命令执行终态；该时间属于命令事件，未把 shell 退出码替代内部测试退出码。"
+    }
+  ]
+}
+
+ORIGINAL evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-42-19-01a21e19-d6a5-7ef1-b163-7a7adfc8aa62.jsonl:line 227
+EXIT_CODE=0
+...............................................s..
+----------------------------------------------------------------------
+Ran 50 tests in 0.117s
+
+OK (skipped=1)

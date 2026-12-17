@@ -1,0 +1,134 @@
+ README.md |  87 ++++++++++++
+ jp.go     | 446 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 501 insertions(+), 32 deletions(-)
+===CHANGED FILES===
+ M README.md
+ M jp.go
+?? .ariadne/
+?? .claude/
+?? .codex/
+?? .trae/
+?? artifacts/
+?? coverage.out
+?? jp_test.go
+===DIFF jp.go (query-alias related)===
+diff --git a/jp.go b/jp.go
+index c8e284b..c9a9e32 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,18 +1,47 @@
+ package main
+ 
+ import (
++	"bufio"
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strconv"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++const (
++	defaultMaxRecordBytes = 1048576
++	minMaxRecordBytes     = 1
++	maxMaxRecordBytes     = 67108864
++)
++
++// queryAliases maps the supported --query-alias names to the exact JMESPath
++// expressions from the legacy client alias table. Only these three aliases are
++// supported; any other alias (including other entries from the original table)
++// is rejected as a usage error.
++var queryAliases = map[string]string{
++	"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++	"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++	"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
++}
++
+ func main() {
++	app := newApp()
++	app.Action = runMainAndExit
++
++	app.Run(os.Args)
++}
++
++// newApp builds the CLI application with all flags. It is shared between main
++// and the tests so flag defaults (such as --on-error=stop) can be asserted.
++func newApp() *cli.App {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+ 	app.Version = version
+@@ -21,8 +50,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,10 +70,26 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records (one JSON document per line) and write one compact JSON result per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "How to handle record-level errors in JSONL mode: stop (default) or skip.",
++		},
++		cli.StringFlag{
++			Name:  "max-record-bytes",
++			Value: strconv.Itoa(defaultMaxRecordBytes),
++			Usage: "Maximum record length in bytes for JSONL mode (1..67108864).",
++		},
++		cli.StringFlag{
++			Name:  "query-alias",
++			Usage: "Use a predefined JMESPath expression alias (alias_k037, alias_k081, alias_k109); JSONL mode only.",
++		},
+ 	}
+-	app.Action = runMainAndExit
+-
+-	app.Run(os.Args)
++	return app
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -57,19 +102,73 @@ func errMsg(msg string, a ...interface{}) int {
+ 	return 1
+ }
+ 
++// errOut mirrors errMsg but writes to an arbitrary writer so the JSONL and
++// legacy cores can be exercised with injected writers in tests.
++func errOut(w io.Writer, msg string, a ...interface{}) int {
++	fmt.Fprintf(w, msg, a...)
++	fmt.Fprintln(w)
++	return 1
++}
++
++// validateOnError checks the --on-error value and reports an error on errOutput
++// for an invalid value, returning 1 so callers exit without reading or writing
++// anything. Valid values (stop, skip) return 0.
++func validateOnError(onError string, errOutput io.Writer) int {
++	if onError != "stop" && onError != "skip" {
++		return errOut(errOutput, "Invalid --on-error value %q: expected \"stop\" or \"skip\"", onError)
++	}
++	return 0
++}
++
++// validateMaxRecordBytes parses the --max-record-bytes value and reports a
++// usage error on errOutput for a non-numeric or out-of-range value, returning 1
++// so callers exit without reading or writing anything. A valid value returns
++// the parsed limit and 0.

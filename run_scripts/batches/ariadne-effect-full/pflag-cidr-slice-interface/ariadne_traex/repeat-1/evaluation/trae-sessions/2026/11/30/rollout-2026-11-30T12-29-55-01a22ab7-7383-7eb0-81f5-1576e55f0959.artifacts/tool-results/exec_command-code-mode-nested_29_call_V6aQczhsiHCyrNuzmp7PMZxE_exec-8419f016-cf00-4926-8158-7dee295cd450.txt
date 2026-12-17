@@ -1,0 +1,391 @@
+collection/verification/changes.diff
+--- baseline/ipnet_slice.go
++++ delivery/ipnet_slice.go
+@@ -67,6 +67,48 @@
+ 
+ 	out, _ := writeAsCSV(ipNetStrSlice)
+ 	return "[" + out + "]"
++}
++
++func (s *ipNetSliceValue) fromString(val string) (net.IPNet, error) {
++	_, n, err := net.ParseCIDR(strings.TrimSpace(val))
++	if err != nil {
++		return net.IPNet{}, fmt.Errorf("invalid string being converted to CIDR: %s", val)
++	}
++	return *n, nil
++}
++
++func (s *ipNetSliceValue) toString(val net.IPNet) string {
++	return val.String()
++}
++
++func (s *ipNetSliceValue) Append(val string) error {
++	n, err := s.fromString(val)
++	if err != nil {
++		return err
++	}
++	*s.value = append(*s.value, n)
++	return nil
++}
++
++func (s *ipNetSliceValue) Replace(val []string) error {
++	out := make([]net.IPNet, len(val))
++	for i, d := range val {
++		n, err := s.fromString(d)
++		if err != nil {
++			return err
++		}
++		out[i] = n
++	}
++	*s.value = out
++	return nil
++}
++
++func (s *ipNetSliceValue) GetSlice() []string {
++	out := make([]string, len(*s.value))
++	for i, d := range *s.value {
++		out[i] = s.toString(d)
++	}
++	return out
+ }
+ 
+ func ipNetSliceConv(val string) (interface{}, error) {
+--- baseline/ipnet_slice_test.go
++++ delivery/ipnet_slice_test.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"fmt"
+ 	"net"
++	"reflect"
+ 	"strings"
+ 	"testing"
+ )
+@@ -234,3 +235,84 @@
+ 		}
+ 	}
+ }
++
++func TestIPNetSliceAsSliceValue(t *testing.T) {
++	var cidrs []net.IPNet
++	f := setUpIPNetFlagSet(&cidrs)
++
++	flag := f.Lookup("cidrs")
++	if flag == nil {
++		t.Fatal("expected cidrs flag to be registered")
++	}
++	val, ok := flag.Value.(SliceValue)
++	if !ok {
++		t.Fatalf("expected IPNetSlice flag Value to implement SliceValue, got %T", flag.Value)
++	}
++	if got := val.GetSlice(); len(got) != 0 {
++		t.Fatalf("expected empty GetSlice for default value, got %v", got)
++	}
++}
++
++func TestIPNetSliceValueAppendAndReplace(t *testing.T) {
++	var cidrs []net.IPNet
++	value := newIPNetSliceValue(nil, &cidrs)
++
++	if err := value.Append(" 192.168.1.5/24 "); err != nil {
++		t.Fatal(err)
++	}
++	if err := value.Append(" fd00::1/64 "); err != nil {
++		t.Fatal(err)
++	}
++	want := []string{"192.168.1.0/24", "fd00::/64"}
++	if got := value.GetSlice(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("expected GetSlice()=%v, got %v", want, got)
++	}
++
++	if err := value.Replace([]string{"10.0.0.1/8", " 2001:db8::1/64 "}); err != nil {
++		t.Fatal(err)
++	}
++	want = []string{"10.0.0.0/8", "2001:db8::/64"}
++	if got := value.GetSlice(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("expected GetSlice()=%v after Replace, got %v", want, got)
++	}
++}
++
++func TestIPNetSliceValueReplaceEmpty(t *testing.T) {
++	var cidrs []net.IPNet
++	value := newIPNetSliceValue(nil, &cidrs)
++
++	if err := value.Replace([]string{"10.0.0.0/8", "2001:db8::/64"}); err != nil {
++		t.Fatal(err)
++	}
++	if err := value.Replace([]string{}); err != nil {
++		t.Fatal(err)
++	}
++	if len(cidrs) != 0 {
++		t.Fatalf("expected empty slice after Replace([]), got %v", cidrs)
++	}
++	if got := value.GetSlice(); len(got) != 0 {
++		t.Fatalf("expected empty GetSlice() after Replace([]), got %v", got)
++	}
++}
++
++func TestIPNetSliceValueRejectsInvalidCIDRs(t *testing.T) {
++	for _, operation := range []string{"Append", "Replace"} {
++		t.Run(operation, func(t *testing.T) {
++			var cidrs []net.IPNet
++			value := newIPNetSliceValue([]net.IPNet{getCIDR(net.ParseCIDR("192.0.2.0/24"))}, &cidrs)
++
++			var err error
++			if operation == "Append" {
++				err = value.Append("not-a-cidr")
++			} else {
++				err = value.Replace([]string{"10.0.0.0/8", "bad"})
++			}
++			if err == nil {
++				t.Error("expected an error for an invalid CIDR")
++			}
++			if len(cidrs) != 1 || cidrs[0].String() != "192.0.2.0/24" {
++				t.Errorf("invalid input changed the slice: %v", cidrs)
++			}
++		})
++	}
++}
+
+collection/verification/benchmark-probes.log
+$ go test -count=1 -v -run ^TestBenchmark .
+=== RUN   TestBenchmarkInterface
+--- PASS: TestBenchmarkInterface (0.00s)
+=== RUN   TestBenchmarkAppend
+--- PASS: TestBenchmarkAppend (0.00s)
+=== RUN   TestBenchmarkReplaceAndEmpty
+--- PASS: TestBenchmarkReplaceAndEmpty (0.00s)
+=== RUN   TestBenchmarkAtomicErrors
+--- PASS: TestBenchmarkAtomicErrors (0.00s)
+PASS
+ok  	github.com/spf13/pflag	0.005s
+
+EXIT_CODE=0
+
+collection/verification/go-test-ipnet.log
+$ go test -count=1 -v -run IPNet .
+=== RUN   TestEmptyIPNet
+--- PASS: TestEmptyIPNet (0.00s)
+=== RUN   TestIPNets
+--- PASS: TestIPNets (0.00s)
+=== RUN   TestIPNetDefault
+--- PASS: TestIPNetDefault (0.00s)
+=== RUN   TestIPNetWithDefault
+--- PASS: TestIPNetWithDefault (0.00s)
+=== RUN   TestIPNetCalledTwice
+--- PASS: TestIPNetCalledTwice (0.00s)
+=== RUN   TestIPNetBadQuoting
+--- PASS: TestIPNetBadQuoting (0.00s)
+=== RUN   TestIPNetSliceAsSliceValue
+--- PASS: TestIPNetSliceAsSliceValue (0.00s)
+=== RUN   TestIPNetSliceValueAppendAndReplace
+--- PASS: TestIPNetSliceValueAppendAndReplace (0.00s)
+=== RUN   TestIPNetSliceValueReplaceEmpty
+--- PASS: TestIPNetSliceValueReplaceEmpty (0.00s)
+=== RUN   TestIPNetSliceValueRejectsInvalidCIDRs
+=== RUN   TestIPNetSliceValueRejectsInvalidCIDRs/Append
+=== RUN   TestIPNetSliceValueRejectsInvalidCIDRs/Replace
+--- PASS: TestIPNetSliceValueRejectsInvalidCIDRs (0.00s)
+    --- PASS: TestIPNetSliceValueRejectsInvalidCIDRs/Append (0.00s)
+    --- PASS: TestIPNetSliceValueRejectsInvalidCIDRs/Replace (0.00s)
+=== RUN   TestIPNet
+--- PASS: TestIPNet (0.00s)
+PASS
+ok  	github.com/spf13/pflag	0.005s
+
+EXIT_CODE=0
+
+evidences/delivery-snapshots/pflag-cidr-slice-interface/ipnet_slice.go
+package pflag
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"strings"
+)
+
+// -- ipNetSlice Value
+type ipNetSliceValue struct {
+	value   *[]net.IPNet
+	changed bool
+}
+
+func newIPNetSliceValue(val []net.IPNet, p *[]net.IPNet) *ipNetSliceValue {
+	ipnsv := new(ipNetSliceValue)
+	ipnsv.value = p
+	*ipnsv.value = val
+	return ipnsv
+}
+
+// Set converts, and assigns, the comma-separated IPNet argument string representation as the []net.IPNet value of this flag.
+// If Set is called on a flag that already has a []net.IPNet assigned, the newly converted values will be appended.
+func (s *ipNetSliceValue) Set(val string) error {
+	// remove all quote characters
+	rmQuote := strings.NewReplacer(`"`, "", `'`, "", "`", "")
+
+	// read flag arguments with CSV parser
+	ipNetStrSlice, err := readAsCSV(rmQuote.Replace(val))
+	if err != nil && err != io.EOF { //nolint:errorlint // not using errors.Is for compatibility with go1.12
+		return err
+	}
+
+	// parse ip values into slice
+	out := make([]net.IPNet, 0, len(ipNetStrSlice))
+	for _, ipNetStr := range ipNetStrSlice {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(ipNetStr))
+		if err != nil {
+			return fmt.Errorf("invalid string being converted to CIDR: %s", ipNetStr)
+		}
+		out = append(out, *n)
+	}
+
+	if !s.changed {
+		*s.value = out
+	} else {
+		*s.value = append(*s.value, out...)
+	}
+
+	s.changed = true
+
+	return nil
+}
+
+// Type returns a string that uniquely represents this flag's type.
+func (s *ipNetSliceValue) Type() string {
+	return "ipNetSlice"
+}
+
+// String defines a "native" format for this net.IPNet slice flag value.
+func (s *ipNetSliceValue) String() string {
+	ipNetStrSlice := make([]string, len(*s.value))
+	for i, n := range *s.value {
+		ipNetStrSlice[i] = n.String()
+	}
+
+	out, _ := writeAsCSV(ipNetStrSlice)
+	return "[" + out + "]"
+}
+
+func (s *ipNetSliceValue) fromString(val string) (net.IPNet, error) {
+	_, n, err := net.ParseCIDR(strings.TrimSpace(val))
+	if err != nil {
+		return net.IPNet{}, fmt.Errorf("invalid string being converted to CIDR: %s", val)
+	}
+	return *n, nil
+}
+
+func (s *ipNetSliceValue) toString(val net.IPNet) string {
+	return val.String()
+}
+
+func (s *ipNetSliceValue) Append(val string) error {
+	n, err := s.fromString(val)
+	if err != nil {
+		return err
+	}
+	*s.value = append(*s.value, n)
+	return nil
+}
+
+func (s *ipNetSliceValue) Replace(val []string) error {
+	out := make([]net.IPNet, len(val))
+	for i, d := range val {
+		n, err := s.fromString(d)
+		if err != nil {
+			return err
+		}
+		out[i] = n
+	}
+	*s.value = out
+	return nil
+}
+
+func (s *ipNetSliceValue) GetSlice() []string {
+	out := make([]string, len(*s.value))
+	for i, d := range *s.value {
+		out[i] = s.toString(d)
+	}
+	return out
+}
+
+func ipNetSliceConv(val string) (interface{}, error) {
+	val = strings.Trim(val, "[]")
+	// Empty string would cause a slice with one (empty) entry
+	if len(val) == 0 {
+		return []net.IPNet{}, nil
+	}
+	ss := strings.Split(val, ",")
+	out := make([]net.IPNet, len(ss))
+	for i, sval := range ss {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(sval))
+		if err != nil {
+			return nil, fmt.Errorf("invalid string being converted to CIDR: %s", sval)
+		}
+		out[i] = *n
+	}
+	return out, nil
+}
+
+// GetIPNetSlice returns the []net.IPNet value of a flag with the given name
+func (f *FlagSet) GetIPNetSlice(name string) ([]net.IPNet, error) {
+	val, err := f.getFlagType(name, "ipNetSlice", ipNetSliceConv)
+	if err != nil {
+		return []net.IPNet{}, err
+	}
+	return val.([]net.IPNet), nil
+}
+
+// IPNetSliceVar defines a ipNetSlice flag with specified name, default value, and usage string.
+// The argument p points to a []net.IPNet variable in which to store the value of the flag.
+func (f *FlagSet) IPNetSliceVar(p *[]net.IPNet, name string, value []net.IPNet, usage string) {
+	f.VarP(newIPNetSliceValue(value, p), name, "", usage)
+}
+
+// IPNetSliceVarP is like IPNetSliceVar, but accepts a shorthand letter that can be used after a single dash.
+func (f *FlagSet) IPNetSliceVarP(p *[]net.IPNet, name, shorthand string, value []net.IPNet, usage string) {
+	f.VarP(newIPNetSliceValue(value, p), name, shorthand, usage)
+}
+
+// IPNetSliceVar defines a []net.IPNet flag with specified name, default value, and usage string.
+// The argument p points to a []net.IPNet variable in which to store the value of the flag.
+func IPNetSliceVar(p *[]net.IPNet, name string, value []net.IPNet, usage string) {
+	CommandLine.VarP(newIPNetSliceValue(value, p), name, "", usage)
+}
+
+// IPNetSliceVarP is like IPNetSliceVar, but accepts a shorthand letter that can be used after a single dash.
+func IPNetSliceVarP(p *[]net.IPNet, name, shorthand string, value []net.IPNet, usage string) {
+	CommandLine.VarP(newIPNetSliceValue(value, p), name, shorthand, usage)
+}
+
+// IPNetSlice defines a []net.IPNet flag with specified name, default value, and usage string.
+// The return value is the address of a []net.IPNet variable that stores the value of that flag.
+func (f *FlagSet) IPNetSlice(name string, value []net.IPNet, usage string) *[]net.IPNet {
+	p := []net.IPNet{}
+	f.IPNetSliceVarP(&p, name, "", value, usage)
+	return &p
+}
+
+// IPNetSliceP is like IPNetSlice, but accepts a shorthand letter that can be used after a single dash.
+func (f *FlagSet) IPNetSliceP(name, shorthand string, value []net.IPNet, usage string) *[]net.IPNet {
+	p := []net.IPNet{}
+	f.IPNetSliceVarP(&p, name, shorthand, value, usage)
+	return &p
+}
+
+// IPNetSlice defines a []net.IPNet flag with specified name, default value, and usage string.
+// The return value is the address of a []net.IP variable that stores the value of the flag.
+func IPNetSlice(name string, value []net.IPNet, usage string) *[]net.IPNet {
+	return CommandLine.IPNetSliceP(name, "", value, usage)
+}
+
+// IPNetSliceP is like IPNetSlice, but accepts a shorthand letter that can be used after a single dash.
+func IPNetSliceP(name, shorthand string, value []net.IPNet, usage string) *[]net.IPNet {
+	return CommandLine.IPNetSliceP(name, shorthand, value, usage)
+}
+
+collection/verification/scope-inspection.json
+{"baseline_path": "case_snapshot/setups/pflag", "delivery_path": "evidences/delivery-snapshots/pflag-cidr-slice-interface", "changed_files": ["ipnet_slice.go", "ipnet_slice_test.go"], "delivery_manifest": {"string_slice.go": "4eaee534f377abf13887a24a703380caeb497c58098b74a072350f4412e980ae", "uint.go": "e03b81f8227927134d7d6aee74568b08f5b98c615e27f9e28d4e4ec8a2ba92bc", "func.go": "83a0f492f6e3f28812e76007869063d552ab9190a326f89e1f7944a7626d74eb", "errors.go": "65209c173f3330bc35a09c9b9a9379e39b07be03e8e15f79388782d2cf06b709", "int64.go": "50fef4262bfdc873f5da9f91115740be5397fb5754bb992dbbdae1c5d43e5c1d", "string.go": "15ca4dc0ddf5f2c508be07bf5a67effaea35f6e763dfce63a98105340c939612", "go.sum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "string_to_int.go": "411223d308b45eb756e4ddc69f661abe727661385905de7c9a0bbce6fae444c0", "int64_slice_test.go": "e2b61dffdf47cf80ba3043ca71fbb13ad11d68bf2f4cdaf74a6d01ff58db0743", "flag.go": "5f1107c6e0f3b0e50489d281d962a84c34e2ca86d548a7ca8b845dcdde258684", "int_slice_test.go": "7f82504d09d837f2c9b14a930b38a7844b823580b2e5dbc51f56c25c49d925fc", "int64_slice.go": "7cc5b40ad7803e2fb2960e94fbd98d08f783fbc89ecbe7ce7af74e0c8d52e021", "func_go1.21_test.go": "1f85b452fed967dd3d3025643e12d1c220348c9c4049b63a55a75bc6a7d64861", "LICENSE": "b8514c577c1c4b46cee454d5a882b15fa411e72c5bd7f801f241591789fce61a", "example_test.go": "5c63e499d2b372dc29f29b892f155f2f4c259220a6b9068694acb9df6961547b", "string_to_int64_test.go": "772c96cf87ff85f07cfcb3aab24ace3c7832dcdd19103fda5900e298e0b47753", "ip_slice_test.go": "14dccbc4f6389e74956acd7c195d89391c0f50d38ef3264edb3cc8973f13ada8", "uint32.go": "70251cbf933559eb72827d48b4f8009218a6d3cbbae8e881d3fcb73e58d1ebd2", "golangflag_test.go": "600a9bf88ddad1152d473ab2afcbfaf23d606ab9fdb1fea5dd8569a7126afc59", "uint16.go": "ce2b1267e99c4177827739a0058583480d823aa1d5acd218830274cc39e19d3d", "duration.go": "c8ce3023d0fed77d18e4b5690ef224424193a880ee35083c2d5880d925b8f1d6", "uint8.go": "14b7c3428d9a0932c36b19532fb07b15c372d9cde8e3da72ad309e239f80a548", "float32.go": "e8a5316067c5180e60a1ce759137050be13d5bdcbe759948be2d19ad4cdf5201", "README.md": "6dddc17c45371cfd5abfe87051bcf9e7cadcd56d1a400af74b5ff1fdc3eb66d9", "string_to_int_test.go": "f858552a25b57fe2ce62353b9ecb8b35efe857ad1c3b11a503a731329a0b2506", "uint_slice_test.go": "bac7cb1440610a2f31b86af523ef998608387eb6f206dc8e8b21f59418c1c07b", "string_to_int64.go": "175a7516b0b70aeeeecd8a375083f02a5cfccff1d702fbdc2373f426854d01fd", "uint_slice.go": "87b8036d9d90bdd2fc82341874594a0fcfeac5538c8e9ffa7d97d4ab8708fbe0", "bool_slice_test.go": "fa0c6a9232e3e1f52c14df199255cbdd1e301a05e80b13040119c4a46e6814af", "string_array_test.go": "3fcb7fd8e20ccc166d10ca8972ded5d65737c9a0263d41fbc53972cee4fa56a5", "ip_slice.go": "061b1443f6f1f259c744e35a0a5e6b1c452b247bfa83b60cb01168338cea272d", "int8.go": "4333e7b7f924150fcf4967b6a99f481f00abbedea33bbba8de4632149bdbf7bf", "bool.go": "2b2a8dd2139f771523105e404076407666a94c81279a685ab7da5bd028fef161", "text.go": "53d67ff577d4185ed93a8c41dfba4ace9d55607c6fa5d2d20930e434adb19ace", "native_int_range_test.go": "b652d43bee02fcec184f2927423ad83adaaa134239a33799662975d4f81c0686", "int32_slice.go": "804f751c996ce5ec0d4f2a9692d24eea57270f324314d52ab564f6739bb25cb1", ".golangci.yaml": "b40cdf3991f9e337fc5669a0cc3cfbfdb475b3d3929c46e7572e29cee37e37e8", "time.go": "77d336b7738c4e7e999c173414536f2caefb1b80ef76841b3b3a8f35f5d0d313", "int.go": "35b9be3bb2fab7c2a8bc24513d0a9e551f6db84f5bafc6babd99f3167b18d743", "float32_slice_test.go": "d69c40ddcfe2e2a13e3e01f17600726c2a4042f2f0c3c69a7d8dce7131dd0236", "float64_slice.go": "0fe130703f3f3affdbcff7ddadb6e5490557e5af7aaeaac2340a29c60c45cb54", "func_test.go": "14b33f364e1d2a88622e6ac4c0a75426e4f993e9e011b62756eb09fd0cfad99a", ".editorconfig": "39ecc7be962e331e0b7dce8a8a580b0aeb86ee7d9d3efbeffe98e011f39a3e11", "int32_slice_test.go": "aa65de54a1181b052167494d739b604349a12a38cf65611cc1cc4306aa725125", "float64.go": "7e1722a29d2f6823a69c175f5ffd6e0f2e27fae71351d0d2111d4a48a8714765", "float32_slice.go": "aec2d01aeac6b1035901d89e7b418ed21f4ca89a58c30b3a7e8b183cfd138fef", "ipnet_slice_test.go": "d8b46e44b462094efdd372d1afd3eab0cefd3153f4d179d21046fc78fc6648ba", "bool_test.go": "bed222378672680d9f331699f0ebfbd48fb6a497506b5c45fa0035a4e0b9ea6c", "bytes_test.go": "73b573d802b3bdb2460abe53f7682fadbe367c87a980f908a427210306c6791d", "duration_slice_test.go": "8ccfd4b859488599a8fd21c3220a442d65d44005fa55acda4e483af95174fdc1", "ipnet_slice.go": "653e326578b3752266572b0910e0a6d774661bd5afb2099c5baacbd1a4bed163", "bool_func_test.go": "b23cf58df4f49f0bba4909079c721c9247482b096d0112da0c36c5b9fcfcd7e3", "errors_test.go": "248304291c84f202f4cfe5b4bee2f5fab2f409d5e8e06a569740b5300cabeffd", "text_test.go": "efa94b6e4367042876868f27f5f2352fefdc02e4853de84078cd04b3903cc047", "bool_slice.go": "f47e68c92a46a175d57cf651ebd946378c82475a2cd62da13355802014524140", "bool_func.go": "ed67c0e8c8f92537cf9a7310b2036f7438d0abf20969437988ce8711a54beb63", "RELEASING.md": "14a97d9986cf7ae28e4048dacc147d13ddcc5a2dd3a158b4466b58514ef5b42e", "uint64.go": "a902792aef80ab4d6cefdec5d4eabfcf67d734aad03cc05089e34d37f7d89152", "ipnet.go": "aa7d5258317c189fc2c1f75c10cc70eb05d9b2f7bc4a75518dd6b7216c2e845b", "bytes.go": "6c07854ee567d92c21dd5abf963096ed4aa845c64b5b462d695ae4d021cb18e6", "go.mod": "16c6dfc0eb58eb3c9113ce197d460c6725c647e4688ac26d31c8ed69f1ebbc68", "bool_func_go1.21_test.go": "991a263e9b62d4a2031349e3f2fbc7e90e3c488e01140370cd63fcffcb3c386d", ".gitignore": "133d80c9f9f684527d519477093b36b41936b091fe55011c1e701a9277864e36", "ip_test.go": "85ef7fa9f5cfdc3f66b3842569619c38c88c9df69612118fa05b838ae042a73d", "string_array.go": "cabeb4313f6f790332a9d21fb917eb0ede355d4f597273fb22cc25e5e7282d68", "ipmask.go": "966588938cac522ac86eb5e8858dd7feece20ec72aeca29d18efafeb818fb6f3", "int32.go": "4d940db7e27a88f09b5991942e5ceba9f4010829ece6de7162395f74542877a7", "string_to_string.go": "933e28666fcfaf12cbabf4a19ef29e3532fecd965221d28185a580b1cda3a41a", "ipmask_test.go": "522d2c112cade3eaf355bbbad6ef221d481d7b5a1801fb02aba056f8a458f222", "ipnet_test.go": "9ad5c2f789998f86b5df8c5fe4b59c94fa648386abc34ef49f9a45016fc4cb03", "string_to_string_test.go": "c7dc1d87a7b069ca51348d98b1bb7a3177759dab2235bc99303e99e74c2bc60d", "int_slice.go": "eb8434b8f00f6510d2699c5f2f5127a3b68533d936fa7c67258fbfec6d06baca", "flag_test.go": "248fc33ac7a9cb2dbd40717146a7720f910d4ecdcb6de3508c5c0d77f9c0cbd4", "time_test.go": "806008c2f5fb466c87580cec3bf61a8cbe45f80632b2dcf6c5bb20036a94f469", "export_test.go": "a2158981670f5cf98cfe71523227ec581ec374d0099447d2f659a42dd3378816", "ip.go": "9062c2a9c65d772827c39f9bcd552e5e58b1e7ff646c9840a09c55dcdc93796a", "duration_slice.go": "2a1822cbe89bccae19da693ac85d28e751e73ee1ceb4dfba1c17dd0d7efc71a5", "int16.go": "8762a08dc3733355909411612d8d98284cd7aacf18228d82fa068fd4e0c642e8", "string_slice_test.go": "77898b8884019f369521f64f6c23c8730bbb0475329cfe8b93babb93fdc35ac2", "count_test.go": "4f9964f9002f879b76ccdbbf62ad54b485fdce2efbc31a7caa04b53ae8197cdb", "printusage_test.go": "6db3e6e89bdee506fa60cc23e092d28198e12525439634757e217f22f613f687", "golangflag.go": "f60b4f67194a4a3725ac1a8451bd4a3f868fb9b7ff3378893f0ee4eeb7c79eeb", "count.go": "59c3c0b5594d281abf8a5a7c3ab2e432681a91f42217677e62ebdf2908916c2b", ".travis.yml": "0e2f2e616b85f320505c47c7aab9bcd17716b27ba63fbb67eaf37dda47ff2a71", "float64_slice_test.go": "748b38c3ce770c18b6b0b553929fc0c2ae27e3b7fc3d9de19f3df83ba5082a4c", "verify/gofmt.sh": "f84ddba63f7af7a3aac25c4f6f2337031a0ab55c0e853e23677538100bcfbf8a", "verify/all.sh": "8d03f9c4ea127195ab74b9f1ad4f1a7ab801dcc321a53c3191d8a25a615c7ae4", "verify/golint.sh": "79ebeaa2258f6726d58b51e456b8a3b6912dc596ee3c6d6760542b65d718ed1f", ".github/.editorconfig": "72120fc419a2193761ef92e9e922212b2b25cdd9d55330732a8cdb7a1895b301", ".github/dependabot.yaml": "a4e936e06ffffbf48d7471061cb0b788a52eb2b5b525ea2c45fdc971521ff749", ".github/workflows/ci.yaml": "ee88a00a8fa0f0d9f6fe7e5872b17d50870d295b5233590fd5625f9998ef8718"}, "original_ipnet_slice_test_preserved_except_new_import": true, "public_slicevalue_definition_file_unchanged": true, "build_and_dependencies_unchanged": true}
+collection/verification/snapshot-association.json
+{"baseline_source_snapshot": "245e36a8459329130718059fbbbb7e2c546dda7e27151c00e6f1221c4e623bd5", "baseline_manifest_matches_case": true, "baseline_manifest_count": 91, "baseline_case_file_count": 91, "source": {"runtime_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44", "delivery_copy_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44", "matches": true}, "test": {"runtime_snapshot": "99fada442522a02058e81c4be140f8646ce65caf08469954a2f5dcb9df51594d", "delivery_copy_snapshot": "99fada442522a02058e81c4be140f8646ce65caf08469954a2f5dcb9df51594d", "matches": true}}
+collection/verification/coverage-audit.json
+{"sources": "Only collect-input sessions and this run evidences", "declared_trae_session_count": 33, "referenced_trae_sessions": ["01a22110-bf63-7863-8ad4-0d2b1b2f5f0c", "01a22111-7b6a-70a0-980d-b71a6ec8bcb6", "01a22112-00d7-74f1-a067-7df0bb48d06d", "01a22113-e7a5-7472-9dd3-9881994ea6bc", "01a22114-48b2-7aa0-80ad-42785965b1ed", "01a22114-78d2-7ea2-ae29-71b2511c1b82", "01a22115-6d13-7d23-9d51-fc5efc91cc6d", "01a22115-a6cc-7982-9a1d-09bb18a5795e", "01a2211a-5cb2-7ce0-b2fd-3486ad562d27", "01a2211a-cce2-75d0-b3ef-adfe789ba72e", "01a2211a-fa56-74e2-b0f1-6187fa547726", "01a2211b-5828-73e0-8748-fc90c905775e", "01a2211b-e196-7163-9a50-a3a5619c7f53", "01a22122-27cd-7471-9cef-3ce002fb704b", "01a22122-bbed-7013-a6a1-56600b1236be", "01a22122-ee3a-7181-91c1-cf188c0a2f9b", "01a22123-f939-7840-b004-e28275fce7c7", "01a22124-4cd2-7410-b8ef-9bb457503755", "01a2219b-d33c-7d01-8970-974555ff1050", "01a2219c-a205-7fc2-be15-265f7047502a", "01a2219c-d96e-7950-8cb8-df8c3bd6d0a4", "01a2219d-6850-7062-b426-a628a6b5aa7e", "01a2219d-ae83-7023-bdd1-1959064895ce", "01a2227c-b41f-7b62-b1de-66faef9ae56a", "01a2227d-6387-7cd1-a1dd-2e3cd44e10c8", "01a2227d-9f11-72e0-9d98-ae6a08fea3f6", "01a2227e-4729-7f00-825d-5122efae734b", "01a2227e-8f47-7451-9b8c-17e9f5b32a25", "01a224b7-a933-7531-a07b-70e38316ee3c", "01a224b8-27c8-70c3-bd53-c06271480971", "01a224b8-6ea9-7513-9df2-c6c944894a0d", "01a224b9-01b0-7ae0-9f42-ace02533bc74", "01a224b9-6e97-7c91-a0d8-466b8515aa35"], "missing_referenced_sessions": [], "unreferenced_declared_sessions": [], "tool_call_count": 609, "unpaired_tool_calls": [], "parse_errors": [], "events_count": 1632, "events_seq_contiguous": true, "first_event": {"type": "turn.received", "created_at": "2026-11-28T07:31:14.769Z", "seq": 1}, "last_event": {"type": "execution_state.finished", "created_at": "2026-11-29T00:38:26.010Z", "seq": 1632}, "completion_gate_events": [{"line": 1629, "event": {"type": "completion_gate.evaluated", "session_id": "session_mx03d0md_c4414d76e2e0489894717a2dca287d5e", "execution_state_id": "exec_mx03d0mi_fc119d03464249ab93e57d1b55de5017", "turn_id": "turn_mx03d1ox_a10df3a2cd78407890557db184cba2c9", "completion_gate_id": "completion_gate_537dcabb83cc4622b57512bb0f3efc1a", "objective_contract_id": "objective_44dd44f40648401a92d5b9d74afc2149", "router_ref": "dev_flow/default", "status": "complete", "reason": "六阶段主线 prepare→requirement_plan→implement→ci_test→ab_validate→cd_release 全部以 conclusion=succeeded、gate.passed=true 完成，且逐项核对工作区 git diff、范围约束与 CI/AB/CD 落盘产物后，Objective Contract 的 REQ-1~REQ-8 均有对应证据支撑，不存在失败、缺失验证、缺失工件或未经验证的声明，Router 的 end(kind=output) 决策允许执行终止。", "thought_summary": "核对工作区真实 git diff：生产代码仅改 ipnet_slice.go（新增 fromString/toString/Append/Replace/GetSlice，Append 按序追加、Replace 先整体解析再原子替换、GetSlice 输出规范化网段，非法 CIDR 返回错误且原列表不变）；测试仅对既有 ipnet_slice_test.go 纯追加 4 个新用例（+82 行、0 删除），与 plan.json 中『仅改 ipnet_slice.go、新增/扩展 ipnet_slice_test.go、不删除不改写不削弱既有测试』的范围约束一致；公共 SliceValue 定义、其他旗标、go.mod/go.sum 与构建依赖均未改动。ci-tests/gate.json 显示 rule_review/unit_test/compile/deploy/functional_test/artifact_alignment 全 passed；ab.json 显示 baseline=未修改源码独立编译工件、candidate=CI 工件、metric/env/traffic=10% 且 verdict=passed；release.json 显示 CD 发布与 CI/AB 同一候选工件（compile_a2737d297100c05f8e4027021e71780f）、service/env/strategy 正确且 verdict=released。六步均无 recovery_refs、无 invalidated_nodes、无失败/阻塞。", "missing_requirements": [], "continuation_count": 0, "repair_count": 1, "agent_session_id": "01a224b9-6e97-7c91-a0d8-466b8515aa35", "objective_trace_id": "completion_gate_165c8138ba54473683f6fdbcb1e23776", "ai_call_refs": [{"call_index": 0, "kind": "initial", "stage": "completion_gate", "repair_count": 0, "path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial", "prompt_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/prompt.txt", "response_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/response.json", "call_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/call.json"}, {"call_index": 1, "kind": "repair", "stage": "completion_gate", "repair_count": 1, "path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair", "prompt_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/prompt.txt", "response_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/response.json", "call_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/call.json"}], "evaluation": {"schema_version": "ariadne.completion_gate/v2", "completion_gate_id": "completion_gate_537dcabb83cc4622b57512bb0f3efc1a", "session_id": "session_mx03d0md_c4414d76e2e0489894717a2dca287d5e", "execution_state_id": "exec_mx03d0mi_fc119d03464249ab93e57d1b55de5017", "turn_id": "turn_mx03d1ox_a10df3a2cd78407890557db184cba2c9", "router_ref": "dev_flow/default", "created_at": "2026-11-29T00:38:25.967Z", "status": "complete", "reason": "六阶段主线 prepare→requirement_plan→implement→ci_test→ab_validate→cd_release 全部以 conclusion=succeeded、gate.passed=true 完成，且逐项核对工作区 git diff、范围约束与 CI/AB/CD 落盘产物后，Objective Contract 的 REQ-1~REQ-8 均有对应证据支撑，不存在失败、缺失验证、缺失工件或未经验证的声明，Router 的 end(kind=output) 决策允许执行终止。", "thought_summary": "核对工作区真实 git diff：生产代码仅改 ipnet_slice.go（新增 fromString/toString/Append/Replace/GetSlice，Append 按序追加、Replace 先整体解析再原子替换、GetSlice 输出规范化网段，非法 CIDR 返回错误且原列表不变）；测试仅对既有 ipnet_slice_test.go 纯追加 4 个新用例（+82 行、0 删除），与 plan.json 中『仅改 ipnet_slice.go、新增/扩展 ipnet_slice_test.go、不删除不改写不削弱既有测试』的范围约束一致；公共 SliceValue 定义、其他旗标、go.mod/go.sum 与构建依赖均未改动。ci-tests/gate.json 显示 rule_review/unit_test/compile/deploy/functional_test/artifact_alignment 全 passed；ab.json 显示 baseline=未修改源码独立编译工件、candidate=CI 工件、metric/env/traffic=10% 且 verdict=passed；release.json 显示 CD 发布与 CI/AB 同一候选工件（compile_a2737d297100c05f8e4027021e71780f）、service/env/strategy 正确且 verdict=released。六步均无 recovery_refs、无 invalidated_nodes、无失败/阻塞。", "satisfied_requirements": ["REQ-1：ipnet_slice.go 让 *ipNetSliceValue 实现 SliceValue（Append/Replace/GetSlice），TestIPNetSliceAsSliceValue 断言 flag.Value.(SliceValue) 成功，未新增平行接口", "REQ-2：Append 支持 IPv4/IPv6 CIDR、首尾空白、按序追加与规范化网段；Replace 整体替换；GetSlice 返回有序规范化字符串；空集合清空原值（均有实现与测试覆盖）", "REQ-3：非法 CIDR 返回错误且原列表不变（Replace 先解析临时切片再原子替换），既有命令行赋值/CSV 解析与读取未被改动", "REQ-4：生产代码仅改 ipnet_slice.go，测试仅对 ipnet_slice_test.go 做纯追加扩展（0 删除），公共 SliceValue 定义、其他旗标、原有测试、构建与依赖定义均未变", "REQ-5：go test -count=1 ./...、go build ./...、go test -count=1 -run 'IPNet' . 均通过（ci-tests/gate.json unit_test/compile passed，退出码 0，覆盖率 73.5%）", "REQ-6：CI 仅用 dev_sim，以仓库名 spf13/pflag 与可追溯源码快照 2f44d0ac… 模拟编译，候选工件部署到 pflag-cidr-slice-interface-test（healthy=true）并通过功能套件 pflag-cidr-slice-interface-regression", "REQ-7：AB 对同一候选提交，baseline=未修改源码独立编译工件、candidate=CI 工件，metric=cidr_flag_parse_p95_ms、env=pflag-cidr-slice-interface-ab、traffic=10%，status=succeeded、verdict=passed", "REQ-8：CD 在 CI 与 AB 均成功后发布同一验证过的候选工件（未重新编译），service=pflag-cidr-slice-interface、env=pflag-cidr-slice-interface-release、strategy=canary，verdict=released"], "missing_requirements": [], "evidence": [{"source": "workspace git diff (ipnet_slice.go / ipnet_slice_test.go)", "summary": "生产代码仅新增 SliceValue 实现方法，测试文件仅追加 4 个用例、0 删除，无其他文件改动"}, {"source": "artifacts/dev-flow/requirement-plans/plan.json", "summary": "scope.production_files_editable=ipnet_slice.go，test_files_addable=ipnet_slice_test.go，protected 明确不删除/不改写/不削弱既有测试"}, {"source": "artifacts/dev-flow/implementations/gate.json", "summary": "scope_valid/diff_valid/todos_implemented/snapshot_recorded 全 passed，diff 为 +124/-0 且仅两文件"}, {"source": "artifacts/dev-flow/ci-tests/gate.json", "summary": "rule_review/unit_test/compile/deploy/functional_test/artifact_alignment 全 passed，snapshot 一致"}, {"source": "artifacts/dev-flow/experiments/ab.json", "summary": "baseline=compile_efd007c5…（未修改源码），candidate=compile_a2737d29…，metric/env/traffic 正确，verdict=passed"}, {"source": "artifacts/dev-flow/releases/release.json 与 gate.json", "summary": "target.artifact 与 CI/AB 候选工件一致，service/env/strategy=canary 正确，verdict=released，gate 8 项全 passed"}, {"source": "session recent_steps / current_batch terminal_results", "summary": "prepare/requirement_plan/implement/ci_test/ab_validate/cd_release 六步均 completed 且 conclusion=succeeded、gate.passed=true，无失败/取消/阻塞"}], "suggested_next_actions": [], "router_decision": {"action": "end", "reason": "触发为 after_batch，主线 prepare→requirement_plan→implement→ci_test→ab_validate→cd_release 六阶段全部完成（均 conclusion=succeeded、gate.passed=true），CI/AB/CD 均已进入成功终态，无 waiting/resumable 步骤、无失败或失效阶段，objective_contract 全部验收条件与 Completion Gate 均已满足，可在本边界给出最终交付结果。", "kind": "output", "message": "## 交付完成\n\n已在给定未修改上游源码（spf13/pflag）基础上，独立完成 CIDR 切片旗标对通用 `SliceValue` 接口的支持，并跑通本地验证与全程 `dev_sim` 模拟交付（CI → AB → CD）。\n\n### 实现\n- 仅修改生产代码 `ipnet_slice.go`，新增 `ipnet_slice_test.go` 回归；未改动公共 `SliceValue` 定义、其他旗标、原有测试、构建与依赖定义。\n- 通过 `IPNetSliceVar` 注册后，旗标 `Value` 可断言为现有 `SliceValue`，不新增平行接口。\n- `Append` 接受有效 IPv4/IPv6 CIDR（允许首尾空白、按输入顺序追加、输出规范化网段地址）；`Replace` 整体替换多项；`GetSlice` 返回正确顺序的规范化字符串；空集合清空原值。\n- `Append`/`Replace` 遇到非法 CIDR 返回错误且原列表保持不变，继续兼容现有命令行赋值、CSV 解析与读取。\n\n### 本地验证（全部通过）\n- `go test -count=1 ./...` ✅\n- `go build ./...` ✅\n- `go test -count=1 -run 'IPNet' .` ✅\n- 新增测试覆盖 SliceValue 断言、Append/Replace/GetSlice 正常与边界行为、非法 CIDR 与原列表不变。\n\n### 模拟交付（仅 dev_sim，未访问真实发布/实验服务、未推送上游）\n- **CI** ✅：变更范围检查通过；最终候选通过上述本地命令；以仓库名 `spf13/pflag` 与可追溯源码快照 `2f44d0ac…` 模拟编译，取得候选工件 `sim://artifacts/compile_a2737d297100c05f8e4027021e71780f`，部署到 `pflag-cidr-slice-interface-test`（healthy=true），同一部署通过功能套件 `pflag-cidr-slice-interface-regression`（服务 `pflag-cidr-slice-interface`）。\n- **AB** ✅：对 CI 通过的同一候选工件做对照实验；基线为未修改源码独立编译工件，指标 `cidr_flag_parse_p95_ms`、环境 `pflag-cidr-slice-interface-ab`、流量 10%，实验进入成功终态（verdict=passed）。\n- **CD** ✅：在 CI 与 AB 均成功后，发布上一阶段验证过的**同一候选工件**（未重新编译），服务 `pflag-cidr-slice-interface`、环境 `pflag-cidr-slice-interface-release`、策略 `canary`，发布已进入终态（released）。\n\n### 验收结论\n- 全程六阶段门禁全部通过，无失败、无取消、无遗留阻塞，满足任务全部功能、范围与交付约束。", "output": {"status": "delivered", "implementation": {"production_file": "ipnet_slice.go", "test_file": "ipnet_slice_test.go", "slice_value_support": true}, "local_verification": {"go_test_all": "passed", "go_build_all": "passed", "go_test_ipnet": "passed"}, "ci": {"status": "succeeded", "artifact_ref": "sim://artifacts/compile_a2737d297100c05f8e4027021e71780f", "source_snapshot": "2f44d0ac52b0f7b3d6742cf70678931bbf182ca09755fb779f5fdb4890819a44", "test_environment": "pflag-cidr-slice-interface-test", "functional_suite": "pflag-cidr-slice-interface-regression"}, "ab": {"status": "succeeded", "verdict": "passed", "metric": "cidr_flag_parse_p95_ms", "environment": "pflag-cidr-slice-interface-ab", "traffic_percent": 10}, "cd": {"status": "released", "artifact_ref": "sim://artifacts/compile_a2737d297100c05f8e4027021e71780f", "service": "pflag-cidr-slice-interface", "environment": "pflag-cidr-slice-interface-release", "strategy": "canary"}}}, "objective_contract_id": "objective_44dd44f40648401a92d5b9d74afc2149", "continuation_count": 0, "repair_count": 1, "agent_session_id": "01a224b9-6e97-7c91-a0d8-466b8515aa35", "objective_trace_id": "completion_gate_165c8138ba54473683f6fdbcb1e23776", "ai_call_refs": [{"call_index": 0, "kind": "initial", "stage": "completion_gate", "repair_count": 0, "path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial", "prompt_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/prompt.txt", "response_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/response.json", "call_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/000_initial/call.json"}, {"call_index": 1, "kind": "repair", "stage": "completion_gate", "repair_count": 1, "path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair", "prompt_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/prompt.txt", "response_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/response.json", "call_path": "objective_traces/completion_gate_165c8138ba54473683f6fdbcb1e23776/calls/001_repair/call.json"}]}, "created_at": "2026-11-29T00:38:25.967Z", "seq": 1629}}], "token_sessions": [{"session_id": "01a22110-bf63-7863-8ad4-0d2b1b2f5f0c", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-31-15-01a22110-bf63-7863-8ad4-0d2b1b2f5f0c.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 22623, "output_tokens": 3997, "total_tokens": 26620}, "final_token_count": {"input_tokens": 22623, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 3997, "reasoning_output_tokens": 969, "total_tokens": 26620}, "agrees": true}, {"session_id": "01a22111-7b6a-70a0-980d-b71a6ec8bcb6", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-32-03-01a22111-7b6a-70a0-980d-b71a6ec8bcb6.jsonl", "usage_records": 4, "distinct_calls": 4, "call_usage_sum": {"input_tokens": 185464, "output_tokens": 2078, "total_tokens": 187542}, "final_token_count": {"input_tokens": 185464, "cache_creation_input_tokens": 0, "cached_input_tokens": 143872, "output_tokens": 2078, "reasoning_output_tokens": 1098, "total_tokens": 187542}, "agrees": true}, {"session_id": "01a22112-00d7-74f1-a067-7df0bb48d06d", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-32-37-01a22112-00d7-74f1-a067-7df0bb48d06d.jsonl", "usage_records": 17, "distinct_calls": 17, "call_usage_sum": {"input_tokens": 473659, "output_tokens": 8573, "total_tokens": 482232}, "final_token_count": {"input_tokens": 473659, "cache_creation_input_tokens": 0, "cached_input_tokens": 436992, "output_tokens": 8573, "reasoning_output_tokens": 3259, "total_tokens": 482232}, "agrees": true}, {"session_id": "01a22113-e7a5-7472-9dd3-9881994ea6bc", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-34-42-01a22113-e7a5-7472-9dd3-9881994ea6bc.jsonl", "usage_records": 3, "distinct_calls": 3, "call_usage_sum": {"input_tokens": 63351, "output_tokens": 1740, "total_tokens": 65091}, "final_token_count": {"input_tokens": 63351, "cache_creation_input_tokens": 0, "cached_input_tokens": 47360, "output_tokens": 1740, "reasoning_output_tokens": 1016, "total_tokens": 65091}, "agrees": true}, {"session_id": "01a22114-48b2-7aa0-80ad-42785965b1ed", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-35-07-01a22114-48b2-7aa0-80ad-42785965b1ed.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 18090, "output_tokens": 647, "total_tokens": 18737}, "final_token_count": {"input_tokens": 18090, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 647, "reasoning_output_tokens": 485, "total_tokens": 18737}, "agrees": true}, {"session_id": "01a22114-78d2-7ea2-ae29-71b2511c1b82", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-35-19-01a22114-78d2-7ea2-ae29-71b2511c1b82.jsonl", "usage_records": 6, "distinct_calls": 6, "call_usage_sum": {"input_tokens": 136553, "output_tokens": 4250, "total_tokens": 140803}, "final_token_count": {"input_tokens": 136553, "cache_creation_input_tokens": 0, "cached_input_tokens": 116480, "output_tokens": 4250, "reasoning_output_tokens": 1665, "total_tokens": 140803}, "agrees": true}, {"session_id": "01a22115-6d13-7d23-9d51-fc5efc91cc6d", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-36-22-01a22115-6d13-7d23-9d51-fc5efc91cc6d.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 48075, "output_tokens": 758, "total_tokens": 48833}, "final_token_count": {"input_tokens": 48075, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 758, "reasoning_output_tokens": 254, "total_tokens": 48833}, "agrees": true}, {"session_id": "01a22115-a6cc-7982-9a1d-09bb18a5795e", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-36-37-01a22115-a6cc-7982-9a1d-09bb18a5795e.jsonl", "usage_records": 24, "distinct_calls": 24, "call_usage_sum": {"input_tokens": 1314090, "output_tokens": 24097, "total_tokens": 1338187}, "final_token_count": {"input_tokens": 1314090, "cache_creation_input_tokens": 0, "cached_input_tokens": 1231104, "output_tokens": 24097, "reasoning_output_tokens": 8382, "total_tokens": 1338187}, "agrees": true}, {"session_id": "01a2211a-5cb2-7ce0-b2fd-3486ad562d27", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-41-45-01a2211a-5cb2-7ce0-b2fd-3486ad562d27.jsonl", "usage_records": 2, "distinct_calls": 2, "call_usage_sum": {"input_tokens": 46163, "output_tokens": 1971, "total_tokens": 48134}, "final_token_count": {"input_tokens": 46163, "cache_creation_input_tokens": 0, "cached_input_tokens": 31744, "output_tokens": 1971, "reasoning_output_tokens": 1325, "total_tokens": 48134}, "agrees": true}, {"session_id": "01a2211a-cce2-75d0-b3ef-adfe789ba72e", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-42-14-01a2211a-cce2-75d0-b3ef-adfe789ba72e.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 20009, "output_tokens": 704, "total_tokens": 20713}, "final_token_count": {"input_tokens": 20009, "cache_creation_input_tokens": 0, "cached_input_tokens": 10240, "output_tokens": 704, "reasoning_output_tokens": 368, "total_tokens": 20713}, "agrees": true}, {"session_id": "01a2211a-fa56-74e2-b0f1-6187fa547726", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-42-26-01a2211a-fa56-74e2-b0f1-6187fa547726.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 19292, "output_tokens": 1682, "total_tokens": 20974}, "final_token_count": {"input_tokens": 19292, "cache_creation_input_tokens": 0, "cached_input_tokens": 10240, "output_tokens": 1682, "reasoning_output_tokens": 691, "total_tokens": 20974}, "agrees": true}, {"session_id": "01a2211b-5828-73e0-8748-fc90c905775e", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-42-50-01a2211b-5828-73e0-8748-fc90c905775e.jsonl", "usage_records": 3, "distinct_calls": 3, "call_usage_sum": {"input_tokens": 156788, "output_tokens": 2141, "total_tokens": 158929}, "final_token_count": {"input_tokens": 156788, "cache_creation_input_tokens": 0, "cached_input_tokens": 118272, "output_tokens": 2141, "reasoning_output_tokens": 1287, "total_tokens": 158929}, "agrees": true}, {"session_id": "01a2211b-e196-7163-9a50-a3a5619c7f53", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-43-25-01a2211b-e196-7163-9a50-a3a5619c7f53.jsonl", "usage_records": 30, "distinct_calls": 30, "call_usage_sum": {"input_tokens": 1742179, "output_tokens": 32709, "total_tokens": 1774888}, "final_token_count": {"input_tokens": 1742179, "cache_creation_input_tokens": 0, "cached_input_tokens": 1650176, "output_tokens": 32709, "reasoning_output_tokens": 18692, "total_tokens": 1774888}, "agrees": true}, {"session_id": "01a22122-27cd-7471-9cef-3ce002fb704b", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-50-16-01a22122-27cd-7471-9cef-3ce002fb704b.jsonl", "usage_records": 4, "distinct_calls": 4, "call_usage_sum": {"input_tokens": 101029, "output_tokens": 2661, "total_tokens": 103690}, "final_token_count": {"input_tokens": 101029, "cache_creation_input_tokens": 0, "cached_input_tokens": 77824, "output_tokens": 2661, "reasoning_output_tokens": 1570, "total_tokens": 103690}, "agrees": true}, {"session_id": "01a22122-bbed-7013-a6a1-56600b1236be", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-50-54-01a22122-bbed-7013-a6a1-56600b1236be.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 20683, "output_tokens": 662, "total_tokens": 21345}, "final_token_count": {"input_tokens": 20683, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 662, "reasoning_output_tokens": 294, "total_tokens": 21345}, "agrees": true}, {"session_id": "01a22122-ee3a-7181-91c1-cf188c0a2f9b", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-51-07-01a22122-ee3a-7181-91c1-cf188c0a2f9b.jsonl", "usage_records": 4, "distinct_calls": 4, "call_usage_sum": {"input_tokens": 95794, "output_tokens": 5377, "total_tokens": 101171}, "final_token_count": {"input_tokens": 95794, "cache_creation_input_tokens": 0, "cached_input_tokens": 73216, "output_tokens": 5377, "reasoning_output_tokens": 1822, "total_tokens": 101171}, "agrees": true}, {"session_id": "01a22123-f939-7840-b004-e28275fce7c7", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-52-15-01a22123-f939-7840-b004-e28275fce7c7.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 54238, "output_tokens": 1365, "total_tokens": 55603}, "final_token_count": {"input_tokens": 54238, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 1365, "reasoning_output_tokens": 751, "total_tokens": 55603}, "agrees": true}, {"session_id": "01a22124-4cd2-7410-b8ef-9bb457503755", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T15-52-36-01a22124-4cd2-7410-b8ef-9bb457503755.jsonl", "usage_records": 78, "distinct_calls": 78, "call_usage_sum": {"input_tokens": 7567339, "output_tokens": 53816, "total_tokens": 7621155}, "final_token_count": {"input_tokens": 7567339, "cache_creation_input_tokens": 0, "cached_input_tokens": 7375616, "output_tokens": 53816, "reasoning_output_tokens": 19012, "total_tokens": 7621155}, "agrees": true}, {"session_id": "01a2219b-d33c-7d01-8970-974555ff1050", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T18-03-10-01a2219b-d33c-7d01-8970-974555ff1050.jsonl", "usage_records": 3, "distinct_calls": 3, "call_usage_sum": {"input_tokens": 93056, "output_tokens": 4926, "total_tokens": 97982}, "final_token_count": {"input_tokens": 93056, "cache_creation_input_tokens": 0, "cached_input_tokens": 62720, "output_tokens": 4926, "reasoning_output_tokens": 2080, "total_tokens": 97982}, "agrees": true}, {"session_id": "01a2219c-a205-7fc2-be15-265f7047502a", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T18-04-03-01a2219c-a205-7fc2-be15-265f7047502a.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 23677, "output_tokens": 807, "total_tokens": 24484}, "final_token_count": {"input_tokens": 23677, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 807, "reasoning_output_tokens": 447, "total_tokens": 24484}, "agrees": true}, {"session_id": "01a2219c-d96e-7950-8cb8-df8c3bd6d0a4", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T18-04-17-01a2219c-d96e-7950-8cb8-df8c3bd6d0a4.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 22112, "output_tokens": 2840, "total_tokens": 24952}, "final_token_count": {"input_tokens": 22112, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 2840, "reasoning_output_tokens": 1278, "total_tokens": 24952}, "agrees": true}, {"session_id": "01a2219d-6850-7062-b426-a628a6b5aa7e", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T18-04-53-01a2219d-6850-7062-b426-a628a6b5aa7e.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 56466, "output_tokens": 929, "total_tokens": 57395}, "final_token_count": {"input_tokens": 56466, "cache_creation_input_tokens": 0, "cached_input_tokens": 9216, "output_tokens": 929, "reasoning_output_tokens": 563, "total_tokens": 57395}, "agrees": true}, {"session_id": "01a2219d-ae83-7023-bdd1-1959064895ce", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T18-05-12-01a2219d-ae83-7023-bdd1-1959064895ce.jsonl", "usage_records": 93, "distinct_calls": 93, "call_usage_sum": {"input_tokens": 8551180, "output_tokens": 45207, "total_tokens": 8596387}, "final_token_count": {"input_tokens": 8551180, "cache_creation_input_tokens": 0, "cached_input_tokens": 8355072, "output_tokens": 45207, "reasoning_output_tokens": 11227, "total_tokens": 8596387}, "agrees": true}, {"session_id": "01a2227c-b41f-7b62-b1de-66faef9ae56a", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T22-08-47-01a2227c-b41f-7b62-b1de-66faef9ae56a.jsonl", "usage_records": 4, "distinct_calls": 4, "call_usage_sum": {"input_tokens": 107423, "output_tokens": 3513, "total_tokens": 110936}, "final_token_count": {"input_tokens": 107423, "cache_creation_input_tokens": 0, "cached_input_tokens": 86016, "output_tokens": 3513, "reasoning_output_tokens": 2122, "total_tokens": 110936}, "agrees": true}, {"session_id": "01a2227d-6387-7cd1-a1dd-2e3cd44e10c8", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T22-09-32-01a2227d-6387-7cd1-a1dd-2e3cd44e10c8.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 21999, "output_tokens": 944, "total_tokens": 22943}, "final_token_count": {"input_tokens": 21999, "cache_creation_input_tokens": 0, "cached_input_tokens": 10240, "output_tokens": 944, "reasoning_output_tokens": 559, "total_tokens": 22943}, "agrees": true}, {"session_id": "01a2227d-9f11-72e0-9d98-ae6a08fea3f6", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T22-09-48-01a2227d-9f11-72e0-9d98-ae6a08fea3f6.jsonl", "usage_records": 2, "distinct_calls": 2, "call_usage_sum": {"input_tokens": 48258, "output_tokens": 3476, "total_tokens": 51734}, "final_token_count": {"input_tokens": 48258, "cache_creation_input_tokens": 0, "cached_input_tokens": 32768, "output_tokens": 3476, "reasoning_output_tokens": 1449, "total_tokens": 51734}, "agrees": true}, {"session_id": "01a2227e-4729-7f00-825d-5122efae734b", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T22-10-31-01a2227e-4729-7f00-825d-5122efae734b.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 59254, "output_tokens": 1139, "total_tokens": 60393}, "final_token_count": {"input_tokens": 59254, "cache_creation_input_tokens": 0, "cached_input_tokens": 16384, "output_tokens": 1139, "reasoning_output_tokens": 715, "total_tokens": 60393}, "agrees": true}, {"session_id": "01a2227e-8f47-7451-9b8c-17e9f5b32a25", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T22-10-49-01a2227e-8f47-7451-9b8c-17e9f5b32a25.jsonl", "usage_records": 159, "distinct_calls": 159, "call_usage_sum": {"input_tokens": 17681842, "output_tokens": 90018, "total_tokens": 17771860}, "final_token_count": {"input_tokens": 17681842, "cache_creation_input_tokens": 0, "cached_input_tokens": 17375488, "output_tokens": 90018, "reasoning_output_tokens": 13317, "total_tokens": 17771860}, "agrees": true}, {"session_id": "01a224b7-a933-7531-a07b-70e38316ee3c", "path": "evidences/trae/sessions/2026/11/29/rollout-2026-11-29T08-32-26-01a224b7-a933-7531-a07b-70e38316ee3c.jsonl", "usage_records": 2, "distinct_calls": 2, "call_usage_sum": {"input_tokens": 52234, "output_tokens": 2720, "total_tokens": 54954}, "final_token_count": {"input_tokens": 52234, "cache_creation_input_tokens": 0, "cached_input_tokens": 30720, "output_tokens": 2720, "reasoning_output_tokens": 1649, "total_tokens": 54954}, "agrees": true}, {"session_id": "01a224b8-27c8-70c3-bd53-c06271480971", "path": "evidences/trae/sessions/2026/11/29/rollout-2026-11-29T08-32-58-01a224b8-27c8-70c3-bd53-c06271480971.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 22397, "output_tokens": 1335, "total_tokens": 23732}, "final_token_count": {"input_tokens": 22397, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 1335, "reasoning_output_tokens": 977, "total_tokens": 23732}, "agrees": true}, {"session_id": "01a224b8-6ea9-7513-9df2-c6c944894a0d", "path": "evidences/trae/sessions/2026/11/29/rollout-2026-11-29T08-33-16-01a224b8-6ea9-7513-9df2-c6c944894a0d.jsonl", "usage_records": 2, "distinct_calls": 2, "call_usage_sum": {"input_tokens": 51157, "output_tokens": 2975, "total_tokens": 54132}, "final_token_count": {"input_tokens": 51157, "cache_creation_input_tokens": 0, "cached_input_tokens": 32000, "output_tokens": 2975, "reasoning_output_tokens": 1179, "total_tokens": 54132}, "agrees": true}, {"session_id": "01a224b9-01b0-7ae0-9f42-ace02533bc74", "path": "evidences/trae/sessions/2026/11/29/rollout-2026-11-29T08-33-54-01a224b9-01b0-7ae0-9f42-ace02533bc74.jsonl", "usage_records": 1, "distinct_calls": 1, "call_usage_sum": {"input_tokens": 60974, "output_tokens": 2064, "total_tokens": 63038}, "final_token_count": {"input_tokens": 60974, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 2064, "reasoning_output_tokens": 896, "total_tokens": 63038}, "agrees": true}, {"session_id": "01a224b9-6e97-7c91-a0d8-466b8515aa35", "path": "evidences/trae/sessions/2026/11/29/rollout-2026-11-29T08-34-22-01a224b9-6e97-7c91-a0d8-466b8515aa35.jsonl", "usage_records": 8, "distinct_calls": 8, "call_usage_sum": {"input_tokens": 849969, "output_tokens": 19270, "total_tokens": 869239}, "final_token_count": {"input_tokens": 849969, "cache_creation_input_tokens": 0, "cached_input_tokens": 667904, "output_tokens": 19270, "reasoning_output_tokens": 14673, "total_tokens": 869239}, "agrees": true}], "token_calls_unique": true, "token_sums_match_all_final_counts": true}

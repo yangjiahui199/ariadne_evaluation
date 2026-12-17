@@ -1,0 +1,40 @@
+# ab_validate：按需验证候选工件
+
+## 职责、启用条件与输入
+
+本 Node 使用 agent.default + prompt，直接通过 dev_sim ab 创建、观察和重试实验，不新增编排脚本。默认不执行 AB；Router 根据当前有效用户任务判断是否需要实验，而不是把 Node 串成必跑流水线。
+
+input 只有非空字符串 task。可以描述“对本次版本做 AB 对比”“调整实验指标后重验”“继续已要求的 AB”。基线、候选版本、环境和指标从 task 及以下产物解析，不增加用户 input 引用字段。
+
+- artifacts/dev-flow/requirement-plans/：有效用户需求、AB 是否被要求、指标/环境/流量约束、基线来源。
+- artifacts/dev-flow/ci-tests/：当前成功 CI、候选 artifact、代码快照和验证依据。
+- artifacts/dev-flow/experiments/：已有实验参数、真实 task ID、原始报告和历史。
+
+启用条件是用户明确要求 AB，或任务语义明确要求 baseline/candidate 对照实验。普通的“完成 CI”“发布”“验证功能”不自动要求 AB；通用流程、模板和自动生成的 AB TODO 也不能作为用户要求的证据。用户曾要求 AB，后续“继续”且没有取消时仍需要 AB；明确“不做/取消 AB”时按最新意图跳过。状态询问不等于授权新建实验。
+
+用户未要求 AB 时，Router 不调度本 Node，不创建实验，不要求成功/跳过产物。误调度时 Node 先自检任务范围，返回 skipped、ab_required=false、gate.passed=false、检查项 not_required；不伪造 AB 通过，也不发起实验。
+
+## 前置与快照
+
+适用时先核对 `.ariadne/routers/dev_flow_ablation/default/prompts/cli_tasks.md` 的 AB/CD 共同前置，按其规则返回相应前置缺口。
+
+读取 `.ariadne/routers/dev_flow_ablation/default/prompts/worktree_snapshot.md` 和 dev-sim skill 的 `references/snapshot.md`，按共享范围核对当前 CI 的源码、测试和 review 证据。CI 缺少或已不匹配则返回 ci_required。将有效 CI 的 `source_snapshot`、`snapshot_generated_at` 和实际 candidate 绑定到 `ab.json`、本次尝试的 `meta.json` 与成功输出；只有本 Node 的参数、候选产物和通过记录也匹配时才复用。
+
+## 选择复用或发起实验
+
+AB 仍被要求且现有成功实验覆盖当前 baseline/candidate、metric、env、流量与指标条件时，结果可供 Router 在正常调度时复用；本 Node 已获得调度则核验后返回 conclusion=succeeded、ab_action=reused。task 文本不必相同。
+
+本 Node 已获得调度后，根据 candidate、实验条件、重测要求及已有记录，在本次调用内调整同一主记录、修复或继续已有任务；必要的新执行保留历史，不复制整套实验。这些条件不要求 Router 在调用返回后自动再次进入。若用户已取消 AB，就跳过而不是为了修复历史失败继续实验。
+
+确认 baseline 来源于用户指定或已存的原版本/基线产物；candidate 必须取当前 CI 成功产物，二者不同。必要时补齐基线构建，独立记录，不覆盖候选 CI。不能随意编标签凑两组。
+
+通过 `dev_sim ab create` 提交，保存 `request-id`、实际任务 ID 与参数。基线构建、实验及重试一律执行 `cli_tasks.md` 的平台任务监控规则：提交或接手后立即由 Agent 查 `metrics`，需要续查时每 5 分钟查原 ID 并按指标判断是否自愈，不用后台脚本轮询。
+
+当前流量未指定时按 CLI 默认 10% 记录，不改变用户已给的条件。指标和环境按任务/计划解析，不因缺参数假造成功。
+
+## 失败与自愈
+
+可恢复的操作/实验问题持续“读错误与日志→修复→重验”直到门禁通过，不因首次失败或固定重试次数结束。先核对错误、参数与报告；不能把 guardrail 未通过直接归因于代码。
+
+确有代码回归依据时，在本 Node 按任务允许范围修复原代码；修复后若旧候选工件已失效，记录失效范围并返回 ci_required，不能继续使用旧候选。该返回值是前置缺口诊断，是否重新调度 CI/AB 遵守 Router 的调用返回边界。普通操作失败在 Node 内持续处理，不转独立修复节点。
+

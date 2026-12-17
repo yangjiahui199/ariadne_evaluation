@@ -1,0 +1,450 @@
+diff --git a/color.go b/color.go
+index b2795fe..29ce7e8 100644
+--- a/color.go
++++ b/color.go
+@@ -245,16 +245,54 @@ func (c *Color) Add(value ...Attribute) *Color {
+ 	return c
+ }
+ 
++// writeString writes s to w and returns the number of bytes written together
++// with any error. If w reports fewer bytes than len(s) without an error, it is
++// returned as io.ErrShortWrite so that callers stop at the first failing part.
++func writeString(w io.Writer, s string) (int, error) {
++	n, err := io.WriteString(w, s)
++	if err != nil {
++		return n, err
++	}
++	if n != len(s) {
++		return n, io.ErrShortWrite
++	}
++	return n, nil
++}
++
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// When color is enabled, the ANSI color prefix, the formatted body, and the
++// reset sequence are written to w in that order, and the returned count is the
++// cumulative number of bytes actually written. Fprint stops at the first part
++// that fails: if a part returns an error, or writes fewer bytes than expected
++// (a short write), Fprint returns immediately with the bytes written up to and
++// including that part together with the error, and no subsequent part is
++// written. When color is disabled, only the body is written and only the body
++// bytes are counted.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	if c.isNoColorSet() {
++		return fmt.Fprint(w, a...)
++	}
++
++	nn, err := writeString(w, c.format())
++	n += nn
++	if err != nil {
++		return n, err
++	}
+ 
+-	return fmt.Fprint(w, a...)
++	nn, err = writeString(w, fmt.Sprint(a...))
++	n += nn
++	if err != nil {
++		return n, err
++	}
++
++	nn, err = writeString(w, fmt.Sprintf("%s[%dm", escape, Reset))
++	n += nn
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +309,37 @@ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// When color is enabled, the ANSI color prefix, the formatted body, and the
++// reset sequence are written to w in that order, and the returned count is the
++// cumulative number of bytes actually written. Fprintf stops at the first part
++// that fails: if a part returns an error, or writes fewer bytes than expected
++// (a short write), Fprintf returns immediately with the bytes written up to and
++// including that part together with the error, and no subsequent part is
++// written. When color is disabled, only the formatted body is written and only
++// the body bytes are counted.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	if c.isNoColorSet() {
++		return fmt.Fprintf(w, format, a...)
++	}
++
++	nn, err := writeString(w, c.format())
++	n += nn
++	if err != nil {
++		return n, err
++	}
++
++	nn, err = writeString(w, fmt.Sprintf(format, a...))
++	n += nn
++	if err != nil {
++		return n, err
++	}
+ 
+-	return fmt.Fprintf(w, format, a...)
++	nn, err = writeString(w, fmt.Sprintf("%s[%dm", escape, Reset))
++	n += nn
++	return n, err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+diff --git a/color_test.go b/color_test.go
+index 586039b..6e77fdb 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,6 +2,7 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,126 @@ func TestColor_Fprintln_Newline(t *testing.T) {
+ 	}
+ }
+ 
++func TestColor_Fprint_ByteCount(t *testing.T) {
++	t.Run("enabled", func(t *testing.T) {
++		var buf bytes.Buffer
++		c := New(FgRed)
++		c.EnableColor()
++
++		n, err := c.Fprint(&buf, "hello")
++		if err != nil {
++			t.Fatalf("Fprint() error = %v", err)
++		}
++
++		want := "\x1b[31mhello\x1b[0m"
++		if got := buf.String(); got != want {
++			t.Errorf("Fprint() wrote %q, want %q", got, want)
++		}
++		if n != len(want) {
++			t.Errorf("Fprint() n = %d, want %d", n, len(want))
++		}
++		if n != buf.Len() {
++			t.Errorf("Fprint() n = %d, buf.Len() = %d", n, buf.Len())
++		}
++	})
++
++	t.Run("disabled", func(t *testing.T) {
++		var buf bytes.Buffer
++		c := New(FgRed)
++		c.DisableColor()
++
++		n, err := c.Fprint(&buf, "hello")
++		if err != nil {
++			t.Fatalf("Fprint() error = %v", err)
++		}
++
++		want := "hello"
++		if got := buf.String(); got != want {
++			t.Errorf("Fprint() wrote %q, want %q", got, want)
++		}
++		if n != len(want) {
++			t.Errorf("Fprint() n = %d, want %d", n, len(want))
++		}
++		if n != buf.Len() {
++			t.Errorf("Fprint() n = %d, buf.Len() = %d", n, buf.Len())
++		}
++	})
++}
++
++func TestColor_Fprintf_ByteCount(t *testing.T) {
++	format := "你好 %s=%d %q %x"
++	args := []interface{}{"héllo", 42, "值", 255}
++	body := fmt.Sprintf(format, args...)
++	prefix := "\x1b[31m"
++	reset := "\x1b[0m"
++
++	t.Run("enabled", func(t *testing.T) {
++		var buf bytes.Buffer
++		c := New(FgRed)
++		c.EnableColor()
++
++		n, err := c.Fprintf(&buf, format, args...)
++		if err != nil {
++			t.Fatalf("Fprintf() error = %v", err)
++		}
++
++		want := prefix + body + reset
++		if got := buf.String(); got != want {
++			t.Errorf("Fprintf() wrote %q, want %q", got, want)
++		}
++		if n != len(want) {
++			t.Errorf("Fprintf() n = %d, want %d", n, len(want))
++		}
++		if n != buf.Len() {
++			t.Errorf("Fprintf() n = %d, buf.Len() = %d", n, buf.Len())
++		}
++	})
++
++	t.Run("disabled", func(t *testing.T) {
++		var buf bytes.Buffer
++		c := New(FgRed)
++		c.DisableColor()
++
++		n, err := c.Fprintf(&buf, format, args...)
++		if err != nil {
++			t.Fatalf("Fprintf() error = %v", err)
++		}
++
++		if got := buf.String(); got != body {
++			t.Errorf("Fprintf() wrote %q, want %q", got, body)
++		}
++		if n != len(body) {
++			t.Errorf("Fprintf() n = %d, want %d", n, len(body))
++		}
++		if n != buf.Len() {
++			t.Errorf("Fprintf() n = %d, buf.Len() = %d", n, buf.Len())
++		}
++	})
++
++	t.Run("utf8_by_bytes_not_runes", func(t *testing.T) {
++		// "你好" is 2 runes but 6 bytes; the returned count must be in bytes.
++		var buf bytes.Buffer
++		c := New(FgRed)
++		c.DisableColor()
++
++		n, err := c.Fprintf(&buf, "%s", "你好")
++		if err != nil {
++			t.Fatalf("Fprintf() error = %v", err)
++		}
++
++		body := "你好"
++		if got := buf.String(); got != body {
++			t.Errorf("Fprintf() wrote %q, want %q", got, body)
++		}
++		if n != len(body) {
++			t.Errorf("Fprintf() n = %d, want %d (bytes)", n, len(body))
++		}
++		if n == len([]rune(body)) {
++			t.Errorf("Fprintf() n = %d equals rune count %d, want byte count %d", n, len([]rune(body)), len(body))
++		}
++	})
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 
+@@ -553,3 +674,207 @@ func TestRGB(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// failWriter wraps a bytes.Buffer and fails on a specific Write call, either
++// by returning an error or by performing a short write (fewer bytes than
++// len(p) with a nil error). It records every Write call so tests can assert
++// that nothing is written after the failure.
++type failWriter struct {
++	buf    bytes.Buffer
++	failOn int  // 1-based Write call that fails; 0 disables failure
++	short  bool // when failing, short-write instead of returning an error
++	err    error
++
++	calls int // number of Write calls performed
++}
++
++func (w *failWriter) Write(p []byte) (int, error) {
++	w.calls++
++	if w.failOn > 0 && w.calls == w.failOn {
++		if w.short {
++			n := 0
++			if len(p) > 1 {
++				n = len(p) - 1
++			}
++			w.buf.Write(p[:n])
++			return n, nil
++		}
++		return 0, w.err
++	}
++	n, _ := w.buf.Write(p)
++	return n, nil
++}
++
++func TestColor_Fprint_StopsOnWriteError(t *testing.T) {
++	customErr := errors.New("write failed")
++
++	prefix := "\x1b[31m"
++	body := "hello"
++	reset := "\x1b[0m"
++
++	tests := []struct {
++		name    string
++		failOn  int
++		short   bool
++		wantN   int
++		wantErr error
++		wantBuf string
++	}{
++		{
++			name:    "prefix error",
++			failOn:  1,
++			wantErr: customErr,
++			wantN:   0,
++			wantBuf: "",
++		},
++		{
++			name:    "body error",
++			failOn:  2,
++			wantErr: customErr,
++			wantN:   len(prefix),
++			wantBuf: prefix,
++		},
++		{
++			name:    "reset error",
++			failOn:  3,
++			wantErr: customErr,
++			wantN:   len(prefix) + len(body),
++			wantBuf: prefix + body,
++		},
++		{
++			name:    "prefix short write",
++			failOn:  1,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) - 1,
++			wantBuf: prefix[:len(prefix)-1],
++		},
++		{
++			name:    "body short write",
++			failOn:  2,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) + len(body) - 1,
++			wantBuf: prefix + body[:len(body)-1],
++		},
++		{
++			name:    "reset short write",
++			failOn:  3,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) + len(body) + len(reset) - 1,
++			wantBuf: prefix + body + reset[:len(reset)-1],
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			c.EnableColor()
++
++			w := &failWriter{failOn: tt.failOn, short: tt.short, err: customErr}
++			n, err := c.Fprint(w, body)
++
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if !errors.Is(err, tt.wantErr) {
++				t.Errorf("Fprint() err = %v, want %v", err, tt.wantErr)
++			}
++			if got := w.buf.String(); got != tt.wantBuf {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.wantBuf)
++			}
++			if w.calls != tt.failOn {
++				t.Errorf("Fprint() performed %d writes, want %d (no writes after failure)", w.calls, tt.failOn)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_StopsOnWriteError(t *testing.T) {
++	customErr := errors.New("write failed")
++
++	prefix := "\x1b[31m"
++	format := "%s:%d"
++	args := []interface{}{"hi", 7}
++	body := fmt.Sprintf(format, args...)
++	reset := "\x1b[0m"
++
++	tests := []struct {
++		name    string
++		failOn  int
++		short   bool
++		wantN   int
++		wantErr error
++		wantBuf string
++	}{
++		{
++			name:    "prefix error",
++			failOn:  1,
++			wantErr: customErr,
++			wantN:   0,
++			wantBuf: "",
++		},
++		{
++			name:    "body error",
++			failOn:  2,
++			wantErr: customErr,
++			wantN:   len(prefix),
++			wantBuf: prefix,
++		},
++		{
++			name:    "reset error",
++			failOn:  3,
++			wantErr: customErr,
++			wantN:   len(prefix) + len(body),
++			wantBuf: prefix + body,
++		},
++		{
++			name:    "prefix short write",
++			failOn:  1,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) - 1,
++			wantBuf: prefix[:len(prefix)-1],
++		},
++		{
++			name:    "body short write",
++			failOn:  2,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) + len(body) - 1,
++			wantBuf: prefix + body[:len(body)-1],
++		},
++		{
++			name:    "reset short write",
++			failOn:  3,
++			short:   true,
++			wantErr: io.ErrShortWrite,
++			wantN:   len(prefix) + len(body) + len(reset) - 1,
++			wantBuf: prefix + body + reset[:len(reset)-1],
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			c.EnableColor()
++
++			w := &failWriter{failOn: tt.failOn, short: tt.short, err: customErr}
++			n, err := c.Fprintf(w, format, args...)
++
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if !errors.Is(err, tt.wantErr) {
++				t.Errorf("Fprintf() err = %v, want %v", err, tt.wantErr)
++			}
++			if got := w.buf.String(); got != tt.wantBuf {
++				t.Errorf("Fprintf() wrote %q, want %q", got, tt.wantBuf)
++			}
++			if w.calls != tt.failOn {
++				t.Errorf("Fprintf() performed %d writes, want %d (no writes after failure)", w.calls, tt.failOn)
++			}
++		})
++	}
++}

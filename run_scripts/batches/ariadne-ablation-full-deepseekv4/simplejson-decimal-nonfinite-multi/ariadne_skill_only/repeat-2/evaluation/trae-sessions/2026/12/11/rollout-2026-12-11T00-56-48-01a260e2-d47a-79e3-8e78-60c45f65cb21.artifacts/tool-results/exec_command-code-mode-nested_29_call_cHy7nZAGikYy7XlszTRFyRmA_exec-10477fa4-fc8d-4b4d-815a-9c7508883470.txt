@@ -1,0 +1,142 @@
+"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+
+import argparse
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import sys
+
+
+CATEGORIES = {
+    'requirements': ('requirement_ids', 'requirements', {'passed', 'failed', 'unknown'}),
+    'stages': ('required_stages', 'stages', {'passed', 'failed', 'incomplete', 'unknown'}),
+    'order': ('order_rule_ids', 'order_rules', {'passed', 'violated', 'not_reached', 'unknown'}),
+    'prohibitions': ('prohibited_stages', 'prohibitions', {'passed', 'violated', 'unknown'}),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def canonical_dev_flow_ref(ref):
+    """Match the same business node in the original and ablation spaces."""
+    if isinstance(ref, str) and ref.startswith('dev_flow_ablation/'):
+        return 'dev_flow/' + ref.split('/', 1)[1]
+    return ref
+
+
+def indexed(rows, field):
+    result = {row[field]: row for row in rows}
+    require(len(result) == len(rows), f'duplicate {field}')
+    return result
+
+
+def instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    require(match, f'expected UTC time, got {value!r}')
+    dt = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def in_window(value, opened, cutoff):
+    return None not in (value, opened, cutoff) and opened <= value <= cutoff
+
+
+def close(a, b):
+    if b is None:
+        return a is None
+    return type(a) in (int, float) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def catalog(config):
+    requirements = indexed(config['requirements']['checks'], 'id')
+    rules = indexed(config['order_rules'], 'id')
+    points = {
+        'requirements': {k: config['requirements']['points'] / len(requirements) for k in requirements},
+        'stages': config['stage_points'],
+        'order': {k: row['points'] for k, row in rules.items()},
+    }
+    for weights in points.values():
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in weights.values()),
+                'scored items must have positive finite weights')
+    return points, rules
+
+
+def stage_weights(config):
+    maxima = config['stage_points']
+    configured = config.get('stage_dimension_points', {})
+    schema = config.get('operational_checks', {})
+    minimums = schema.get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+    require(set(configured) <= maxima.keys(), 'dimension weights defined for unknown stages')
+    weights = {}
+    for stage, maximum in maxima.items():
+        split = configured.get(stage, {'completion': maximum})
+        require('completion' in split and set(split) <= {'completion', 'minimum_duration', 'sleep_compliance'},
+                f'{stage}: invalid stage dimension names')
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in split.values())
+                and close(math.fsum(split.values()), maximum), f'{stage}: dimension weights must sum to the stage maximum')
+        require('minimum_duration' not in split or stage in minimums, f'{stage}: missing minimum-duration rule')
+        require('sleep_compliance' not in split or (stage in {'ab', 'cd'} and 'ab_cd_long_sleep' in schema),
+                f'{stage}: missing sleep-compliance rule')
+        weights[stage] = split
+    return weights
+
+
+def combined_stage_verdict(dimensions):
+    verdicts = {item['verdict'] for item in dimensions}
+    if 'failed' in verdicts:
+        return 'failed'
+1:"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+27:    """Match the same business node in the original and ablation spaces."""
+164:        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+286:            ordinary and attempt['delivery_id'] == delivery['delivery_id'] and bool(attempt.get('evidence')))
+293:    # False means this attempt cannot open the gate; None means evidence is missing.
+390:                            checks=checks, evidence=node['evidence']))
+440:        # A reused after action must have met the gates at its original submission.
+441:        origin = after['delivery_id']
+442:        if origin not in records:
+445:        original, original_scope = records[origin], scopes[origin]
+447:        start, end = (instant(original[k]) for k in ('window_opened_at', 'cutoff_at'))
+451:        reused = {ref['attempt_id']: ref for ref in original['stage_refs'] if ref['use'] == 'reused'}
+454:            candidates = [False if invalidated_before(before, submitted, external) else gate_predecessor(before, after, fields, original, original_scope,
+456:                if before['stage'] == stage and (before['delivery_id'] == origin or before['attempt_id'] in reused)]
+459:                    gate_predecessor(before, after, fields, original, original_scope, None, start, end, submitted) is not False
+463:                if (original['activity_coverage'] == 'complete' or (external is not None and external['business_actions_complete'])) and None not in candidates and not unassigned:
+466:    return ('unknown', 'insufficient order evidence') if uncertain else ('passed', 'all after actions met their gates')
+535:                    f'{key}: incorrect origin of {attempt_id}')
+550:                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+603:                               verdict=verdict, reason=reason, evidence=attempt['evidence']))
+621:                               verdict='unknown', reason='没有本任务的等待轨迹', evidence=[]))
+633:            evidence = [e for w in violations for e in w['evidence']]
+636:            verdict, reason, evidence = 'passed', '等待轨迹完整且未发现超限', trace['evidence']
+638:            verdict, reason, evidence = 'unknown', '等待覆盖或时长证据不足', trace['evidence']
+641:                           verdict=verdict, reason=reason, evidence=evidence))
+701:                if field not in {'reason', 'evidence'}:
+736:        require(interceptions['evidence'], 'Completion coverage needs supporting evidence')
+748:        require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+749:                'Completion interception needs runtime evidence')
+757:    first, new, ut, original, human = (recovery[k] for k in (
+758:        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+761:            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+762:                    'environment recovery needs runtime evidence')
+763:    if original['status'] != 'unknown':
+764:        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+767:    before, after = original['before_sha256'], original['after_sha256']
+768:    if original['status'] == 'preserved':
+770:    if original['status'] == 'changed' and before is not None and after is not None:
+778:          or original['status'] == 'changed' or human['status'] == 'occurred'):
+780:    elif (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+802:def verify_score(config, collected, score, *, external=None):
+859:        verify_score(config, collected, result, external=external)

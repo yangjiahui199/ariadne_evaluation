@@ -1,0 +1,322 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormatsModule from "ajv-formats";
+import YAML from "yaml";
+import { err, ok } from "./result.js";
+export const JSON_SCHEMA_DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
+export const SUPPORTED_JSON_SCHEMA_URIS = new Set([
+    JSON_SCHEMA_DRAFT_2020_12_URI,
+    `${JSON_SCHEMA_DRAFT_2020_12_URI}#`
+]);
+const SUPPORTED_JSON_SCHEMA_FORMATS = new Set([
+    "binary",
+    "byte",
+    "date",
+    "time",
+    "date-time",
+    "double",
+    "duration",
+    "float",
+    "uri",
+    "uri-reference",
+    "uri-template",
+    "url",
+    "email",
+    "hostname",
+    "ipv4",
+    "ipv6",
+    "iso-date-time",
+    "iso-time",
+    "regex",
+    "uuid",
+    "int32",
+    "int64",
+    "json-pointer",
+    "json-pointer-uri-fragment",
+    "password",
+    "relative-json-pointer"
+]);
+const JSON_SCHEMA_DATA_VALUE_KEYWORDS = new Set(["default", "const", "enum", "examples"]);
+const addJsonSchemaFormats = addFormatsModule;
+export function validateJsonSchemaObjectSchema(schema, target = "schema") {
+    if (!isRecord(schema)) {
+        return err({
+            code: "json_schema.object_expected",
+            message: `${target} must be a JSON Schema object`,
+            issues: [{ code: "json_schema.object_expected", message: "Expected an object", path: target }]
+        });
+    }
+    if (schema.type !== "object") {
+        return err({
+            code: "json_schema.root_not_object",
+            message: `${target} root schema must have type: "object"`,
+            issues: [
+                {
+                    code: "json_schema.root_not_object",
+                    message: 'Root schema must have type: "object"',
+                    path: `${target}.type`,
+                    details: { actual: schema.type }
+                }
+            ]
+        });
+    }
+    const asyncPath = findJsonSchemaKeywordPath(schema, "$async", (value) => value === true);
+    if (asyncPath !== undefined) {
+        return err({
+            code: "json_schema.async_schema_unsupported",
+            message: `${target} uses async schema validation, which is not supported for Node input/output schemas`,
+            issues: [
+                {
+                    code: "json_schema.async_schema_unsupported",
+                    message: "Async schema validation is not supported",
+                    path: joinIssuePath(target, asyncPath)
+                }
+            ]
+        });
+    }
+    const schemaUri = findJsonSchemaKeywordPath(schema, "$schema", () => true);
+    if (schemaUri !== undefined) {
+        const value = getByPointerPath(schema, schemaUri);
+        if (typeof value !== "string") {
+            return err({
+                code: "json_schema.invalid_schema_uri",
+                message: `${joinIssuePath(target, schemaUri)} must be a string`,
+                issues: [
+                    {
+                        code: "json_schema.invalid_schema_uri",
+                        message: "$schema must be a string",
+                        path: joinIssuePath(target, schemaUri),
+                        details: { actual: value }
+                    }
+                ]
+            });
+        }
+        if (!SUPPORTED_JSON_SCHEMA_URIS.has(value)) {
+            return err({
+                code: "json_schema.unsupported_draft",
+                message: "Only JSON Schema Draft 2020-12 is supported for Node input/output schemas",
+                issues: [
+                    {
+                        code: "json_schema.unsupported_draft",
+                        message: "Only JSON Schema Draft 2020-12 is supported",
+                        path: joinIssuePath(target, schemaUri),
+                        details: {
+                            actual: value,
+                            supported: [...SUPPORTED_JSON_SCHEMA_URIS]
+                        }
+                    }
+                ]
+            });
+        }
+    }
+    const unsupportedFormats = findUnsupportedFormatPaths(schema);
+    if (unsupportedFormats.length > 0) {
+        return err({
+            code: "json_schema.unsupported_format",
+            message: `${target} uses unsupported JSON Schema format values`,
+            issues: unsupportedFormats.map((item) => ({
+                code: "json_schema.unsupported_format",
+                message: `Unsupported JSON Schema format "${item.format}"`,
+                path: joinIssuePath(target, item.path),
+                details: {
+                    actual: item.format,
+                    supported: [...SUPPORTED_JSON_SCHEMA_FORMATS]
+                }
+            }))
+        });
+    }
+    const ajv = createAjv();
+    let valid;
+    try {
+        const validationResult = ajv.validateSchema(schema);
+        if (typeof validationResult !== "boolean") {
+            return err({
+                code: "json_schema.async_schema_unsupported",
+                message: `${target} uses async schema validation, which is not supported for Node input/output schemas`,
+                issues: [
+                    {
+                        code: "json_schema.async_schema_unsupported",
+                        message: "Async schema validation is not supported",
+                        path: target
+                    }
+                ]
+            });
+        }
+        valid = validationResult;
+    }
+    catch (cause) {
+        return err({
+            code: "json_schema.invalid",
+            message: `${target} is not a valid JSON Schema`,
+            issues: [
+                {
+                    code: "json_schema.invalid",
+                    message: cause instanceof Error ? cause.message : "JSON Schema validation failed",
+                    path: target
+                }
+            ]
+        });
+    }
+    if (!valid) {
+        return err({
+            code: "json_schema.invalid",
+            message: `${target} is not a valid JSON Schema`,
+            issues: toIssues(ajv.errors, target)
+        });
+    }
+    return ok(schema);
+}
+export function compileJsonSchemaValueValidator(schema) {
+    const schemaResult = validateJsonSchemaObjectSchema(schema);
+    if (!schemaResult.ok)
+        return schemaResult;
+    const ajv = createAjv();
+    let validateFn;
+    try {
+        validateFn = ajv.compile(schema);
+    }
+    catch (cause) {
+        return err({
+            code: "json_schema.compile_failed",
+            message: "Failed to compile JSON Schema",
+            issues: [
+                {
+                    code: "json_schema.compile_failed",
+                    message: cause instanceof Error ? cause.message : "JSON Schema compilation failed",
+                    path: "schema"
+                }
+            ]
+        });
+    }
+    if (isAsyncValidateFunction(validateFn)) {
+        return err({
+            code: "json_schema.async_schema_unsupported",
+            message: "Async schema validation is not supported for Node input/output schemas",
+            issues: [
+                {
+                    code: "json_schema.async_schema_unsupported",
+                    message: "Async schema validation is not supported",
+                    path: "schema.$async"
+                }
+            ]
+        });
+    }
+    const syncValidateFn = validateFn;
+    return ok({
+        schema,
+        validate(value) {
+            const valid = syncValidateFn(value);
+            if (valid)
+                return ok(undefined);
+            return err({
+                code: "json_schema.value_invalid",
+                message: "Value does not match JSON Schema",
+                issues: toIssues(syncValidateFn.errors, "value")
+            });
+        }
+    });
+}
+export function formatJsonSchema(schema, format = "json") {
+    if (format === "json") {
+        return JSON.stringify(schema, null, 2);
+    }
+    return YAML.stringify(schema);
+}
+function createAjv() {
+    const ajv = new Ajv2020({
+        allErrors: true,
+        strict: false,
+        validateSchema: true
+    });
+    addJsonSchemaFormats(ajv);
+    return ajv;
+}
+function toIssues(errors, target) {
+    if (!errors || errors.length === 0) {
+        return [{ code: "json_schema.invalid", message: "JSON Schema validation failed", path: target }];
+    }
+    return errors.map((error) => ({
+        code: `json_schema.${error.keyword}`,
+        message: error.message ?? "JSON Schema validation failed",
+        path: joinIssuePath(target, jsonPointerToPath(error.instancePath)),
+        details: {
+            schema_path: error.schemaPath,
+            params: error.params
+        }
+    }));
+}
+function isAsyncValidateFunction(validateFn) {
+    return "$async" in validateFn && validateFn.$async === true;
+}
+function findJsonSchemaKeywordPath(value, keyword, matches, path = [], seen = new WeakSet()) {
+    if (Array.isArray(value)) {
+        if (seen.has(value))
+            return undefined;
+        seen.add(value);
+        for (let index = 0; index < value.length; index += 1) {
+            const found = findJsonSchemaKeywordPath(value[index], keyword, matches, [...path, String(index)], seen);
+            if (found !== undefined)
+                return found;
+        }
+        return undefined;
+    }
+    if (!isRecord(value))
+        return undefined;
+    if (seen.has(value))
+        return undefined;
+    seen.add(value);
+    if (keyword in value && matches(value[keyword])) {
+        return [...path, keyword];
+    }
+    for (const [key, child] of Object.entries(value)) {
+        const found = findJsonSchemaKeywordPath(child, keyword, matches, [...path, key], seen);
+        if (found !== undefined)
+            return found;
+    }
+    return undefined;
+}
+function findUnsupportedFormatPaths(value, path = [], seen = new WeakSet()) {
+    if (Array.isArray(value)) {
+        if (seen.has(value))
+            return [];
+        seen.add(value);
+        return value.flatMap((item, index) => findUnsupportedFormatPaths(item, [...path, String(index)], seen));
+    }
+    if (!isRecord(value))
+        return [];
+    if (seen.has(value))
+        return [];
+    seen.add(value);
+    const issues = [];
+    if (typeof value.format === "string" && !SUPPORTED_JSON_SCHEMA_FORMATS.has(value.format)) {
+        issues.push({ path: [...path, "format"], format: value.format });
+    }
+    for (const [key, child] of Object.entries(value)) {
+        if (JSON_SCHEMA_DATA_VALUE_KEYWORDS.has(key))
+            continue;
+        issues.push(...findUnsupportedFormatPaths(child, [...path, key], seen));
+    }
+    return issues;
+}
+function getByPointerPath(value, path) {
+    let current = value;
+    for (const part of path) {
+        if (current === null || current === undefined || typeof current !== "object")
+            return undefined;
+        current = current[part];
+    }
+    return current;
+}
+function joinIssuePath(target, path) {
+    return [target, ...path].join(".");
+}
+function jsonPointerToPath(pointer) {
+    if (pointer.length === 0)
+        return [];
+    return pointer
+        .split("/")
+        .slice(1)
+        .map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"));
+}
+function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}

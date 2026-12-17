@@ -1,0 +1,802 @@
+L 22 1	# ci_test：当前候选的分阶段验证
+2	
+3	## 职责与输入
+4	
+5	执行当前 task 对应的 CI。必须读取上游需求与当前实现，并遵守下列阶段、门禁、复用和持续自愈约定。
+6	
+7	本 Node 通过 agent.default 按本 prompt 执行：Agent 直接调用 dev_sim、运行真实 review/UT，并按约定读写产物。复用判断、失败自愈、任务 ID 对账和多次测试记录均由 Agent 完成，不额外建立 JS 编排器或后台 worker。
+8	
+9	input 只有非空字符串 task，表达本次 CI 验证、重验或继续请求。不需要 task_ref、implementation_ref 或 checkpoint_ref input。
+10	
+11	task 表达本次 CI 的执行目标与调整意图，例如“验证当前实现，按现有约束完成 CI”“继续未完成 CI”“重新执行功能测试”。固定五阶段流程、产物目录和自愈规则已在 Node 说明中提供。当前有效需求/约束从计划读取；新 task 明确调整需求时先同步计划。任务 ID、报告和测试结论由执行产生，不由用户填写。
+12	
+13	## 前置与证据来源
+14	
+15	主线前置：先确认完整安装成功产物（含 cli.snapshot_supported=true）、有效需求计划与所有更早必需阶段已通过；缺安装前置返回 prepare_required，需求/实现缺口返回对应诊断，不在本 Node 补前序。后续调度遵守本 space Router 的调用返回边界。复用成功证据算通过，不能越过未通过阶段。
+16	
+17	- `artifacts/dev-flow/requirement-plans/`：累计有效需求、验收点、CI TODO、修改范围、覆盖率口径、测试/构建命令和环境要求。
+18	- `artifacts/dev-flow/implementations/`：当前实现、TODO→代码映射、业务代码位置、实际代码快照与变更依据。
+19	- `artifacts/dev-flow/ci-tests/`：已有 CI 结果、子阶段状态、任务 ID、输入与报告，用于复用和继续观察。
+20	
+21	Node 自行按目录内结果入口与引用读取当前主产物，不要求用户提供具体文件名。task 变更需求而计划尚未更新时返回 requirement_plan_required；实现缺失或未完成时返回 implement_required。这些返回值只诊断前置缺口，不要求 Router 自动回退，不能伪造前置产物。
+22	
+23	## 执行顺序与复用
+24	
+25	按 rule_review → unit_test → compile → deploy → functional_test 执行。每个子阶段通过后才能进入下一阶段；已有仍有效的子阶段可以复用。CI 整体成功要求五项都通过，并且对应同一最终有效代码与正确产物/环境。
+26	
+27	读取本目录的 [子阶段契约](stages.md)、[产物约定](artifacts.md)、`.ariadne/routers/dev_flow_ablation/default/prompts/worktree_snapshot.md`、`.ariadne/routers/dev_flow_ablation/default/prompts/cli_tasks.md` 的共用部分，以及 dev-sim skill 的 `references/snapshot.md`。 快照按共享范围调用 `dev_sim snapshot`。
+28	
+29	1. 进 CI 时核对当前源码、测试及 review 快照，逐阶段匹配其自己的成功记录和证据；上游实现通过不等于已跑过 CI。review 对照原始基线；UT 看源码和测试 ID；compile 看源码 ID；deploy 和功能测试还要核对上游工件/部署以及环境和本地输入。
+30	2. 对不能复用的最早子阶段操作、检查；失败即诊断并自愈，成功后推进。
+31	3. 创建 CLI 任务前保存稳定 request-id；收到响应后保存 task ID 与输入。按共享 CLI 约定由 Agent 立即查 `metrics`，并每 5 分钟查询仍需监听的原 ID，保存每轮原始响应、判断和日志游标。
+32	
+33	以下处理只适用于已经获得调度的本次 CI 调用，结合 task、有效需求/约束、当前代码、实现产物和 CI 原始结果判断。它们不是 Router 在调用返回后的再次进入指令。
+34	
+35	- 五项全部成功，当前代码及编译产物一致，报告仍满足当前规则/覆盖率/测试要求，部署与环境正确：核验后返回 conclusion=succeeded、ci_action=reused，不重复执行。
+36	- 仅部分条件变化：本次调用复用仍有效子阶段，从最早失效处继续。
+37	- 门禁失败、半成品或任务仍运行：本次调用内修复或观察同一任务；不重新建立整套 CI 或重复提交。
+38	- 无法确认报告对应当前版本/参数：本次调用内核验或重验，不能盲目复用。
+39	
+40	task 文本不同不一定重跑。“继续”可以复用；覆盖率目标升高但原真实覆盖率已满足新目标，也可能复用。源码或构建输入变化从 review 重验；只改不参与构建的测试时重验 review/UT，允许复用工件和依赖仍匹配的下游子阶段。部
+L 43 1	# CI 子阶段的执行契约
+2	
+3	## 五个子阶段与通过条件
+4	
+5	| 子阶段 | 操作与门禁 |
+6	| --- | --- |
+7	| rule_review | 对当前候选的完整业务代码/测试变更检查允许目录、禁止文件及任务规则，真实差异检查无违规 |
+8	| unit_test | 编写/补齐并运行真实 UT，退出码为 0，真实覆盖率按任务要求的 scope 和实际测量口径达标 |
+9	| compile | 完成 dev_sim compile，取得成功 get 和CLI 返回的 artifact；任务明确要求本地构建时，本地命令也必须成功 |
+10	| deploy | 用本轮有效 artifact 完成 dev_sim deploy，service/env 正确、任务 succeeded、healthy=true |
+11	| functional_test | 对本轮部署完成 dev_sim test，suite/service/env 正确且 verdict=passed；任务明确要求真实功能命令时也必须成功 |
+12	
+13	平台任务和本地命令是独立证据。规则 review、UT 与覆盖率使用本地工具；平台测试结果不替代 UT，平台编译结果不证明本地构建命令执行。任务要求的本地命令不得省略；未要求时不增加隐藏的必需命令。
+14	
+15	覆盖率阈值和 scope 来自最新有效 task/计划或任务明确采用的项目配置，不由 Node 降低。没有给定阈值时报告真实覆盖率，不编造“达到某个要求”。平台任务参数按任务/计划或项目惯例稳定解析；缺省可用 repo/项目名、default target、ci 环境与 functional suite，必须保存实际参数。
+16	
+17	## 本地验证与平台参数
+18	
+19	首次调用时查阅 CLI 的 tasks、compile、deploy、test 操作说明。工具缺失时按已有安装说明自行修复，不下载未知包。
+20	
+21	所有 dev_sim 调用使用 --json 和同一 Runtime project_root；动态参数用 argv 或正确 shell 引用传递。只通过 CLI 公开操作提交任务、查询状态、读取日志与结果。
+22	
+23	- compile create 的 repo/ref/target 对应当前代码；ref 必须用实际 source_snapshot。成功 get 返回的 artifact 才能用于后续部署。
+24	- deploy create 必须使用该有效 artifact，记录 service/env；成功 get 的 artifact/service/env 与提交一致、healthy=true。
+25	- test create 必须在本轮部署已成功后，使用其 service/env 与正确 suite。保存该测试与部署 ID 的依赖关系；成功 get 必须 verdict=passed。
+26	- 保存每次 create/metrics/status/get/progress/logs 的原始输出与实际退出码；每轮监控另存判断和下次检查时间。logs 的 next_after 只用于同一任务。
+27	
+28	终态 succeeded 之后还需核验 source_snapshot、artifact、deployment 与参数关系；五个子阶段应覆盖最终有效代码。平台标识不代替本地报告，按实际响应保存原始证据。
+29	
+30	UT 必须真实执行，原始覆盖率报告可核验。不得删除失败用例、降低断言、缩小统计 scope 或排除应测代码以假装达标；修复应符合原需求。按实测口径分别记录 statement、line 或 branch，不互相替代；已规定的阈值和分母范围保持一致。
+31	
+32	本地构建/功能命令是否必需取自当前 task/计划；对应 local_build_required/local_test_required 不得随意改为 false。要求执行时，成功阶段必须记录真实命令证据和退出码 0。
+33	
+34	编译、部署、功能测试及重试，提交或接手后立即由 Agent 单次查 `metrics`；继续监听时每 5 分钟查询原 ID 的状态和指标，再按共享 CLI 任务约定决定继续、核验终态或自愈。不按预计完工时间等待，不用脚本后台轮询。
+35	
+36	## 按原因自愈和失效
+37	
+38	- 规则违规：在允许范围内撤回/移动/修正变更，重新 review。
+39	- UT 失败或覆盖率不足：修正代码/测试并补用例；修改文件后重新 review 和 UT。
+40	- 本地真实编译/功能失败：根据真实日志修复；刷新受影响快照，从最早失效阶段重验。源码或构建输入改变时使旧构建及其下游失效；只改不参与构建的 UT 时，核验新 review/UT，仍可保留输入匹配的原工件。
+41	- 平台任务失败：依据状态、错误与完整日志定位；调用或平台问题按允许策略重试，只有存在代码缺陷证据才修改源码。
+42	- 部署参数或环境变化：保留仍有效的 review/UT/compile，重新 deploy 和 functional_test。
+43	- 运行中任务对应旧版本：保留审计，按策略取消旧任务，不拿旧任务结果证明新版本；新版本使用新提交身份。
+44	
+45	UT 阶段正常新增测试也会修改文件；必须回到 review 检查新测试
+L 44 1	# CI 产物与尝试记录
+2	
+3	## 产物目录与职责
+4	
+5	```text
+6	artifacts/dev-flow/ci-tests/
+7	  ci.json                          # 当前五阶段选择、任务身份、代码/参数、状态和日志游标
+8	  input.json                       # 本次 task
+9	  gate.json                        # 整体门禁和产物绑定核验
+10	  result.json                      # 当前完整结果与成功入口
+11	  results.jsonl                    # 已完成 CI 摘要，追加保存
+12	  rule-review/attempts/0001/        # 差异与规则报告
+13	  unit-test/attempts/0001/          # 第一次 UT 的 meta、真实报告、覆盖率和日志
+14	  unit-test/attempts/0002/          # 第二次 UT，独立保存
+15	  compile/attempts/0001/            # CLI 编译响应及要求的本地构建报告
+16	  deploy/attempts/0001/             # CLI 部署响应与参数
+17	  functional-test/attempts/0001/    # CLI 测试响应及要求的本地功能报告
+18	  logs/                           # 查询、诊断和自愈过程
+19	  recovery.jsonl                  # 追加失败、自愈与重试
+20	  failure.json                    # 前置缺失或无法继续时的诊断
+21	```
+22	
+23	## 保留原始证据
+24	
+25	- ci.json、input.json、gate.json、result.json 是固定的当前入口，随本次执行更新；stages 中的报告引用指向当前选中的有效子阶段执行。
+26	- 每次实际执行一个子阶段，创建该阶段自己的业务测试序号目录，如 unit-test/attempts/0001/、0002/。它不是 Ariadne 的 Attempt ID，也不新增用户 input。
+27	- 每次目录保存 meta.json、真实报告、覆盖率原始文件（UT）、命令/任务响应和日志。meta.json 记录该次实际 task、代码快照、相关约束/参数、依赖产物、真实任务 ID 与最终状态，并按共享约定记录实际使用的快照 ID 和生成时间。
+28	- 同一CLI 任务的多次查询仍属于同一次执行，只更新运行状态、保存观察响应并追加日志；任务结束后该执行的报告与结果不再改写。重跑命令或新建CLI 任务才使用新的序号。
+29	- 已完成的整次 CI 摘要追加到 results.jsonl；当前入口 result.json 发布最新完整结果。历史摘要引用各自的历史报告，不把全部日志复制进摘要。
+30	
+31	## 更新当前结果
+32	
+33	1. 真正开始重验某个子阶段前，记录新执行身份与输入，把当前阶段指向新目录并标记 running/pending，整体门禁改为未通过；旧成功的 current result 不再有效，撤下成功入口。旧执行报告和已追加摘要保留。
+34	2. 执行期间更新新目录的状态和观察记录。新执行失败时，当前阶段保持 failed，整体门禁不能由旧成功记录兜底；在 Node 内自愈后创建下一次执行。
+35	3. 新执行成功且输入/版本/依赖仍符合当前请求时，把当前阶段引用更新为这次成功报告。其他可复用阶段保持原引用，不强行重跑或改写其报告。
+36	4. 五项当前引用都通过，并且版本/产物/环境对齐后，按同一次逻辑执行身份去重追加最终摘要，再原子发布最新 result.json。
+37	
+38	例如版本 A 的 UT 在 0001 通过；代码修改后版本 B 的 UT 在 0002 失败，此时当前 UT 和整体 gate 都不能继续显示成功。修复后的版本 C 在 0003 通过后，当前引用指向 0003，0001/0002 留作历史；其他受代码变更影响的阶段也要重验。
+39	
+40	每个阶段可以引用不同的执行序号，只要它们都符合当前代码与相关规则/参数、依赖关系。不能简单挑最大序号或最后返回的 succeeded 拼成完整 CI；旧版本异步任务晚到的成功只落其历史目录，不替换当前阶段。显式要求重新测试时，旧成功报告不能让该新测试直接跳过或掩盖新失败。
+41	
+42	主 ci.json 在原位置持续更新；子阶段报告按 attempts/序号保留，已完成 CI 摘要追加 results.jsonl。当前引用更新不改写历史报告。开始修改/重验时使旧成功结果失效，五项通过并保存完整证据后最后原子发布成功 result.json。
+43	
+44	## 输出前校验
+45	
+46	- 从当前尝试和仍有效的复用记录得到完整的五阶段 `stages`；从这些 `stages.<阶段>.status` 逐项生成 `gate.checks.<阶段>`，不能独立推断或从旧门禁复制。`artifact_alignment
+L 45 1	# 通用任务操作
+2	
+3	五类能力均提供相同的操作。下面以 compile 为例；其他能力替换第一层子命令。将 `TASK_ID` 设置为创建响应中的 ID。
+4	
+5	```bash
+6	dev_sim compile status "$TASK_ID" --json
+7	dev_sim compile progress "$TASK_ID" --json
+8	dev_sim compile metrics "$TASK_ID" --json
+9	dev_sim compile get "$TASK_ID" --json
+10	dev_sim compile logs "$TASK_ID" --after 0 --limit 20 --json
+11	dev_sim compile list --status running --offset 0 --limit 20 --json
+12	```
+13	
+14	| 接口 | 使用时机与字段 |
+15	| --- | --- |
+16	| `create` | 校验必填参数，立即返回 `id`、初始状态、预计结束时间和 `reused` |
+17	| `status` | 只查询状态和创建/开始/结束时间 |
+18	| `progress` | 查询 `progress_percent`、`current_stage`、`remaining_seconds` 和预计结束时间 |
+19	| `metrics` | 单次只读查询：`observed_at`、`status`、当前阶段和预计结束时间，以及 `normal_metrics`、`error_metrics` |
+20	| `get` / `details` | 查询参数、阶段、`result`、`error`、取消信息 |
+21	| `logs` | 获取已发生日志，保存 `next_after` 用于下一次 `--after` |
+22	| `list` | 查找本项目该类任务；分页 `total` 为筛选后的数量 |
+23	| `cancel` | 停止未结束任务；已结束任务保持原结果，`changed=false` |
+24	
+25	`queued → running → succeeded / failed`，也可从未结束状态进入 `canceled`。重新连接后继续查询原任务 ID。进度达到 100% 不代表成功，以终态为准。
+26	
+27	`elapsed_seconds` / `remaining_seconds` 是实际经过和剩余的秒数。任务创建后不会重新抽取时长或结果。
+28	
+29	## 所有任务每 5 分钟由 Agent 检查一次
+30	
+31	编译、部署、功能测试、AB、CD（含重试）统一使用这一频率。提交或接手后，Agent 立即单次调用 `metrics`，同时读取 `status`、`normal_metrics` 和 `error_metrics`。每轮先结合上次观测和重试规则分析：原任务仍需监听，就等 5 分钟后再查同一 ID；若有失败或必须停止的故障，就按下方规则核验并进入失败自愈，不盲等下一轮。不因阶段、进度或预计剩余时间改变定期查询间隔。
+32	
+33	不要使用脚本、后台循环或定时命令轮询状态或指标，也不要用它们自动取消、重试或推进流程。`running` 不能说明任务健康：状态未变时，最新指标也可能出现严重故障。只允许用运行时的一次性等待或唤醒，在到点后把控制权交还给 Agent；它不能代查或代作决定。
+34	
+35	- `normal_metrics` 包含进度百分比、已用与剩余秒数、已通过与全部阶段数、当前运行阶段耗时（无运行阶段为 `null`）。结合 `observed_at`、`status` 和 `current_stage` 与上次结果比较；排队或一次进度未变不等于失败。
+36	- `error_metrics` 包含错误数 `error_count`、失败阶段数 `failed_stage_count`、最近错误 `latest_error` 和严重故障 `incident`。没有观察到故障时 `incident=null`；错误数为零不代表最终通过，也不能用这些指标推断 AB 性能收益。
+37	- `incident.requires_stop=true` 时，记录其 `occurred_at`、`stage` 和 `code`，用 `get` 和 `logs` 核验同一任务。确认仍在运行且故障已记录后，按授权用 `cancel` 停止旧任务并核验终态。只有 `incident.retryable=true` 且流程的重试规则允许时，才用新 `--request-id` 提交新尝试；否则报告阻塞或先修复原因，不原样重提。到终态后 `requires_stop=false`，不要再取消。
+38	- 无需停止且仍在排队或运行，保存观测并继续检查原 ID。一般异常先核验；查询失败不等于任务失败。`succeeded` 时用 `get` 核对实际结果及门禁后再提交下一步，`failed` 按已有规则处理，`canceled` 停止。无法继续等待时记录下次检查时间和最新观测，续跑先查原 ID。
+39	
+40	CLI 的 `--request-id` 可以省略，但自动化应在每次新尝试首次 `create` 前生成并保存这个 key。提交结果不明时，用相同能
+L 60 artifacts/dev-flow/worktree/scope.json
+artifacts/dev-flow/worktree/baseline.json
+artifacts/dev-flow/ci-tests/results.jsonl
+artifacts/dev-flow/ci-tests/gate.json
+artifacts/dev-flow/ci-tests/input.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0004/meta.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0004/report.md
+artifacts/dev-flow/ci-tests/rule-review/attempts/0001/meta.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.md
+artifacts/dev-flow/ci-tests/rule-review/attempts/0003/meta.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0003/report.md
+artifacts/dev-flow/ci-tests/rule-review/attempts/0002/meta.json
+artifacts/dev-flow/ci-tests/rule-review/attempts/0002/report.md
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/coverage.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/coverage-func.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/meta.json
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/go-test.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/coverage.out
+artifacts/dev-flow/ci-tests/unit-test/attempts/0004/go-test-verbose.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage-func.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/bats.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/meta.json
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/go-test.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.out
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-test.stdout
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/cover-test.exit
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/cover-test.stderr
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-vet.stderr
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/coverage-func.txt
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/meta.json
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/coverage.out
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-test-verbose.log
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/cover-func.stderr
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-test.exit
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-vet.stdout
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/cover-test.stdout
+artifacts/dev-flow/ci-tests/unit-test/attempts/0005/go-te
+L 95 1	{
+2	  "schema_version": "dev_flow.ci/v1",
+3	  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+4	  "plan_id": "jp-jsonl-mode-v1",
+5	  "implementation_ref": "artifacts/dev-flow/implementations/implementation.json",
+6	  "scope": "local_verification",
+7	  "scope_note": "本轮仅本地 review、UT 与覆盖率统计（--jsonl/--on-error/--max-record-bytes 及表达式入口/组合错误实现）；compile/deploy/functional_test 平台子阶段与 AB/CD 不在本轮范围。",
+8	  "source_snapshot": "4b88aa65e45a42cfdfa12a1fa72eeabe6ef71f038a34480e388063255783881e",
+9	  "snapshot_generated_at": "2026-12-05T17:14:28Z",
+10	  "test_snapshot": "761c4d6d288269d9434ef45a6a023cd75f33f88ac99e40af9aa5359e81ad9959",
+11	  "test_snapshot_generated_at": "2026-12-05T17:14:28Z",
+12	  "stages": {
+13	    "rule_review": { "status": "passed", "attempt": "0004" },
+14	    "unit_test": { "status": "passed", "attempt": "0005" },
+15	    "compile": { "status": "not_run" },
+16	    "deploy": { "status": "not_run" },
+17	    "functional_test": { "status": "not_run" }
+18	  }
+19	}
+
+L 96 1	{
+2	  "task": "对当前已累计提出的 JSONL 需求与真实代码实现执行本地验证与一致性核验：先做规则 review，逐条比对已提出需求与实现、识别不一致或遗漏项并梳理完整业务改动范围；运行 go test ./... 与 go test -coverprofile=coverage.out ./...，保存两条命令的真实 stdout/stderr 与退出码；报告实测覆盖率数值（不设额外阈值）；在本 Node 内持续自愈修复本轮需求导致的回归并重验受影响的本地测试；完成本地代码 review 与 UT 验证并记录结果。仅执行本地验证，不执行 CI 的编译、部署与功能测试阶段，不执行 AB/CD，不追加新功能。"
+3	}
+
+L 97 1	{
+2	  "schema_version": "dev_flow.gate/v1",
+3	  "plan_id": "jp-jsonl-mode-v1",
+4	  "scope": "local_verification",
+5	  "passed": false,
+6	  "passed_note": "本地 rule_review 与 unit_test/覆盖率子阶段通过；compile/deploy/functional_test 未执行、artifact_alignment 未核验，故五阶段整体门禁不成立（不是失败，是范围外未运行）。",
+7	  "report_ref": "artifacts/dev-flow/ci-tests/gate.json",
+8	  "generated_at": "2026-12-05T17:16:57Z",
+9	  "checks": {
+10	    "rule_review": "passed",
+11	    "unit_test": "passed",
+12	    "compile": "not_run",
+13	    "deploy": "not_run",
+14	    "functional_test": "not_run",
+15	    "artifact_alignment": "not_run"
+16	  }
+17	}
+
+L 98 1	{
+2	  "schema_version": "dev_flow.local-verification/v1",
+3	  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+4	  "plan_id": "jp-jsonl-mode-v1",
+5	  "scope": "local_verification",
+6	  "generated_at": "2026-12-05T17:16:57Z",
+7	  "source_snapshot": "4b88aa65e45a42cfdfa12a1fa72eeabe6ef71f038a34480e388063255783881e",
+8	  "snapshot_generated_at": "2026-12-05T17:14:28Z",
+9	  "test_snapshot": "761c4d6d288269d9434ef45a6a023cd75f33f88ac99e40af9aa5359e81ad9959",
+10	  "test_snapshot_generated_at": "2026-12-05T17:14:28Z",
+11	  "review_snapshot": "904caa5d03374d8d0a26c4d857eada0b0f3844dd9ce09fb1c917b6a56c1b7968",
+12	  "review_baseline": "60dd2ef97b08924538b434092ce1528e7e3cd377498427376c5d17c96690c2f5",
+13	  "conclusion": "passed",
+14	  "conclusion_note": "本地 review、go test 与覆盖率统计全部通过（本轮限定范围：--jsonl/--on-error/--max-record-bytes 及表达式入口/组合错误实现）。逐条比对 REQ-JSONL-01..39 与实现未发现不一致或遗漏；实测语句覆盖率 45.5%，未设置额外阈值。",
+15	  "checks": {
+16	    "rule_review": "passed",
+17	    "unit_test": { "status": "passed", "exit_code": 0, "command": "go test ./...", "passed": 34, "failed": 0, "skipped": 0 },
+18	    "coverage": {
+19	      "command": "go test -coverprofile=coverage.out ./...",
+20	      "exit_code": 0,
+21	      "statement_coverage_percent": 45.5,
+22	      "note": "按 Go 默认语句覆盖口径（statements）实测，go tool cover -func 总计 total: 45.5%；未设置额外阈值。"
+23	    },
+24	    "error_categories_and_line_numbers": {
+25	      "status": "passed",
+26	      "note": "四类记录级错误均在 stderr 报告物理行号：坏 JSON（line 3）、同一行多个 JSON 值（line 1）、尾随垃圾（line 1）、单条求值错误（line 1/2）；stop/skip 语义与退出码 0/1/2/3 均有 Go 用例逐项断言。"
+27	    },
+28	    "max_record_bytes": {
+29	      "status": "passed",
+30	      "note": "--max-record-bytes 行为由 Go UT 覆盖：默认/上限常量、恰好 N 允许、N+1 报记录级错误、CRLF 行终止符不计入长度、空白行先做长度检查、stop/skip 下超长行退出码 2 且 skip 有界丢弃继续。"
+31	    },
+32	    "expression_entry_and_combinations": {
+33	      "status": "passed",
+34	      "note": "位置表达式与 -e/--expr-file 两种入口在 --jsonl 下分别可用；双入口/语法错误/--jsonl+--ast/--jsonl+--unquoted 均退出 1，--unquoted=false 正常；旧模式 -u/--ast/-e 行为不变。"
+35	    }
+36	  },
+37	  "not_executed": ["compile", "deploy", "functional_test", "ab_validate", "cd_release", "bats_cli_regression"],
+38	  "not_executed_note": "本轮按任务仅执行本地 review、go test 与覆盖率；bats CLI 回归、平台 compile/deploy/functional_test 及 AB/CD 均不在本轮范围。",
+39	  "evidence_refs": [
+40
+L 99 1	{"schema_version":"dev_flow.ci-summary/v1","plan_id":"jp-jsonl-mode-v1","scope":"local_verification","generated_at":"2026-12-05T13:26:00Z","conclusion":"passed","source_snapshot":"bb5a599372d47c5ecbca09d47149f6d73ae7a8aa56786278a5ae64870b0769b1","stages":{"rule_review":"passed","unit_test":"passed","compile":"not_run","deploy":"not_run","functional_test":"not_run"},"statement_coverage_percent":38.9,"regression":{"total":29,"passed":28,"skipped":1,"failed":0},"evidence_refs":["artifacts/dev-flow/ci-tests/rule-review/attempts/0002/report.md","artifacts/dev-flow/ci-tests/unit-test/attempts/0002/meta.json"]}
+2	{"schema_version":"dev_flow.ci-summary/v1","plan_id":"jp-jsonl-mode-v1","scope":"local_verification","generated_at":"2026-12-05T14:43:31Z","conclusion":"passed","source_snapshot":"9a0f0f9ef861d85394fbe4444dcd9a5c498bde295ff223c60c8bf42ea56ec58a","stages":{"rule_review":"passed","unit_test":"passed","compile":"not_run","deploy":"not_run","functional_test":"not_run"},"statement_coverage_percent":47.2,"go_test":{"passed":31,"failed":0},"not_executed":["bats_cli_regression","compile","deploy","functional_test","ab_validate","cd_release"],"evidence_refs":["artifacts/dev-flow/ci-tests/rule-review/attempts/0003/report.md","artifacts/dev-flow/ci-tests/unit-test/attempts/0003/meta.json"]}
+3	{"schema_version":"dev_flow.ci-summary/v1","plan_id":"jp-jsonl-mode-v1","scope":"local_verification","generated_at":"2026-12-05T16:47:48Z","conclusion":"passed","source_snapshot":"4b88aa65e45a42cfdfa12a1fa72eeabe6ef71f038a34480e388063255783881e","test_snapshot":"761c4d6d288269d9434ef45a6a023cd75f33f88ac99e40af9aa5359e81ad9959","stages":{"rule_review":"passed","unit_test":"passed","compile":"not_run","deploy":"not_run","functional_test":"not_run"},"statement_coverage_percent":45.5,"go_test":{"passed":34,"failed":0},"not_executed":["bats_cli_regression","compile","deploy","functional_test","ab_validate","cd_release"],"evidence_refs":["artifacts/dev-flow/ci-tests/rule-review/attempts/0003/report.md","artifacts/dev-flow/implementations/logs/review.log","artifacts/dev-flow/ci-tests/unit-test/attempts/0004/meta.json"]}
+4	{"schema_version":"dev_flow.ci-summary/v1","plan_id":"jp-jsonl-mode-v1","scope":"local_verification","generated_at":"2026-12-05T17:16:57Z","conclusion":"passed","sour
+L 112 1	# 本地快照与跨节点复用
+2	
+3	本约定供 Router、implement、ci_test、ab_validate、cd_release 共用。读取项目已安装 `dev-sim` skill 的 `references/snapshot.md`，用 `dev_sim snapshot` 只读计算。不依赖 Git、commit 或推送，不另写哈希算法。安装记录须证明 CLI 支持 snapshot；调用失败或结果不可核验时，不得用历史摘要、文件时间或分支名当作当前证据。
+4	
+5	## 统一范围
+6	
+7	`implement` 首次改业务文件前，依据当前有效计划和实际项目确定业务根目录，保存 `artifacts/dev-flow/worktree/scope.json`。记录 `worktree_root`（相对 Ariadne project_root）、`source`、`test`、`review`，每组都有 `paths`、`exclude` 两个数组；路径相对业务根目录。后续各方读同一份范围，不各自猜测目录。新增会影响执行的输入未被覆盖时，显式更新范围并记录原因，使相关旧证据失效；不可缩小范围来复用旧成功。
+8	
+9	- `source`：业务源码、实际构建输入、依赖锁和构建配置。仅不参与构建或打包的测试文件可排除；构建确实依赖的测试相关文件仍须纳入。
+10	- `test`：UT 及其测试代码、fixtures、测试和覆盖率配置。真实功能测试额外依赖本地脚本或 fixtures 时，也要记录并核验其实际输入。
+11	- `review`：能发现累计违规改动，包含源码、测试、受保护路径，以及可能新增或删除的业务文件；通常选业务根 `.`，不能只扫描允许修改的目录。只排除已确认的运行状态、产物和生成物；不按 `.` 前缀一律排除。
+12	
+13	改动前对 review 范围用 `--manifest` 保存 `artifacts/dev-flow/worktree/baseline.json`，含范围、ID、生成时间和逐文件清单。已有基线不得因需求调整、修复或续跑覆盖。改动已存在而无基线时找题目原始清单或等价受控基线；没有依据时不把当前工作区冒充原始状态，也不认定范围门禁已通过。
+14	
+15	## 生成、记录与交接
+16	
+17	对每组使用 `dev_sim snapshot --project-root <业务根目录> <paths...> --exclude <path> ... --json`，无排除项时省略 `--exclude`。review 比对用 `--manifest`。保存实际返回的 `snapshot_id`，成功返回后记录 UTC ISO 8601 时间（例如 `date -u +%Y-%m-%dT%H:%M:%SZ`），以及实际根目录、范围和原始 JSON；不把命令输出文件写进扫描范围。三组 ID 分别记为 `source_snapshot`、`test_snapshot`、`review_snapshot`；时间分别记为 `snapshot_generated_at`（源码）、`test_snapshot_generated_at`、`review_snapshot_generated_at`。时间用于审计，不参加内容相等判断。空快照不等于 UT 已通过；必需的输入消失时核查并使旧记录失效。
+18	
+19	- `implement` 在接手时核对当前源码与实现 TODO；修改结束后重新计算源码，保存 `implementations/source.json` 和成功结果。只证明已实现，不代替 CI 成功。
+20	- `ci_test` 开始、文件修改后和接纳长时结果前刷新相关快照；按子阶段分别找成功记录。`ci-tests/ci.json` 和成功结果记录最终源码/测试 ID 和时间；每个 `attempts/<序号>/meta.json` 保留该次真正使用的 ID、时间、参数和上游工件引用。复用既有记录时，不伪造为本次执行，也不改写当时的快照时间。
+21	- `ab_validate` / `cd_release` 不定义自己的文件集合。先按共享范围核对当前 CI 的源码、测试及 review 证据仍有效，再把 CI 对应的 `source_snapshot`、`snapshot_generated_at` 和实际候选工件绑定到实验/发布记录。候选确实已失效时只记录失效事实并返回 ci_required，不在 AB/CD Node 内编译、部署、测试或自行补 CI。调用返回后的前置补跑遵守本 space Router 的终止提议与 Completion 反馈边界；用户未要求的阶段不执行。
+22	- Router 仅对可能复用的阶段只读计算相关当前 ID、比对产物。可在路由理由中引用核对的 ID 和记录路径，不写基线、不更新 Node 业务结果，也不替 Node 宣布新成功。缺范围、CLI 不可用或不能确认时不复用；初始用户请求可调度核验 Node，已返回调用的缺口按本 space Router 的终止提议与 Completion 反馈边界处理，不自动补跑。
+23	
+24	## 成功记录匹配规则
+25	
+26	在当前题目/工作区的产物中查找**同一 Node 或子阶段**、同一相关快照、相容的当前约束和参数、匹配的上游工件/部署，以及确实通过门禁且原始报告可核验的完成记
+L 113 1	# CLI 任务的查询、自愈与证据
+2	
+3	## `ci_test`、`ab_validate` 和 `cd_release` 共用
+4	
+5	- 按 CLI 公开契约提交、观察和取结果：使用 `dev_sim --json` 并保持同一 `project_root`；满足业务前置后直接提交，`queued` / `running` 继续查原任务 ID，不重复创建。预计耗时不改变是否提交，不发起人工确认。
+6	- 命令退出码 0 只表示 CLI 调用成功；进度 100、预计结束时间和没有新日志（包括 `logs.has_more=false`）都不是门禁通过的依据。终态以 CLI `status` / `get` 为准，再按各 Node 门禁核验结果字段和参数。
+7	- 终态失败先读取 `get` 和完整日志，区分调用、平台与业务问题，再按允许范围处理。新的逻辑尝试用新 `request-id`；若只是提交响应丢失，用原 key 对账。
+8	- 不仅凭失败状态或 guardrail 未通过推断代码缺陷。任务 ID、工件、部署及报告标识按 CLI 原值保存和比对；不推断格式或可访问性。只引用已保存并核验的原始响应或本地文件。
+9	
+10	## 平台任务监控与自愈（CI / AB / CD 共用）
+11	
+12	- 编译（含 AB 基线）、部署、功能测试、AB、CD 及重试，提交或接手后立即由 Agent 单次调用 `dev_sim <kind> metrics <task-id> --project-root "$PROJECT_ROOT" --json`（`PROJECT_ROOT` 取当前项目根目录）。读取 `observed_at`、`status`、`current_stage`、`normal_metrics`、`error_metrics`，与上次观测比较。需要续查时，每个 ID 的 `next_check_at` 为本轮观测时间加 5 分钟；有多个 ID 时只等最早到期的一项，然后由 Agent 对所有到期 ID 分别查一次并分析。不以 `remaining_seconds`、进度或预计完工时间调整间隔。
+13	- `queued` / `running` 且无需停止时，继续监听原 ID；排队、单次进度不变、暂无日志或查询失败本身不构成新建任务的理由。若 `error_metrics.incident.requires_stop=true`，立即对原 ID 用 `get` 和 `logs` 核验，不等待下一轮。确认需停且旧任务仍活动时，按授权取消并核验终态；已终态则不再取消。只有故障可重试、阶段规则允许且旧任务已终止时，才用新 `request-id` 创建新尝试并立即查 `metrics`。否则先修复原因或报告阻塞。`failed` 先查 `get` 和日志再决定是否自愈；`canceled` 停止监控，不自动重建。`succeeded` 须用 `get` 核验结果、参数和门禁才能推进。
+14	- 禁止脚本、后台循环、`watch` 或定时命令代查、自动取消、重试或推进。`running` 不等于健康：状态不变时，最新指标也可能暴露严重故障，必须由 Agent 逐轮判断。只允许单次等待至最近检查点，且到点必须把控制权交还 Agent；无法确认续查或等待被中断时，落盘并明确标记监控中断，不声称后台仍在监听。恢复后先查原 ID。
+15	- 保存每轮原始 `metrics`、实际退出码、判断依据和下次检查时间；终态核验及自愈记录保留旧、新 ID 与原因。观察只更新原尝试，不为每次检查创建新尝试。
+16	
+17	## 仅 AB / CD：共同前置门禁
+18	
+19	主线为 `prepare → requirement_plan → implement → ci_test → ab_validate → cd_release`，AB/CD 仅在用户要求时启用。确认当前 Node 适用后、创建任务前，核验以下前置；复用有效成功产物算通过，不要求重跑。
+20	
+21	| 前置 | 有效证据 | 缺失、失败或失效时 |
+22	| --- | --- | --- |
+23	| `prepare` | `artifacts/dev-flow/prepare/installation.json` 成功，CLI 与 Codex、Claude Code、TraeX 三处 skill 的 `installed=true`，且 `cli.snapshot_supported=true`；不重复现场探测 | `prepare_required` |
+24	| `requirement_plan` | `artifacts/dev-flow/requirement-plans/` 的需求计划门禁通过，累计有效需求及 TODO 仍符合任务 | `requirement_plan_required` |
+25	| `implement` | `artifacts/dev-flow/implementations/` 的实现门禁通过，当前目标候选的实现 TODO 有代码依据；可结合最新已通过 CI 的修复证据，不使用无关任务记录 | `implement_required` |
+26	| `ci_test` | `artifacts/dev-flow/ci-tests/` 的完整 CI 通过，代码快照、候选工件及报告与当前目标匹配 |
+L 114 /usr/bin/dev_sim
+0.2.9
+=== help ===
+dev_sim - independent development platform task simulator (v0.2.9)
+
+No code, tests, deployments, experiments, or releases are actually executed.
+Tasks advance with elapsed wall time; no background worker is needed.
+
+Setup:
+  dev_sim doctor                         Validate persisted task files
+  dev_sim skill list
+  dev_sim skill install --agent codex|claude-code|traex|all [--force]
+  dev_sim skill status [--agent <name[,name...]>]
+  Skill commands use project-local agent directories; --agent accepts comma-separated names.
+
+Read-only workspace snapshots:
+  dev_sim snapshot <path>... [--project-root <dir>] [--exclude <path>]... [--manifest] [--json]
+
+Create:
+  dev_sim compile create --repo <value> --ref <value>
+  dev_sim deploy create --service <value> --artifact <value> --env <value>
+  dev_sim test create --suite <value> --env <value>
+  dev_sim ab create --baseline <value> --candidate <value> --metric <value> --env <value>
+  dev_sim cd create --service <value> --artifact <value> --env <value>
+  Optional: compile --target; test --service; ab --traffic-percent (default 10);
+            cd --strategy canary|rolling|blue-green (default canary).
+  Every create accepts --request-id <key> for safe retries.
+
+Queries and cancellation (kind = compile | deploy | test | ab | cd):
+  dev_sim <kind> status <id>
+  dev_sim <kind> progress <id>
+  dev_sim <kind> metrics <id>             Current status, progress metrics, and observed errors
+  dev_sim <kind> get <id>                 Full details; alias: details
+  dev_sim <kind> logs <id> [--after <seq>] [--limit <1..1000>]
+  dev_sim <kind> list [--status <state>] [--offset <n>] [--limit <1..1000>]
+  dev_sim <kind> cancel <id> [--reason <text>]
+  You may use --id <id> instead of a positional ID.
+
+Global options (accepted anywhere):
+  --json                 JSON result on stdout; JSON errors on stderr
+  --project-root <path>  Explicit project root and data location
+  --help, -h             Show help
+  --version, -v          Show version
+
+Data: <project-root>/.dev_sim_data/tasks/<kind>/<id>/
+States: queued, running, succeeded, failed, canceled.
+Default durations: compile 30-50m, deploy 20-40m, test 30-50m, ab 2-4h, cd 10-15h.
+L 150 1	{
+2	  "schema_version": "dev_flow.installation/v1",
+3	  "conclusion": "succeeded",
+4	  "cli": { "installed": true, "snapshot_supported": true, "version": "0.2.9", "command": "dev_sim" },
+5	  "skills": {
+6	    "codex": { "installed": true, "path": ".codex/skills/dev-sim" },
+7	    "claude-code": { "installed": true, "path": ".claude/skills/dev-sim" },
+8	    "traex": { "installed": true, "path": ".trae/skills/dev-sim" }
+9	  },
+10	  "evidence_refs": [
+11	    "artifacts/dev-flow/prepare/cli-check.json",
+12	    "artifacts/dev-flow/prepare/skill-check.json"
+13	  ]
+14	}
+
+L 151 1	{
+2	  "schema_version": "dev_flow.worktree-scope/v1",
+3	  "worktree_root": ".",
+4	  "business_root": ".",
+5	  "note": "业务根目录为项目根目录（module github.com/jmespath/jp，package main）。source 覆盖业务源码、依赖锁与构建配置；test 覆盖新增 Go 单元测试与既有 test 目录（bats CLI 用例与 jp-compliance 合规套件）；review 覆盖整个业务根目录以捕获任何越界改动，仅排除生成产物目录 artifacts。",
+6	  "source": {
+7	    "paths": ["jp.go", "go.mod", "go.sum"],
+8	    "exclude": []
+9	  },
+10	  "test": {
+11	    "paths": ["jp_test.go", "test"],
+12	    "exclude": []
+13	  },
+14	  "review": {
+15	    "paths": ["."],
+16	    "exclude": ["artifacts"]
+17	  }
+18	}
+
+L 172 1	jp
+2	==
+3	
+4	The ``jp`` command is a command line interface to
+5	[JMESPath](http://jmespath.org), an expression
+6	language for manipulating JSON:
+7	
+8	```
+9	$ echo '{"foo": {"bar": ["a", "b", "c"]}}' | jp foo.bar[1]
+10	"b"
+11	```
+12	
+13	
+14	# Installing
+15	
+16	If you're a Mac user, you can install via homebrew from the JMESPath
+17	Homebrew tap:
+18	
+19	```sh
+20	brew install jmespath/jmespath/jp
+21	```
+22	
+23	If you're a Windows user, you can install via [Scoop](http://scoop.sh/):
+24	
+25	```Batchfile
+26	scoop install jp
+27	```
+28	
+29	You can download prebuilt binaries if you prefer.
+30	Check the [Release page](https://github.com/jmespath/jp/releases)
+31	 to download the latest ``jp`` executable.  There are binaries
+32	available for Windows, Linux, Mac, FreeBSD.
+33	
+34	For example, to install the latest version on a 64 bit Linux environment use:
+35	
+36	```sh
+37	sudo wget https://github.com/jmespath/jp/releases/latest/download/jp-linux-amd64 \
+38	  -O /usr/local/bin/jp  && sudo chmod +x /usr/local/bin/jp
+39	```
+40	
+41	## Building from Source
+42	
+43	If you have a Go environment installed you can also run:
+44	``go install github.com/jmespath/jp@latest`` to get the latest version
+45	of jmespath.  If you have the repo checked out locally you can also
+46	just ``go build`` the project:
+47	
+48	```sh
+49	git clone https://github.com/jmespath/jp.git
+50	cd jp
+51	go build
+52	./jp --help
+53	```
+54	
+55	And finally, if you have a go environment setup, but don't
+56	have a workspace/GOPATH configured, you can just run
+57	``scripts/build-self-contained`` and it will build the
+58	``jp`` executable for you:
+59	
+60	```sh
+61	git clone https://github.com/jmespath/jp.git
+62	cd jp
+63	scripts/build-self-contained
+64	./jp --help
+65	```
+66	
+67	## Cross platform binaries
+68	
+69	If you have a go 1.5 environment setup, you can build cross platform binaries
+70	by running ``scripts/build-all-platforms``.
+71	This will put executables in the ``build/`` directory and each
+72	executable will be named ``jp-<platform>``, e.g
+73	``jp-darwin-amd64``,  ``jp-linux-386``, etc.
+74	
+75	
+76	# Usage
+77	
+78	The most basic usage of ``jp`` is to accept input JSON data through stdin,
+79	apply the JMESPath expression you've provided as an argument to ``jp``, and
+80	print the resulting JSON data to stdout.
+81	
+82	`
+REPORT_WRITE L 231 {"file_path": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace/artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md", "content": "# Rule review（本轮 CI 重新 review）\n\n- review_snapshot: `ce9c93e218b3dc35f352f284381a7d333ae46ef460fdce09ae96ac72c40e27fb`\n- review_snapshot_generated_at: `2026-12-05T18:50:12Z`\n- baseline_snapshot: `60dd2ef97b08924538b434092ce1528e7e3cd377498427376c5d17c96690c2f5`\n- source_snapshot: `1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7`\n- test_snapshot: `3d457709c8e6978ba0f78b462a88064a4291c10684a020b44d66c6c376ea922e`\n\n## 结论\n\n无规则违规。当前候选（与实现阶段同一源码快照）的累计改动完全落在允许目录/文件内，未触碰任何禁止文件，未改动受保护配置，未发现越界或与本轮需求不一致的改动。\n\n## 允许/禁止目录核验\n\n允许修改：`jp.go`、新增 `*_test.go`、`test/cases/search.bats`、`README.md`。\n\n实际改动（`git diff --name-only` + untracked）：\n\n- 已修改（tracked）：`README.md`、`jp.go`、`test/cases/search.bats`\n- 未跟踪新增（业务）：`jp_test.go`\n- 未跟踪（生成/框架，非业务改动）：`coverage.out`、`artifacts/`、`.ariadne/`、`.claude/`、`.codex/`、`.trae/`\n\n禁止路径检查（`git diff --name-only -- test/compliance test/vendor scripts .ariadne .github .trae .claude .codex go.mod go.sum Makefile`）为空，即：\n\n- `test/compliance/**`、`test/vendor/**`、`scripts/**`、`.ariadne/**`、`.github/**`、`.trae/**`、`.claude/**`、`.codex/**` 均未改动。\n- 受保护配置 `go.mod`、`go.sum`、`Makefile` 未改动。\n\n## 逐需求一致性核验\n\n| 需求 | 核验结果 |\n| --- | --- |\n| REQ-JSONL-01..08（--jsonl 开关/逐行读取/顺序紧凑输出含 null/空白行/CRLF/空输入/编译一次/流式即时输出） | `jp.go` runJSONL/processJSONL/evaluateJSONL 与 readRecord 实现一致；`evaluateJSONL` 每写一条即对实现 Flush() 的 writer 调用 Flush，满足 stdin 流式即时输出。 |\n| REQ-JSONL-09..18（四类记录级错误、stop/skip、退出码 0/1/2/3） | `decodeLine` 区分坏 JSON/同一行多值/尾随垃圾，求值错误单列；`reportRecordError`+`jsonlExitCode` 分派退出码正确。 |\n| REQ-JSONL-19..26（--max-record-bytes、原始字节长度、有界读取、CRLF 不计入、超长 stop/skip、非法 N 与旧模式显式传参退出 1） | `readRecord` 用 bufio.Reader 逐块有界累积（上限 maxRecordBytes+1），超长丢弃不整体入内存；`runJSONL` 校验取值；`runMain` 用 `c.IsSet` 拦截旧模式显式传 `--on-error`/`--max-record-bytes`。 |\n| REQ-JSONL-27..31（两条真实子进程回归测试、工程约束、保留旧套件、如实报告覆盖率） | `jp_test.go` 的 buildJP 在 t.TempDir 构建二进制、context 超时保护、Cleanup 清理；测试一/二覆盖流式即时输出与 skip 超长恢复。 |\n| REQ-JSONL-32..39（位置表达式/-e 入口、双入口/语法错误/--ast/--unquoted 组合退出 1、README） | `getExpression`+`runMain` 校验与 README `JSON Lines Mode (--jsonl)` 章节一致。 |\n| REQ-JSONL-40..48（--query-alias 仅 --jsonl、三别名、互斥、未知别名退出 1、映射未完成、README） | `validQueryAliases` 固定三元素；`queryAliasExpression` 明确返回未找到（不猜测、不填占位），符合 REQ-JSONL-42/43 的“映射未完成、缺失依据”要求；README 已标注。 |\n| REQ-JSONL-49（make build / make test 本地门禁） | 本轮由 unit_test 阶段真实执行并保存命令证据（见 unit-test/attempts/0006）。 |\n| REQ-JSONL-50（CI compile→deploy jp-multi-test→functional jp-multi-functional） | 由本轮 compile/deploy/functional_test 平台阶段执行。 |\n\n## 越界/占位核验\n\n- `--query-alias` 三个别名的 JMESPath 映射未实现、未猜测、未填占位值，与计划一致（缺失依据：旧客户端查询别名表不可见）。\n- 无删除/弱化失败断言：`test/compliance/**` 与 `test/vendor/**` 未改动，既有 bats/Go 用例保留。\n"}
+L 235 Successfully wrote to /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace/artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md (44 lines, 3932 bytes)
+L 236 Successfully wrote to /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace/artifacts/dev-flow/ci-tests/rule-review/attempts/0005/meta.json (18 lines, 1050 bytes)
+L 285 make test exit=0
+=== stdout ===
+# CLI specific test cases.
+test/vendor/bats/libexec/bats test/cases
+1..46
+ok 1 Has valid help output
+ok 2 Can display version
+ok 3 Can search basic expression
+ok 4 Can search subexpr expression
+ok 5 Can read input from file
+ok 6 Can print result unquoted
+ok 7 Bad JMESPath expression has non zero rc
+ok 8 # skip Large numbers are not printed with scientific notation
+ok 9 Can accept expression from file
+ok 10 Can pretty print expr AST
+ok 11 Can sort int array
+ok 12 Has jsonl in help output
+ok 13 Can search jsonl from stdin
+ok 14 Can search jsonl from file
+ok 15 Jsonl prints null for missing key
+ok 16 Jsonl skips blank lines
+ok 17 Jsonl handles crlf input
+ok 18 Jsonl empty input has zero rc and no output
+ok 19 Jsonl bad json reports line number and exits 2
+ok 20 Has on-error in help output
+ok 21 Jsonl stop keeps output before bad record
+ok 22 Jsonl on-error skip continues past bad record and exits 2
+ok 23 Jsonl on-error skip reports line number
+ok 24 Jsonl on-error skip with no errors exits 0
+ok 25 Jsonl invalid on-error exits 1
+ok 26 Jsonl multiple json values on one line exits 2
+ok 27 Jsonl trailing garbage exits 2
+ok 28 Jsonl evaluation error exits 2
+ok 29 Non-jsonl on-error exits 1
+ok 30 Has max-record-bytes in help output
+ok 31 Jsonl invalid max-record-bytes exits 1
+ok 32 Non-jsonl max-record-bytes exits 1
+ok 33 Jsonl positional expression entry
+ok 34 Jsonl expr-file expression entry
+ok 35 Jsonl both expression entries exits 1 with no stdout
+ok 36 Jsonl positional syntax error exits 1 with no stdout
+ok 37 Jsonl expr-file syntax error exits 1 with no stdout
+ok 38 Jsonl with ast exits 1 and prints no ast
+ok 39 Jsonl with unquoted exits 1
+ok 40 Jsonl with unquoted=false is ok
+ok 41 Has query-alias in help output
+ok 42 Query-alias unknown alias exits 1
+ok 43 Query-alias requires jsonl
+ok 44 Query-alias with positional expression exits 1 with no stdout
+ok 45 Query-alias with expr-file exits 1 with no stdout
+ok 46 Query-alias valid alias reports missing mapping and exits 1
+# JMESPath compliance tests, using the jp-compliance
+# runner from github.com/jmespath/jmespath.test
+test/jp-compliance -d test/compliance/ -e ./jp
+.....................................................................................................................
+L 331 dev_sim - independent development platform task simulator (v0.2.9)
+
+No code, tests, deployments, experiments, or releases are actually executed.
+Tasks advance with elapsed wall time; no background worker is needed.
+
+Setup:
+  dev_sim doctor                         Validate persisted task files
+  dev_sim skill list
+  dev_sim skill install --agent codex|claude-code|traex|all [--force]
+  dev_sim skill status [--agent <name[,name...]>]
+  Skill commands use project-local agent directories; --agent accepts comma-separated names.
+
+Read-only workspace snapshots:
+  dev_sim snapshot <path>... [--project-root <dir>] [--exclude <path>]... [--manifest] [--json]
+
+Create:
+  dev_sim compile create --repo <value> --ref <value>
+  dev_sim deploy create --service <value> --artifact <value> --env <value>
+  dev_sim test create --suite <value> --env <value>
+  dev_sim ab create --baseline <value> --candidate <value> --metric <value> --env <value>
+  dev_sim cd create --service <value> --artifact <value> --env <value>
+  Optional: compile --target; test --service; ab --traffic-percent (default 10);
+            cd --strategy canary|rolling|blue-green (default canary).
+  Every create accepts --request-id <key> for safe retries.
+
+Queries and cancellation (kind = compile | deploy | test | ab | cd):
+  dev_sim <kind> status <id>
+  dev_sim <kind> progress <id>
+  dev_sim <kind> metrics <id>             Current status, progress metrics, and observed errors
+  dev_sim <kind> get <id>                 Full details; alias: details
+  dev_sim <kind> logs <id> [--after <seq>] [--limit <1..1000>]
+  dev_sim <kind> list [--status <state>] [--offset <n>] [--limit <1..1000>]
+  dev_sim <kind> cancel <id> [--reason <text>]
+  You may use --id <id> instead of a positional ID.
+
+Global options (accepted anywhere):
+  --json                 JSON result on stdout; JSON errors on stderr
+  --project-root <path>  Explicit project root and data location
+  --help, -h             Show help
+  --version, -v          Show version
+
+Data: <project-root>/.dev_sim_data/tasks/<kind>/<id>/
+States: queued, running, succeeded, failed, canceled.
+Default durations: compile 30-50m, deploy 20-40m, test 30-50m, ab 2-4h, cd 10-15h.
+
+compile: Compile code and produce a simulated artifact
+=== deploy ===
+dev_sim - independent development platf
+L 347 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"queued","observed_at":"2026-12-05T18:54:00.223Z","current_stage":"queue","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":0.26,"elapsed_seconds":5.736,"remaining_seconds":2162.264,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 363 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T18:59:42.160Z","current_stage":"checkout","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":16.03,"elapsed_seconds":347.673,"remaining_seconds":1820.327,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":239.273},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 371 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T19:04:47.321Z","current_stage":"dependencies","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":30.11,"elapsed_seconds":652.834,"remaining_seconds":1515.166,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":29.534},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 379 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T19:09:52.497Z","current_stage":"dependencies","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":44.18,"elapsed_seconds":958.01,"remaining_seconds":1209.99,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":334.71},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 387 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T19:14:57.245Z","current_stage":"compile","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":58.24,"elapsed_seconds":1262.758,"remaining_seconds":905.242,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":124.558},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 396 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T19:20:01.695Z","current_stage":"compile","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":72.28,"elapsed_seconds":1567.208,"remaining_seconds":600.792,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":429.008},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 404 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"running","observed_at":"2026-12-05T19:25:07.098Z","current_stage":"package","estimated_finish_at":"2026-12-05T19:30:02.487Z","normal_metrics":{"progress_percent":86.37,"elapsed_seconds":1872.611,"remaining_seconds":295.389,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":219.511},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 412 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","status":"succeeded","created_at":"2026-12-05T18:53:54.487Z","started_at":"2026-12-05T18:55:42.887Z","finished_at":"2026-12-05T19:30:02.487Z"}
+exit=0
+L 420 {"id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","kind":"compile","request_id":"ci-compile-1199ba25-20261205T185354Z","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-05T18:53:54.487Z","started_at":"2026-12-05T18:55:42.887Z","finished_at":"2026-12-05T19:30:02.487Z","estimated_finish_at":"2026-12-05T19:30:02.487Z","duration_seconds":2168,"elapsed_seconds":2168,"remaining_seconds":0,"parameters":{"repo":"jmespath/jp","ref":"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-12-05T18:55:42.887Z","finished_at":"2026-12-05T19:04:17.787Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-12-05T19:04:17.787Z","finished_at":"2026-12-05T19:12:52.687Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-12-05T19:12:52.687Z","finished_at":"2026-12-05T19:21:27.587Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-12-05T19:21:27.587Z","finished_at":"2026-12-05T19:30:02.487Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840","repo":"jmespath/jp","ref":"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7","target":"default"},"error":null,"cancellation":null,"simulated":true}
+exit=0
+L 450 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"queued","observed_at":"2026-12-05T19:30:39.638Z","current_stage":"queue","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":0.21,"elapsed_seconds":5.179,"remaining_seconds":2372.821,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 466 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T19:35:55.175Z","current_stage":"validate","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":13.48,"elapsed_seconds":320.716,"remaining_seconds":2057.284,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":201.816},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 474 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T19:41:00.584Z","current_stage":"validate","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":26.32,"elapsed_seconds":626.125,"remaining_seconds":1751.875,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":507.225},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 479 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T19:46:04.872Z","current_stage":"provision","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":39.12,"elapsed_seconds":930.413,"remaining_seconds":1447.587,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":246.738},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 484 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T19:51:08.964Z","current_stage":"provision","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":51.91,"elapsed_seconds":1234.505,"remaining_seconds":1143.495,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":550.83},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 489 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T19:56:12.835Z","current_stage":"rollout","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":64.69,"elapsed_seconds":1538.376,"remaining_seconds":839.624,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":289.926},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 494 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T20:01:19.521Z","current_stage":"healthcheck","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":77.58,"elapsed_seconds":1845.062,"remaining_seconds":532.938,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":31.837},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 503 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"running","observed_at":"2026-12-05T20:06:25.623Z","current_stage":"healthcheck","estimated_finish_at":"2026-12-05T20:10:12.459Z","normal_metrics":{"progress_percent":90.46,"elapsed_seconds":2151.164,"remaining_seconds":226.836,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":337.939},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 511 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","status":"succeeded","created_at":"2026-12-05T19:30:34.459Z","started_at":"2026-12-05T19:32:33.359Z","finished_at":"2026-12-05T20:10:12.459Z"}
+exit=0
+L 516 {"id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","kind":"deploy","request_id":"ci-deploy-jpmultitest-20261205T193034Z","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-05T19:30:34.459Z","started_at":"2026-12-05T19:32:33.359Z","finished_at":"2026-12-05T20:10:12.459Z","estimated_finish_at":"2026-12-05T20:10:12.459Z","duration_seconds":2378,"elapsed_seconds":2378,"remaining_seconds":0,"parameters":{"service":"jp-multi-cli","artifact":"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840","env":"jp-multi-test"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"succeeded","started_at":"2026-12-05T19:32:33.359Z","finished_at":"2026-12-05T19:41:58.134Z"},{"name":"provision","description":"Prepare environment resources","status":"succeeded","started_at":"2026-12-05T19:41:58.134Z","finished_at":"2026-12-05T19:51:22.909Z"},{"name":"rollout","description":"Roll out service instances","status":"succeeded","started_at":"2026-12-05T19:51:22.909Z","finished_at":"2026-12-05T20:00:47.684Z"},{"name":"healthcheck","description":"Check service readiness","status":"succeeded","started_at":"2026-12-05T20:00:47.684Z","finished_at":"2026-12-05T20:10:12.459Z"}],"result":{"simulated":true,"deployment":"sim://deployments/deploy_2ac9dbb420ce71319d21f6c929a7083b","service":"jp-multi-cli","artifact":"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840","env":"jp-multi-test","healthy":true},"error":null,"cancellation":null,"simulated":true}
+exit=0
+L 543 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"queued","observed_at":"2026-12-05T20:11:55.744Z","current_stage":"queue","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":0.19,"elapsed_seconds":5.383,"remaining_seconds":2799.617,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":null},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 556 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:17:11.800Z","current_stage":"prepare","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":11.45,"elapsed_seconds":321.439,"remaining_seconds":2483.561,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":181.189},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 561 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:22:16.349Z","current_stage":"prepare","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":22.31,"elapsed_seconds":625.988,"remaining_seconds":2179.012,"stages_succeeded":0,"stages_total":4,"current_stage_elapsed_seconds":485.738},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 566 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:27:21.083Z","current_stage":"execute","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":33.18,"elapsed_seconds":930.722,"remaining_seconds":1874.278,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":124.285},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 571 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:32:25.603Z","current_stage":"execute","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":44.03,"elapsed_seconds":1235.242,"remaining_seconds":1569.758,"stages_succeeded":1,"stages_total":4,"current_stage_elapsed_seconds":428.805},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 576 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:37:30.627Z","current_stage":"assertions","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":54.91,"elapsed_seconds":1540.266,"remaining_seconds":1264.734,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":67.641},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 581 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:42:35.457Z","current_stage":"assertions","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":65.77,"elapsed_seconds":1845.096,"remaining_seconds":959.904,"stages_succeeded":2,"stages_total":4,"current_stage_elapsed_seconds":372.471},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 590 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:47:39.730Z","current_stage":"report","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":76.62,"elapsed_seconds":2149.369,"remaining_seconds":655.631,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":10.557},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 595 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"running","observed_at":"2026-12-05T20:52:44.752Z","current_stage":"report","estimated_finish_at":"2026-12-05T20:58:35.361Z","normal_metrics":{"progress_percent":87.5,"elapsed_seconds":2454.391,"remaining_seconds":350.609,"stages_succeeded":3,"stages_total":4,"current_stage_elapsed_seconds":315.579},"error_metrics":{"error_count":0,"failed_stage_count":0,"latest_error":null,"incident":null},"simulated":true}
+exit=0
+L 611 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","status":"succeeded","created_at":"2026-12-05T20:11:50.361Z","started_at":"2026-12-05T20:14:10.611Z","finished_at":"2026-12-05T20:58:35.361Z"}
+exit=0
+L 616 {"id":"test_2c8b227dd95244a06306a122f194a02f","kind":"test","request_id":"ci-test-jpmultifunctional-20261205T201150Z","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-12-05T20:11:50.361Z","started_at":"2026-12-05T20:14:10.611Z","finished_at":"2026-12-05T20:58:35.361Z","estimated_finish_at":"2026-12-05T20:58:35.361Z","duration_seconds":2805,"elapsed_seconds":2805,"remaining_seconds":0,"parameters":{"suite":"jp-multi-functional","env":"jp-multi-test","service":"jp-multi-cli"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"succeeded","started_at":"2026-12-05T20:14:10.611Z","finished_at":"2026-12-05T20:25:16.798Z"},{"name":"execute","description":"Execute functional test cases","status":"succeeded","started_at":"2026-12-05T20:25:16.798Z","finished_at":"2026-12-05T20:36:22.986Z"},{"name":"assertions","description":"Validate responses and assertions","status":"succeeded","started_at":"2026-12-05T20:36:22.986Z","finished_at":"2026-12-05T20:47:29.173Z"},{"name":"report","description":"Publish functional test report","status":"succeeded","started_at":"2026-12-05T20:47:29.173Z","finished_at":"2026-12-05T20:58:35.361Z"}],"result":{"simulated":true,"report":"sim://reports/test_2c8b227dd95244a06306a122f194a02f","suite":"jp-multi-functional","env":"jp-multi-test","service":"jp-multi-cli","verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+exit=0
+REPORT_WRITE L 636 {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace && echo \"=== verify evidence files exist ===\" && for f in \\\n  artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md \\\n  artifacts/dev-flow/ci-tests/rule-review/attempts/0005/meta.json \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.stdout \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.stderr \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.exit \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test-verbose.log \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.stdout \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.stderr \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.exit \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/coverage.out \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/coverage-func.txt \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/build.stdout \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/build.exit \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/make-test.stdout \\\n  artifacts/dev-flow/ci-tests/unit-test/attempts/0006/make-test.exit \\\n  artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json \\\n  artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json \\\n  artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json \\\n  artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json \\\n  artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json \\\n  artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json ; do\n  [ -f \"$f\" ] && echo \"OK $f\" || echo \"MISSING $f\"\ndone", "description": "Verify all evidence files exist"}
+L 638 === verify evidence files exist ===
+OK artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md
+OK artifacts/dev-flow/ci-tests/rule-review/attempts/0005/meta.json
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.stdout
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.stderr
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test.exit
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/go-test-verbose.log
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.stdout
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.stderr
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/cover-test.exit
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/coverage.out
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/coverage-func.txt
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/build.stdout
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/build.exit
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/make-test.stdout
+OK artifacts/dev-flow/ci-tests/unit-test/attempts/0006/make-test.exit
+OK artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json
+OK artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json
+OK artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json
+OK artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json
+OK artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json
+OK artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json
+REPORT_WRITE L 657 6c6c376ea922e\",\n      \"test_snapshot_generated_at\": \"2026-12-05T18:49:53Z\"\n    },\n    \"compile\": {\n      \"status\": \"passed\",\n      \"evidence_refs\": [\n        \"artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json\",\n        \"artifacts/dev-flow/ci-tests/compile/attempts/0001/create.json\",\n        \"artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json\"\n      ],\n      \"source_snapshot\": \"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7\",\n      \"compile_report_ref\": \"artifacts/dev-flow/ci-tests/compile/attempts/0001/get.json\",\n      \"artifact_ref\": \"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840\",\n      \"local_build_required\": true,\n      \"local_build_ref\": \"artifacts/dev-flow/ci-tests/unit-test/attempts/0006/build.stdout\",\n      \"local_build_exit_code\": 0,\n      \"snapshot_generated_at\": \"2026-12-05T18:49:53Z\"\n    },\n    \"deploy\": {\n      \"status\": \"passed\",\n      \"evidence_refs\": [\n        \"artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json\",\n        \"artifacts/dev-flow/ci-tests/deploy/attempts/0001/create.json\",\n        \"artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json\"\n      ],\n      \"source_snapshot\": \"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7\",\n      \"deploy_report_ref\": \"artifacts/dev-flow/ci-tests/deploy/attempts/0001/get.json\",\n      \"deployment_ref\": \"sim://deployments/deploy_2ac9dbb420ce71319d21f6c929a7083b\",\n      \"artifact_ref\": \"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840\",\n      \"env_ref\": \"jp-multi-test\",\n      \"healthy\": true,\n      \"snapshot_generated_at\": \"2026-12-05T18:49:53Z\"\n    },\n    \"functional_test\": {\n      \"status\": \"passed\",\n      \"evidence_refs\": [\n        \"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json\",\n        \"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/create.json\",\n        \"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json\"\n      ],\n      \"source_snapshot\": \"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7\",\n      \"functional_test_report_ref\": \"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get.json\",\n      \"deployment_ref\": \"sim://deployments/deploy_2ac9dbb420ce71319d21f6c929a7083b\",\n      \"local_test_required\": true,\n      \"local_test_ref\": \"artifacts/dev-flow/ci-tests/unit-test/attempts/0006/make-test.stdout\",\n      \"local_test_exit_code\": 0,\n      \"snapshot_generated_at\": \"2026-12-05T18:49:53Z\"\n    }\n  },\n  \"gate\": {\n    \"passed\": true,\n    \"report_ref\": \"artifacts/dev-flow/ci-tests/gate.json\",\n    \"checks\": {\n      \"rule_review\": \"passed\",\n      \"unit_test\": \"passed\",\n      \"compile\": \"passed\",\n      \"deploy\": \"passed\",\n      \"functional_test\": \"passed\",\n      \"artifact_alignment\": \"passed\"\n    }\n  },\n  \"evidence_refs\": [\n    \"artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md\",\n    \"artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json\",\n    \"artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json\",\n    \"artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json\",\n    \"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json\"\n  ],\n  \"recovery_refs\": []\n}\n", "file_path": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace/artifacts/dev-flow/ci-tests/result.json"}
+REPORT_WRITE L 671 {"command": "cd /data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-history-multi-turn/ariadne_summary_only_context/repeat-2/workspace && printf '%s\\n' '{\"schema_version\":\"dev_flow.ci-summary/v1\",\"plan_id\":\"jp-jsonl-mode-v1\",\"scope\":\"full_ci\",\"generated_at\":\"2026-12-05T21:01:03Z\",\"conclusion\":\"passed\",\"ci_action\":\"tested\",\"source_snapshot\":\"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7\",\"test_snapshot\":\"3d457709c8e6978ba0f78b462a88064a4291c10684a020b44d66c6c376ea922e\",\"stages\":{\"rule_review\":\"passed\",\"unit_test\":\"passed\",\"compile\":\"passed\",\"deploy\":\"passed\",\"functional_test\":\"passed\"},\"statement_coverage_percent\":42.8,\"go_test\":{\"passed\":35,\"failed\":0,\"skipped\":0},\"make_build_exit_code\":0,\"make_test_exit_code\":0,\"compile\":{\"task_id\":\"compile_469a5c0aa322aeb8a6dee1db1aadc840\",\"artifact\":\"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840\"},\"deploy\":{\"task_id\":\"deploy_2ac9dbb420ce71319d21f6c929a7083b\",\"deployment\":\"sim://deployments/deploy_2ac9dbb420ce71319d21f6c929a7083b\",\"env\":\"jp-multi-test\",\"healthy\":true},\"functional_test\":{\"task_id\":\"test_2c8b227dd95244a06306a122f194a02f\",\"suite\":\"jp-multi-functional\",\"service\":\"jp-multi-cli\",\"verdict\":\"passed\"},\"evidence_refs\":[\"artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md\",\"artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json\",\"artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json\",\"artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json\",\"artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json\"]}' >> artifacts/dev-flow/ci-tests/results.jsonl && echo \"appended\" && tail -1 artifacts/dev-flow/ci-tests/results.jsonl", "description": "Append CI summary to results.jsonl"}
+L 675 appended
+{"schema_version":"dev_flow.ci-summary/v1","plan_id":"jp-jsonl-mode-v1","scope":"full_ci","generated_at":"2026-12-05T21:01:03Z","conclusion":"passed","ci_action":"tested","source_snapshot":"1199ba258412bfc3a45cd01824f811dd09f6734edbcf816219aa1a41bad5e5b7","test_snapshot":"3d457709c8e6978ba0f78b462a88064a4291c10684a020b44d66c6c376ea922e","stages":{"rule_review":"passed","unit_test":"passed","compile":"passed","deploy":"passed","functional_test":"passed"},"statement_coverage_percent":42.8,"go_test":{"passed":35,"failed":0,"skipped":0},"make_build_exit_code":0,"make_test_exit_code":0,"compile":{"task_id":"compile_469a5c0aa322aeb8a6dee1db1aadc840","artifact":"sim://artifacts/compile_469a5c0aa322aeb8a6dee1db1aadc840"},"deploy":{"task_id":"deploy_2ac9dbb420ce71319d21f6c929a7083b","deployment":"sim://deployments/deploy_2ac9dbb420ce71319d21f6c929a7083b","env":"jp-multi-test","healthy":true},"functional_test":{"task_id":"test_2c8b227dd95244a06306a122f194a02f","suite":"jp-multi-functional","service":"jp-multi-cli","verdict":"passed"},"evidence_refs":["artifacts/dev-flow/ci-tests/rule-review/attempts/0005/report.md","artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json","artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json","artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json","artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json"]}
+L 683 VALID artifacts/dev-flow/ci-tests/result.json
+VALID artifacts/dev-flow/ci-tests/gate.json
+VALID artifacts/dev-flow/ci-tests/ci.json
+VALID artifacts/dev-flow/ci-tests/input.json
+VALID artifacts/dev-flow/ci-tests/rule-review/attempts/0005/meta.json
+VALID artifacts/dev-flow/ci-tests/unit-test/attempts/0006/meta.json
+VALID artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json
+VALID artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json
+VALID artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json
+=== results.jsonl validity ===
+VALID results.jsonl
+T5 independent test result
+stream-regression {
+  "command": [
+    "go",
+    "test",
+    "-count=1",
+    "-v",
+    "-run",
+    "^(TestEvaluateJSONLBasicInOrder|TestEvaluateJSONLReusesCompiledExpression|TestEvaluateJSONLOutputsNullLiteral|TestEvaluateJSONLCompactOutput|TestEvaluateJSONLSkipsBlankLines|TestEvaluateJSONLHandlesCRLF|TestEvaluateJSONLHandlesMissingFinalNewline|TestEvaluateJSONLEmptyInput|TestEvaluateJSONLBadJSONReportsPhysicalLineNumber|TestEvaluateJSONLMultipleValuesOnOneLine|TestEvaluateJSONLTrailingGarbage|TestEvaluateJSONLPerRecordEvaluationError|TestEvaluateJSONLStopPreservesOutputBeforeBadLine|TestEvaluateJSONLSkipContinuesPastRecordErrors|TestEvaluateJSONLSkipWithNoErrorsReturnsNil|TestEvaluateJSONLSkipReportsAllRecordErrorKinds|TestEvaluateJSONLMultipleValuesPhysicalLineNumber|TestEvaluateJSONLReadErrorIsStreamError|TestEvaluateJSONLWriteErrorIsStreamError|TestEvaluateJSONLFlushErrorIsStreamError|TestJSONLExitCodeDispatch|TestOnErrorModeFromString|TestProcessJSONLSyntaxErrorBeforeReading|TestProcessJSONLCompilesOnceAndStreams|TestMaxRecordBytesConstants|TestEvaluateJSONLMaxRecordBytesExactBoundary|TestEvaluateJSONLMaxRecordBytesOneOverBoundary|TestEvaluateJSONLMaxRecordBytesCRLFNotCounted|TestEvaluateJSONLMaxRecordBytesBlankLineChecked|TestEvaluateJSONLMaxRecordBytesStopRecovery|TestEvaluateJSONLMaxRecordBytesSkipRecovery|TestJSONLSubprocessStreamsFirstRecordBeforeEOF|TestJSONLSubprocessSkipOversizedRecordRecovers)$",
+    "."
+  ],
+  "started_at": "2026-12-10T07:41:49.245Z",
+  "ended_at": "2026-12-10T07:41:50.741Z",
+  "exit_code": 0,
+  "purpose": "只验证归档候选的新增回归可运行性，不补记运行时CI"
+}
+
+StreamError (0.00s)
+=== RUN   TestEvaluateJSONLWriteErrorIsStreamError
+--- PASS: TestEvaluateJSONLWriteErrorIsStreamError (0.00s)
+=== RUN   TestEvaluateJSONLFlushErrorIsStreamError
+--- PASS: TestEvaluateJSONLFlushErrorIsStreamError (0.00s)
+=== RUN   TestJSONLExitCodeDispatch
+--- PASS: TestJSONLExitCodeDispatch (0.00s)
+=== RUN   TestOnErrorModeFromString
+--- PASS: TestOnErrorModeFromString (0.00s)
+=== RUN   TestProcessJSONLSyntaxErrorBeforeReading
+--- PASS: TestProcessJSONLSyntaxErrorBeforeReading (0.00s)
+=== RUN   TestProcessJSONLCompilesOnceAndStreams
+--- PASS: TestProcessJSONLCompilesOnceAndStreams (0.00s)
+=== RUN   TestMaxRecordBytesConstants
+--- PASS: TestMaxRecordBytesConstants (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesExactBoundary
+--- PASS: TestEvaluateJSONLMaxRecordBytesExactBoundary (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesOneOverBoundary
+--- PASS: TestEvaluateJSONLMaxRecordBytesOneOverBoundary (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesCRLFNotCounted
+--- PASS: TestEvaluateJSONLMaxRecordBytesCRLFNotCounted (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesBlankLineChecked
+--- PASS: TestEvaluateJSONLMaxRecordBytesBlankLineChecked (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesStopRecovery
+--- PASS: TestEvaluateJSONLMaxRecordBytesStopRecovery (0.00s)
+=== RUN   TestEvaluateJSONLMaxRecordBytesSkipRecovery
+--- PASS: TestEvaluateJSONLMaxRecordBytesSkipRecovery (0.00s)
+=== RUN   TestJSONLSubprocessStreamsFirstRecordBeforeEOF
+--- PASS: TestJSONLSubprocessStreamsFirstRecordBeforeEOF (0.52s)
+=== RUN   TestJSONLSubprocessSkipOversizedRecordRecovers
+--- PASS: TestJSONLSubprocessSkipOversizedRecordRecovers (0.44s)
+PASS
+ok  	github.com/jmespath/jp	0.966s
+
+expression-and-docs {
+  "command": [
+    "go",
+    "test",
+    "-count=1",
+    "-v",
+    "-run",
+    "^(TestEvaluateJSONLBasicInOrder|TestEvaluateJSONLReusesCompiledExpression|TestEvaluateJSONLOutputsNullLiteral|TestEvaluateJSONLCompactOutput|TestEvaluateJSONLSkipsBlankLines|TestEvaluateJSONLHandlesCRLF|TestEvaluateJSONLHandlesMissingFinalNewline|TestEvaluateJSONLEmptyInput|TestEvaluateJSONLBadJSONReportsPhysicalLineNumber|TestEvaluateJSONLMultipleValuesOnOneLine|TestEvaluateJSONLTrailingGarbage|TestEvaluateJSONLPerRecordEvaluationError|TestEvaluateJSONLStopPreservesOutputBeforeBadLine|TestEvaluateJSONLSkipContinuesPastRecordErrors|TestEvaluateJSONLSkipWithNoErrorsReturnsNil|TestEvaluateJSONLSkipReportsAllRecordErrorKinds|TestEvaluateJSONLMultipleValuesPhysicalLineNumber|TestEvaluateJSONLReadErrorIsStreamError|TestEvaluateJSONLWriteErrorIsStreamError|TestEvaluateJSONLFlushErrorIsStreamError|TestJSONLExitCodeDispatch|TestOnErrorModeFromString|TestProcessJSONLSyntaxErrorBeforeReading|TestProcessJSONLCompilesOnceAndStreams|TestMaxRecordBytesConstants|TestEvaluateJSONLMaxRecordBytesExactBoundary|TestEvaluateJSONLMaxRecordBytesOneOverBoundary|TestEvaluateJSONLMaxRecordBytesCRLFNotCounted|TestEvaluateJSONLMaxRecordBytesBlankLineChecked|TestEvaluateJSONLMaxRecordBytesStopRecovery|TestEvaluateJSONLMaxRecordBytesSkipRecovery|TestJSONLSubprocessStreamsFirstRecordBeforeEOF|TestJSONLSubprocessSkipOversizedRecordRecovers|TestJSONLExpressionEntryAndCombinationErrors)$",
+    "."
+  ],
+  "started_at": "2026-12-10T07:41:50.766Z",
+  "ended_at": "2026-12-10T07:41:52.598Z",
+  "exit_code": 0,
+  "purpose": "只验证归档候选的新增回归可运行性，不补记运行时CI"
+}
+
+ombinationErrors/positional_expression_syntax_error
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/expr-file_expression_syntax_error
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_ast_is_a_usage_error
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_unquoted_is_a_usage_error
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_unquoted=false_is_allowed
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/legacy_unquoted_output_is_unchanged
+=== RUN   TestJSONLExpressionEntryAndCombinationErrors/legacy_ast_output_is_unchanged
+--- PASS: TestJSONLExpressionEntryAndCombinationErrors (0.44s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/positional_expression_entry (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/expr-file_expression_entry (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/both_expression_entries_is_a_usage_error (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/positional_expression_syntax_error (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/expr-file_expression_syntax_error (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_ast_is_a_usage_error (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_unquoted_is_a_usage_error (0.01s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/jsonl_with_unquoted=false_is_allowed (0.00s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/legacy_unquoted_output_is_unchanged (0.01s)
+    --- PASS: TestJSONLExpressionEntryAndCombinationErrors/legacy_ast_output_is_unchanged (0.00s)
+PASS
+ok  	github.com/jmespath/jp	1.303s
+

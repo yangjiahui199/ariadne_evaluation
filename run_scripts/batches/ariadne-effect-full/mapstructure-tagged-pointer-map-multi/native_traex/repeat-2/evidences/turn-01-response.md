@@ -1,0 +1,1 @@
+已收到。背景已记录：后续改动仅限 `mapstructure.go` 的 struct→map 路径、`mapstructure_test.go` 与 `README.md`，不得引入依赖或改变反向解码规则，保持依赖与不相关行为不变。当前不改代码、不启动外部任务，等你进一步指示。

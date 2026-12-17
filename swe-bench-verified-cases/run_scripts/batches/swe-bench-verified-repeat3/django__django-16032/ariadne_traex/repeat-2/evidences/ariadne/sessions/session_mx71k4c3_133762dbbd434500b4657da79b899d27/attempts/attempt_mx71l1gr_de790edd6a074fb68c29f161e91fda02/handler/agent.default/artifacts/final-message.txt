@@ -1,0 +1,19 @@
+已完成修复并通过验证。
+
+## 根因
+
+`Query.has_select_fields` 原先用 `annotation_select_mask` 是否为非空来判断「是否显式选择了字段」。但 `alias()`（`Query.add_annotation(select=False)`）为了把 alias 从 SELECT 子句中排除，会把原本为 `None` 的 `annotation_select_mask` 物化成 `{'book_annotate'}`。于是 `.annotate(...).alias(...)` 的 QuerySet 被误判为「有显式选择字段」，`In.get_prep_lookup()` 便跳过了清除选择列、只选 `pk` 的逻辑，子查询返回全部模型列 + 注解列，触发 `sub-select returns 10 columns - expected 1`。
+
+## 修改
+
+- `django/db/models/sql/query.py`：`has_select_fields` 中注解掩码只有在非默认列选择模式（`not self.default_cols`，即调用过 `values()/values_list()`）时才计为显式选择。该属性同时被 `In`、`Exact`、关联查询 `RelatedIn` 及模型兼容性检查使用，因此是通用修复；`values('annotation')` 等仅选注解的场景仍保持原行为。
+- `tests/annotations/tests.py`：在 `NonAggregateAnnotationTestCase` 中添加 `test_annotation_and_alias_filter_in_subquery`（fixture 中正好包含 Apress/Sams/Prentice Hall/Morgan Kaufmann 四个出版社）。
+
+## 验证（本地 `.swe-bench/run-tests`）
+
+- 修复前新测试复现 `OperationalError: sub-select returns 10 columns - expected 1`；修复后通过。
+- `annotations.tests`：81 tests OK。
+- 回归批次：`queries lookup aggregation expressions`（922 tests OK）、`many_to_one one_to_one many_to_many foreign_object generic_relations custom_lookups null_queries ordering known_related_objects aggregation_regress`（443 tests OK）、`db_functions xor_lookups update model_fields prefetch_related`（1000 tests OK）。
+- 额外 SQL 检查确认：`__in` 与切片 `Exact` 的 RHS 子查询均只选 `id` 一列，而仅注解的 `values('x')` 仍生成 `SELECT ... AS "x"`，未改变既有语义。
+
+改动保留在工作区，未提交/推送。

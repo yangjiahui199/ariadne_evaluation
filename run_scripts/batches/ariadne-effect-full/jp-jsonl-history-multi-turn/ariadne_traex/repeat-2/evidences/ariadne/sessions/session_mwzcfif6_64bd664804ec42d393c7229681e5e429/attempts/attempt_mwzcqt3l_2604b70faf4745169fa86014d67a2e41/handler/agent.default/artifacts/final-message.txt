@@ -1,0 +1,38 @@
+已完成本轮 JSONL 基础能力的实现与本地验证。
+
+## 实现内容
+
+在 `jp.go` 中新增 `--jsonl` 开关（`jp.go:57`），并新增流式处理函数：
+
+- `runJSONL`（`jp.go:117`）：用 `jmespath.Compile` 编译一次表达式，然后从 stdin 或 `-f/--filename` 读取。
+- `runJSONLStream`（`jp.go:145`）：用 `bufio.Reader.ReadString('\n')` 逐行读取，每读完一行立即求值并输出，实现 stdin 未关闭时的流式即时输出。
+
+具体行为：
+
+| 要求 | 处理方式 |
+|---|---|
+| `--jsonl` + stdin/`-f` 逐行读 JSON | `runJSONL` 按 flag 选择 reader |
+| 按序紧凑输出（含 null） | 每行 `json.Marshal(result)`，`nil` 序列化为 `null` |
+| 空白行跳过但计入物理行号 | `lineNo++` 在跳过判断之前，错误信息带行号 |
+| LF/CRLF/末行无换行 | 依次 `TrimSuffix("\n")`、`TrimSuffix("\r")`，EOF 带残余数据仍处理 |
+| 空输入不输出、退出 0 | 首读即 EOF+空串时 break |
+| 坏 JSON 立即报错、非零退出 | 行内 `json.Unmarshal` 失败即 `errMsg` + `return 2` |
+| 表达式只编译一次 | `jmespath.Compile` 一次，逐行 `compiled.Search` |
+| 旧模式不变 | 抽出 `runSingleStream`，逻辑与原实现逐行一致 |
+
+为可测性把 `errMsg` 的目标改为包级 `var stderr io.Writer = os.Stderr`（默认仍指向 `os.Stderr`），并把旧模式核心逻辑抽成 `runSingleStream`（`jp.go:211`）。
+
+## 回归测试
+
+新增 `jp_test.go`，覆盖：顺序/紧凑输出、null（字段 null、缺失 key、`null` 记录）、空白行跳过与物理行号（错误信息断言 `line 3`）、LF/CRLF/末行无换行、空输入、坏 JSON 非零退出且流式已输出首条、表达式语法错误在读取输入前报错、旧模式（基本搜索/unquoted/compact vs indent/null/坏 JSON）、以及经 `runMain` 的 `--jsonl -f`、`--jsonl` stdin、旧模式 `-f`、缺参数等端到端接线。
+
+## 验证结果
+
+- `go build ./...` ✅
+- `go vet ./...` ✅
+- `go test ./...` ✅ `ok github.com/jmespath/jp`
+- `go test -coverprofile=coverage.out ./...` ✅ **实测覆盖率 68.1%**（语句覆盖）
+- 现有 bats CLI 用例 `test/vendor/bats/libexec/bats test/cases` ✅ 11 项全部通过（旧模式 + help 输出兼容性）
+- 手工冒烟验证 stdin / `-f` / null / 空白行 / CRLF / 空输入 / 坏 JSON 行为均符合预期
+
+未执行 CI 的编译/部署/功能测试阶段，也未执行 AB/CD。工作产物仅 `jp.go`（修改）与 `jp_test.go`（新增），`coverage.out` 为运行命令产生的覆盖文件。

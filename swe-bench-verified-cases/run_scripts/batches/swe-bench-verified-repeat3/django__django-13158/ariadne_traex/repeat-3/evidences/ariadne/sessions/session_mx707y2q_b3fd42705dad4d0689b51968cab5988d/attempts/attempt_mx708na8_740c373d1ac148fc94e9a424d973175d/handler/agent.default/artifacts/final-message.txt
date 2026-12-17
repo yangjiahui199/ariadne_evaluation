@@ -1,0 +1,31 @@
+## 修复完成
+
+### 根因
+`QuerySet.none()` 通过 `Query.set_empty()` 在查询的 `where` 子句中添加 `NothingNode`（`django/db/models/sql/query.py:1778`）。普通查询编译时 `WHERE` 子句会触发 `EmptyResultSet`，从而返回空结果。但组合查询（`union()`/`intersection()`/`difference()`）在编译时走 `SQLCompiler.get_combinator_sql()`（`django/db/models/sql/compiler.py:433`），该路径只编译 `combined_queries` 中的子查询，完全忽略外层查询的 `where`，因此 `none()` 标记被丢弃，返回了全部结果。
+
+### 修改
+`django/db/models/sql/compiler.py` — 在 `get_combinator_sql()` 开头检查外层查询是否为空，为空则抛出 `EmptyResultSet`，交由既有的 `execute_sql()` 异常处理返回空结果集：
+
+```python
+def get_combinator_sql(self, combinator, all):
+    if self.query.is_empty():
+        raise EmptyResultSet
+    features = self.connection.features
+    ...
+```
+
+该检查位于 `as_sql()` 的后端特性检查之后，因此不影响不支持相应组合操作的后端原有的 `NotSupportedError` 行为；非组合查询路径完全不变。`combined_queries` 中子查询的空集处理（`if not query.is_empty()`）也保持不变。
+
+### 验证
+- 复现脚本（修复前 `qs1.union(qs2).none()` 返回 4 条，修复后 0 条），并验证：
+  - `union/intersection/difference` + `none()` 的 `list()`、`count()`、`exists()`、切片、`values()/values_list()`、作为子查询均为空；
+  - 普通 `none()`、空子查询 union/intersection/difference、`none().union(qs)` 等既有语义不变；
+  - 报告中的 `ModelMultipleChoiceField(union(...), required=False)` 空表单提交：`cleaned_data` 为空且 m2m 计数为 0。
+- 规定测试命令及结果：
+  - `.swe-bench/run-tests` → **Ran 31 tests, OK (skipped=2)**
+  - `.swe-bench/run-tests queries` → **Ran 388 tests, OK (skipped=13, expected failures=2)**
+  - `.swe-bench/run-tests aggregation model_forms` → **Ran 286 tests, OK (skipped=2)**
+  - `.swe-bench/run-tests queries.test_explain filtered_relation forms_tests.field_tests.test_multiplechoicefield model_forms.test_modelchoicefield` → **Ran 100 tests, OK (skipped=7)**
+
+### 最终改动
+仅一个源文件：`django/db/models/sql/compiler.py`（+2 行），工作区 `git status` 仅显示该修改，未改动测试文件。

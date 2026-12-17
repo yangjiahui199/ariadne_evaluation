@@ -1,0 +1,162 @@
+===== rule-review/attempts/0004/meta.json =====
+{
+  "stage": "rule_review",
+  "attempt": "0004",
+  "task": "对本次 Decode from struct to map 回归测试的实际代码变更做本地 review，验证覆盖嵌套标签、squash、显式 TagName 与 nil/时间类型叶子值四类场景；不跳过旧用例、不放宽既有断言、不使用真实外部服务。",
+  "status": "passed",
+  "baseline_head": "7fc623588ea2fe751b2545640e1177931a7f40ef",
+  "baseline_snapshot": "fa6d62ac9173622b3955eb5e1ae0b6a57efd69802a32b4e8c095b928413f80e3",
+  "source_snapshot": "1b199e222895b12edc64cbdc15d44b1731dab15351939aa142b5e9cb1a82b84b",
+  "review_snapshot": "5dfcfdf548a42e5a38d8121c70619c0e41e8066e81854c083c60f0dd304c5fa9",
+  "review_snapshot_generated_at": "2026-12-05T15:53:54Z",
+  "files_reviewed": [
+    "mapstructure.go",
+    "mapstructure_test.go",
+    "README.md",
+    "go.mod"
+  ],
+  "rule_report_ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0004/review.md",
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/rule-review/attempts/0004/review.md"
+  ],
+  "checks": {
+    "nested_tags": "passed",
+    "squash": "passed",
+    "explicit_tag_name": "passed",
+    "nil_and_time_leaf_values": "passed",
+    "no_skipped_old_cases": "passed",
+    "no_relaxed_assertions": "passed",
+    "no_external_services": "passed",
+    "map_to_struct_unchanged": "passed",
+    "no_new_dependencies": "passed"
+  }
+}
+
+===== rule-review/attempts/0004/review.md =====
+# Rule review (attempt 0004)
+
+Scope: local review of the working-tree diff of `mapstructure.go`, `mapstructure_test.go`
+and `README.md`, plus a dependency check against `go.mod`. Verdict: **PASS** — no rule
+violations found, and the four regression scenarios requested by the assignment are all
+covered by new tests that actually run and pass.
+
+## 1. Files touched
+
+`git diff --stat` shows exactly three tracked files modified, with **0 deletions**:
+
+| file | change |
+| --- | --- |
+| `mapstructure.go` | +38 lines (struct→map pointer expansion + one reflect helper) |
+| `mapstructure_test.go` | +345 lines (test types + 8 new test funcs, `"time"` stdlib import) |
+| `README.md` | +24 lines (documentation of struct→map pointer behavior) |
+
+No other tracked files changed. `go.mod` is untouched (`module github.com/mitchellh/mapstructure`,
+`go 1.14`, no `require` block, no `go.sum`). **No new dependency introduced.**
+
+## 2. mapstructure.go — what changed
+
+Two hunks, both in the struct→map direction (`decodeMapFromStruct`):
+
+1. A guarded dereference added before the `switch v.Kind()` dispatch:
+
+   ```go
+   if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
+       structHasTaggedField(v.Elem().Type(), d.config.TagName) {
+       v = v.Elem()
+   }
+   ```
+
+   This only fires for **non-nil pointers to structs that have at least one exported field
+   carrying a non-empty config tag**. Such values are dereferenced and then recursively
+   expanded into a nested map by the existing `case reflect.Struct` branch.
+
+2. New helper `structHasTaggedField(t reflect.Type, tagName string) bool` added after
+   `decodeStructFromMap`. It iterates exported fields (`f.PkgPath == ""`) and returns true
+   on the first non-empty `f.Tag.Get(tagName)`. Pure `reflect`, no new imports.
+
+## 3. Four-scenario coverage verification
+
+| Scenario | Code path exercised | New test(s) |
+| --- | --- | --- |
+| 嵌套标签 (nested tags) | tagged pointer → nested map, single and multi level | `TestDecode_TaggedPointerStructToMap`, `TestDecode_TaggedPointerStructToMap_MultiLevel` |
+| squash | tagged pointer inside a `,squash`-flattened embedded struct is expanded and merged | `TestDecode_TaggedPointerSquash_StructToMap` |
+| 显式 TagName | `DecoderConfig.TagName = "custom"` drives both tag detection and nested keys | `TestDecode_TaggedPointerStructToMap_CustomTagName` |
+| nil/时间类型叶子值 | nil pointers, `*time.Time`, and scalar pointers are preserved as leaves; nil never panics | `TestDecode_TaggedPointerStructToMap_NilAndUntagged`, `TestDecode_NilPointerInSquashContainer`, `TestDecode_TimePointerPreserved`, `TestDecode_ScalarPointersPreserved` |
+
+Leaf-preservation reasoning (why the guard is correct):
+
+- `*time.Time` is a pointer to a struct, but `time.Time` has only unexported fields, so
+  `structHasTaggedField` returns false and the pointer is written as-is.
+- `*int`/`*string`/`*bool` fail `v.Elem().Kind() == reflect.Struct`, so they stay leaf pointers.
+- A `*UntaggedInner` with no config tags returns false, so it stays a pointer value.
+- `!v.IsNil()` short-circuits before any `Elem()` dereference, so a nil pointer falls through
+  to the `default` branch and is written as nil — including inside a `,squash` container.
+
+## 4. No skipped old cases / no relaxed assertions / no external services
+
+- The full suite command is `go test -count=1 ./...` with no `-run`/`-skip` filter and no
+  `t.Skip` in the new tests; `-count=1` disables test caching. All existing tests ran and passed.
+- The diff is insertions-only (407 insertions, 0 deletions): no existing test assertion was
+  removed, weakened, or re-scoped.
+- `go.mod` has no `require`/`replace` and no `go.sum`; the only new import is the stdlib
+  `"time"`. No external service, network, or third-party dependency is used.
+
+## 5. Reverse decode (map→struct) untouched
+
+The only diff hunk whose context mentions `decodeStructFromMap` is the addition of the new
+helper *after* that function's closing brace; `decodeStructFromMap`'s body is not modified.
+No `decode*FromMap` logic changed. **map→struct reverse decoding rules are unchanged.**
+
+## 6. Minor observations (non-blocking, within scope)
+
+- `structHasTaggedField` treats any non-empty tag value (including `mapstructure:"-"`) as a
+  "config tag". A pointer to a struct whose only tagged field is `-` would be expanded into a
+  (possibly empty) nested map instead of being preserved as a pointer. This matches the
+  documented contract and does not affect the map→struct direction, panic safety, or deps.
+- The helper inspects only *direct* exported fields (it does not recurse into anonymous fields),
+  so pointers to structs that are only transitively tagged are not expanded — consistent with
+  the tests and README wording.
+
+## Verdict
+
+The changes are confined to the struct→map leaf-preservation behavior and add the four
+requested regression scenarios; they do not alter map→struct decoding, skip no existing cases,
+relax no existing assertions, and introduce no dependencies. PASS.
+
+===== unit-test/attempts/0004/meta.json =====
+{
+  "stage": "unit_test",
+  "attempt": "0004",
+  "task": "执行 go test -count=1 ./... 实际发现并运行新增回归用例，验证覆盖嵌套标签、squash、显式 TagName 与 nil/时间类型叶子值四类场景；不跳过旧用例、不放宽既有断言、不使用真实外部服务；保存命令字符串、退出码与测试结果。",
+  "command": "go test -count=1 ./...",
+  "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/mapstructure-tagged-pointer-map-multi/ariadne_summary_only_context/repeat-1/workspace",
+  "exit_code": 0,
+  "status": "passed",
+  "go_version": "go version go1.24.4 linux/amd64",
+  "head": "7fc623588ea2fe751b2545640e1177931a7f40ef",
+  "source_snapshot": "1b199e222895b12edc64cbdc15d44b1731dab15351939aa142b5e9cb1a82b84b",
+  "test_snapshot": "7776d9a7e848b2531a986ee31ba54de0129ea527f662f347f7b051d8cee114b0",
+  "test_snapshot_generated_at": "2026-12-05T15:53:54Z",
+  "coverage_scope": "github.com/mitchellh/mapstructure (all packages, statements)",
+  "statement_coverage_percent": 89.4,
+  "coverage_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/coverage.out",
+  "unit_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/test.log",
+  "evidence_refs": [
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/test.log",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/exit_code.txt",
+    "artifacts/dev-flow/ci-tests/unit-test/attempts/0004/coverage.out"
+  ],
+  "new_tests_passed": [
+    "TestDecode_TaggedPointerStructToMap",
+    "TestDecode_TaggedPointerStructToMap_MultiLevel",
+    "TestDecode_TaggedPointerStructToMap_NilAndUntagged",
+    "TestDecode_TaggedPointerSquash_StructToMap",
+    "TestDecode_TaggedPointerStructToMap_CustomTagName",
+    "TestDecode_TimePointerPreserved",
+    "TestDecode_ScalarPointersPreserved",
+    "TestDecode_NilPointerInSquashContainer"
+  ]
+}
+
+===== unit-test/attempts/0004/exit_code.txt =====
+EXIT_CODE=0

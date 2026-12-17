@@ -1,0 +1,81 @@
+修复完成，所有变更保留在工作区（未提交、未 push）。
+
+## 根因与修复
+
+`django/db/migrations/serializer.py` 中有两处丢失内部类限定：
+
+1. **`DeconstructableSerializer._serialize_path()`**：原实现 `path.rsplit(".", 1)` 把 `test1.models.Outer.Inner` 拆成模块 `test1.models.Outer`，生成非法导入 `import test1.models.Outer`。现改为：若按最后一个点得到的模块不在 `sys.modules` 中，则从长到短寻找真正已加载的模块前缀（`test1.models`），字段引用保留完整路径。
+2. **`TypeSerializer`**：原用 `self.value.__name__` 序列化类对象，导致 `EnumField(enum=Thing.State)` 中的枚举类变成 `test1.models.State`。现改用 `__qualname__`（`test1.models.Thing.State`）；对含 `<locals>` 的局部类回退到 `__name__`，保持原有行为不变。
+
+均为通用逻辑，无示例类名硬编码。
+
+## 源码 diff（`git diff django/db/migrations/serializer.py`）
+
+```diff
+@@ -6,6 +6,7 @@ import enum
+ import functools
+ import math
+ import re
++import sys
+ import types
+ import uuid
+@@ -91,6 +92,17 @@ class DeconstructableSerializer(BaseSerializer):
+     @staticmethod
+     def _serialize_path(path):
+         module, name = path.rsplit(".", 1)
++        if module not in sys.modules:
++            # The path may contain inner classes (e.g.
++            # "app.models.Outer.Inner"), so look for the longest prefix that
++            # is a loaded module instead of using the last dot as separator.
++            parts = path.split(".")
++            for index in range(len(parts) - 2, 0, -1):
++                candidate = ".".join(parts[:index])
++                if candidate in sys.modules:
++                    module = candidate
++                    name = ".".join(parts[index:])
++                    break
+         if module == "django.db.models":
+@@ -266,10 +278,15 @@ class TypeSerializer(BaseSerializer):
+         if hasattr(self.value, "__module__"):
+             module = self.value.__module__
++            name = self.value.__qualname__
++            if '<locals>' in name:
++                # Classes defined in a local scope cannot be imported, so
++                # fall back to the simple name.
++                name = self.value.__name__
+             if module == builtins.__name__:
+-                return self.value.__name__, set()
++                return name, set()
+             else:
+-                return "%s.%s" % (module, self.value.__name__), {"import %s" % module}
++                return "%s.%s" % (module, name), {"import %s" % module}
+```
+
+新增回归测试 `tests/migrations/test_serializer.py`（3 个用例，覆盖字段内部类、内部枚举类、含内部类参数的字段及其往返序列化）。
+
+## 验收证据
+
+**运行中的序列化结果**（真实 app `test1.models`，修复后）：
+
+```
+field(Outer.Inner): ('test1.models.Outer.Inner(max_length=20)', {'import test1.models'})
+field(EnumField(enum=Thing.State)): ('test1.models.EnumField(enum=test1.models.Thing.State, max_length=20)', {'import test1.models'})
+type(Thing.State): ('test1.models.Thing.State', {'import test1.models'})
+```
+
+生成的迁移文件现在包含 `import test1.models`，引用 `test1.models.Outer.Inner(...)`、`test1.models.ModelWithInnerField.Inner(...)`、`test1.models.Thing.State`；`migrate` 实际执行 `Applying test1.0001_initial... OK`，`makemigrations --check` 无残留变更。
+
+**测试命令与结果**：
+
+- `./.swe-bench/run-tests` → `Ran 46 tests ... OK`
+- `./.swe-bench/run-tests migrations.test_serializer` → `Ran 49 tests ... OK`
+- `./.swe-bench/run-tests migrations`（整个 migrations 包）→ `Ran 524 tests ... OK`
+
+**工作区状态**：
+
+```
+ M django/db/migrations/serializer.py
+ A tests/migrations/test_serializer.py
+```
+
+修改保留在工作区，未提交、未发布。

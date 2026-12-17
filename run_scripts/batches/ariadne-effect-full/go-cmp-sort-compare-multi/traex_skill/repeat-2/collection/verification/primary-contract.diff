@@ -1,0 +1,216 @@
+--- previous/cmp/cmpopts/sort.go
++++ primary-contract/cmp/cmpopts/sort.go
+@@ -14,30 +14,43 @@
+ )
+ 
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+-// The less function must be of the form "func(T, T) bool" which is used to
+-// sort any slice with element type V that is assignable to T.
++// The less function must be of the form "func(T, T) bool" or
++// "func(T, T) int" which is used to sort any slice with element type V that
++// is assignable to T.
+ //
+-// The less function must be:
++// For a less function of the form "func(T, T) bool", it must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+ //   - Irreflexive: !less(x, x)
+ //   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
+ //
+-// The less function does not have to be "total". That is, if !less(x, y) and
+-// !less(y, x) for two elements x and y, their relative order is maintained.
++// A bool less function does not have to be "total". That is, if !less(x, y)
++// and !less(y, x) for two elements x and y, their relative order is
++// maintained.
++//
++// For a compare function of the form "func(T, T) int", the result is
++// interpreted as:
++//   - negative if x should sort before y,
++//   - zero if x and y are equal,
++//   - positive if x should sort after y.
++//
++// Elements that compare equal have their relative order maintained (that is,
++// the sort is stable). SortSlices does not modify the input slices in place.
+ //
+ // SortSlices can be used in conjunction with [EquateEmpty].
+ func SortSlices(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	isLess := function.IsType(vf.Type(), function.Less)
++	if (!isLess && !function.IsType(vf.Type(), function.Compare)) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ss := sliceSorter{vf.Type().In(0), vf}
++	ss := sliceSorter{vf.Type().In(0), vf, isLess}
+ 	return cmp.FilterValues(ss.filter, cmp.Transformer("cmpopts.SortSlices", ss.sort))
+ }
+ 
+ type sliceSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in     reflect.Type  // T
++	fnc    reflect.Value // func(T, T) bool or func(T, T) int
++	isLess bool          // fnc is a "func(T, T) bool" less function
+ }
+ 
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+@@ -68,7 +81,7 @@
+ 	for i := 1; i < v.Len(); i++ {
+ 		if ss.less(v, i-1, i) {
+ 			// Check that first and last elements in v[start:i] are equal.
+-			if start >= 0 && (ss.less(v, start, i-1) || ss.less(v, i-1, start)) {
++			if start >= 0 && !ss.equal(v, start, i-1) {
+ 				panic(fmt.Sprintf("incomparable values detected: want equal elements: %v", v.Slice(start, i)))
+ 			}
+ 			start = -1
+@@ -79,7 +92,18 @@
+ }
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i), v.Index(j)
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ss.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ss.isLess {
++		return out.Bool()
++	}
++	return out.Int() < 0
++}
++func (ss sliceSorter) equal(v reflect.Value, i, j int) bool {
++	if ss.isLess {
++		return !ss.less(v, i, j) && !ss.less(v, j, i)
++	}
++	vx, vy := v.Index(i), v.Index(j)
++	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Int() == 0
+ }
+ 
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+--- previous/cmp/cmpopts/util_test.go
++++ primary-contract/cmp/cmpopts/util_test.go
+@@ -173,6 +173,29 @@
+ 		wantEqual: true,
+ 		reason:    "no panics because SortSlices used with valid less function; equal because EquateNaNs is used",
+ 	}, {
++		label: "SortSlices",
++		x:     []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
++		y:     []int{1, 0, 5, 2, 8, 9, 4, 3, 6, 7},
++		opts: []cmp.Option{
++			SortSlices(func(x, y int) int { return x - y }),
++		},
++		wantEqual: true,
++		reason:    "equal because SortSlices sorts the slices with a compare function",
++	}, {
++		label: "SortSlices",
++		x:     []int{2, 2, -1, 3, 3, 4},
++		y:     []int{4, 3, 2, -1, 3, 2},
++		opts: []cmp.Option{
++			SortSlices(func(x, y int) int {
++				if x == -1 || y == -1 {
++					return 0
++				}
++				return x - y
++			}),
++		},
++		wantPanic: true,
++		reason:    "panics because SortSlices used with non-transitive compare function",
++	}, {
+ 		label: "SortMaps",
+ 		x: map[time.Time]string{
+ 			time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC): "0th birthday",
+@@ -1137,6 +1160,46 @@
+ 	}
+ }
+ 
++func TestSortSlicesCompare(t *testing.T) {
++	// A "func(T, T) int" compare function must sort with negative meaning
++	// less, preserve stable order for zero results, and not mutate the input.
++	tests := []struct {
++		label string
++		fnc   interface{}
++		in    interface{}
++		want  interface{}
++	}{{
++		label: "IntCompare",
++		fnc:   func(x, y int) int { return x - y },
++		in:    []int{3, 1, 4, 1, 5, 9, 2, 6},
++		want:  []int{1, 1, 2, 3, 4, 5, 6, 9},
++	}, {
++		label: "StableOnEqual",
++		fnc:   func(x, y string) int { return len(x) - len(y) },
++		in:    []string{"bb", "aa", "c", "dd"},
++		want:  []string{"c", "bb", "aa", "dd"},
++	}}
++	for _, tt := range tests {
++		t.Run(tt.label, func(t *testing.T) {
++			vf := reflect.ValueOf(tt.fnc)
++			ss := sliceSorter{in: vf.Type().In(0), fnc: vf, isLess: false}
++
++			// Snapshot the input to verify it is not modified in place.
++			in := reflect.ValueOf(tt.in)
++			before := reflect.MakeSlice(in.Type(), in.Len(), in.Len())
++			reflect.Copy(before, in)
++
++			got := ss.sort(tt.in)
++			if diff := cmp.Diff(tt.want, got); diff != "" {
++				t.Errorf("sort() mismatch (-want +got):\n%s", diff)
++			}
++			if diff := cmp.Diff(before.Interface(), tt.in); diff != "" {
++				t.Errorf("sort() modified input in place (-before +after):\n%s", diff)
++			}
++		})
++	}
++}
++
+ func TestPanic(t *testing.T) {
+ 	args := func(x ...interface{}) []interface{} { return x }
+ 	tests := []struct {
+@@ -1185,11 +1248,16 @@
+ 		wantPanic: "margin must be a non-negative number",
+ 		reason:    "negative duration is invalid",
+ 	}, {
++		label:  "SortSlices",
++		fnc:    SortSlices,
++		args:   args(strings.Compare),
++		reason: "func(x, y string) int is a valid compare function",
++	}, {
+ 		label:     "SortSlices",
+ 		fnc:       SortSlices,
+-		args:      args(strings.Compare),
++		args:      args(func(x, y string) float64 { return 0 }),
+ 		wantPanic: "invalid less function",
+-		reason:    "func(x, y string) int is wrong signature for less",
++		reason:    "func(x, y string) float64 is wrong signature for less or compare",
+ 	}, {
+ 		label:     "SortSlices",
+ 		fnc:       SortSlices,
+--- previous/cmp/internal/function/func.go
++++ primary-contract/cmp/internal/function/func.go
+@@ -22,17 +22,20 @@
+ 	trbFunc // func(T, R) bool
+ 	tibFunc // func(T, I) bool
+ 	trFunc  // func(T) R
++	ttiFunc // func(T, T) int
+ 
+ 	Equal             = ttbFunc // func(T, T) bool
+ 	EqualAssignable   = tibFunc // func(T, I) bool; encapsulates func(T, T) bool
+ 	Transformer       = trFunc  // func(T) R
+ 	ValueFilter       = ttbFunc // func(T, T) bool
+ 	Less              = ttbFunc // func(T, T) bool
++	Compare           = ttiFunc // func(T, T) int
+ 	ValuePredicate    = tbFunc  // func(T) bool
+ 	KeyValuePredicate = trbFunc // func(T, R) bool
+ )
+ 
+ var boolType = reflect.TypeOf(true)
++var intType = reflect.TypeOf(int(0))
+ 
+ // IsType reports whether the reflect.Type is of the specified function type.
+ func IsType(t reflect.Type, ft funcType) bool {
+@@ -59,6 +62,10 @@
+ 		}
+ 	case trFunc: // func(T) R
+ 		if ni == 1 && no == 1 {
++			return true
++		}
++	case ttiFunc: // func(T, T) int
++		if ni == 2 && no == 1 && t.In(0) == t.In(1) && t.Out(0) == intType {
+ 			return true
+ 		}
+ 	}

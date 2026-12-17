@@ -1,0 +1,201 @@
+=== implement changes.diff ===
+diff --git a/color.go b/color.go
+index b2795fe..5f6b715 100644
+--- a/color.go
++++ b/color.go
+@@ -248,13 +248,69 @@ func (c *Color) Add(value ...Attribute) *Color {
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// Fprint writes up to three segments: the ANSI prefix (c.format(), for example
++// "\x1b[31m"), the formatted operands, and the reset sequence "\x1b[0m". When
++// color is enabled, the returned n is the real sum of the bytes actually
++// written for all three segments (prefix + operands + reset); when color is
++// disabled, no prefix or reset sequence is written and n counts only the
++// formatted operands. The count is always in bytes, never in characters or
++// runes: multi-byte UTF-8 content and complex formatting are counted with the
++// len([]byte(...)) convention, not with utf8.RuneCountInString.
++//
++// If any of the three writes fails, Fprint returns the first write error and
++// stops immediately without writing any remaining segments: a prefix error
++// writes no operands or reset sequence, and an operands error writes no reset
++// sequence. The returned n is the cumulative number of bytes actually written
++// up to and including the failing write, so a partial write reported by the
++// underlying writer is included. When color is disabled, an operands write
++// error is propagated the same way.
++//
++// The formatted operands are produced by fmt.Fprint and are byte-for-byte
++// identical to fmt.Fprint writing to the same writer without color; the
++// low-level SetWriter(io.Writer) *Color, UnsetWriter(io.Writer) and
++// Fprint(io.Writer, ...interface{}) (int, error) signatures are unchanged.
++//
++//	// Color enabled: n equals prefix + body + reset bytes.
++//	c := New(FgRed)
++//	c.EnableColor() // force color on, independent of terminal detection
++//	var buf bytes.Buffer
++//	n, _ := c.Fprint(&buf, "héllo 世界")
++//	// buf.String() == "\x1b[31mhéllo 世界\x1b[0m", n == len(buf.String())
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{w: w}
++	c.SetWriter(cw)
++	if cw.err == nil {
++		fmt.Fprint(cw, a...)
++	}
++	if cw.err == nil {
++		c.UnsetWriter(cw)
++	}
+ 
+-	return fmt.Fprint(w, a...)
++	return cw.n, cw.err
++}
++
++// countingWriter wraps an io.Writer and tracks the number of bytes actually
++// written to it and the first write error encountered. It is used by Fprint
++// and Fprintf to report the real bytes received by the underlying writer,
++// including the ANSI prefix and reset sequences, and to propagate the first
++// write error together with the cumulative byte count up to the failing write.
++type countingWriter struct {
++	w   io.Writer
++	n   int
++	err error
++}
++
++func (cw *countingWriter) Write(p []byte) (int, error) {
++	n, err := cw.w.Write(p)
++	cw.n += n
++	if err != nil && cw.err == nil {
++		cw.err = err
++	}
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +327,51 @@ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// Fprintf writes up to three segments: the ANSI prefix (c.format(), for
++// example "\x1b[31m"), the formatted output, and the reset sequence "\x1b[0m".
++// When color is enabled, the returned n is the real sum of the bytes actually
++// written for all three segments (prefix + formatted output + reset); when
++// color is disabled, no prefix or reset sequence is written and n counts only
++// the formatted output. The count is always in bytes, never in characters or
++// runes: complex format strings (for example "%s=%05d %.3f %-8s") and
++// multi-byte UTF-8 content are counted with the len([]byte(...)) convention,
++// not with utf8.RuneCountInString.
++//
++// If any of the three writes fails, Fprintf returns the first write error and
++// stops immediately without writing any remaining segments: a prefix error
++// writes no formatted output or reset sequence, and a formatted output error
++// writes no reset sequence. The returned n is the cumulative number of bytes
++// actually written up to and including the failing write, so a partial write
++// reported by the underlying writer is included. When color is disabled, a
++// formatted output write error is propagated the same way.
++//
++// The formatted output is produced by fmt.Fprintf and is byte-for-byte
++// identical to fmt.Fprintf writing to the same writer without color; the
++// low-level SetWriter(io.Writer) *Color, UnsetWriter(io.Writer) and
++// Fprintf(io.Writer, string, ...interface{}) (int, error) signatures are
++// unchanged.
++//
++//	// Color enabled: n equals prefix + body + reset bytes.
++//	c := New(FgRed)
++//	c.EnableColor() // force color on, independent of terminal detection
++//	var buf bytes.Buffer
++//	n, _ := c.Fprintf(&buf, "%s=%05d", "héllo 世界", 42)
++//	// buf.String() == "\x1b[31mhéllo 世界=00042\x1b[0m", n == len(buf.String())
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{w: w}
++	c.SetWriter(cw)
++	if cw.err == nil {
++		fmt.Fprintf(cw, format, a...)
++	}
++	if cw.err == nil {
++		c.UnsetWriter(cw)
++	}
+ 
+-	return fmt.Fprintf(w, format, a...)
++	return cw.n, cw.err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+diff --git a/color_test.go b/color_test.go
+index 586039b..6c85082 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,10 +2,12 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+ 	"testing"
++	"unicode/utf8"
+ 
+ 	"github.com/mattn/go-colorable"
+ )
+@@ -536,6 +538,391 @@ func TestIssue218(t *testing.T) {
+ 	}
+ }
+ 
++func TestColor_Fprint_BytesCount(t *testing.T) {
++	enabled := New(FgRed)
++	enabled.EnableColor()
++
++	enabledMulti := New(FgRed, Bold)
++	enabledMulti.EnableColor()
++
++	disabledLocal := New(FgRed)
++	disabledLocal.DisableColor()
++
++	disabledGlobal := New(FgRed)
++
++	tests := []struct {
++		name    string
++		color   *Color
++		args    []interface{}
++		noColor bool
++		want    string
++	}{
++		{
++			name:    "enabled counts prefix and reset",
++			color:   enabled,
++			args:    []interface{}{"hello"},
++			noColor: false,
++			want:    "\x1b[31mhello\x1b[0m",
++		},
++		{
++			name:    "enabled multiple attributes and operands",
++			color:   enabledMulti,
++			args:    []interface{}{"a", 1, "b"},
++			noColor: false,
++			want:    "\x1b[31;1ma1b\x1b[0m",
++		},
++		{
++			name:    "disabled via DisableColor counts body only",
++			color:   disabledLocal,
++			args:    []interface{}{"hello"},
++			noColor: false,
++			want:    "hello",
++		},
++		{
++			name:    "disabled via global NoColor counts body only",
++			color:   disabledGlobal,
++			args:    []interface{}{"hello"},
++			noColor: true,
++			want:    "hello",
++		},

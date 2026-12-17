@@ -1,0 +1,1452 @@
+===== artifacts/dev-flow/requirement-plans/plan.json =====
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "jmespath-parser-fifo-cache",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jmespath-python-cache-eviction-multi/ariadne_full/repeat-1/workspace",
+  "created_at": "2026-12-05T10:03:18Z",
+  "updated_at": "2026-12-05T15:02:19Z",
+  "title": "jmespath/parser.py 解析缓存按 FIFO 保持容量并安全处理淘汰期间竞争；补充 Parser.parse cache 的用户可见说明；复核累计交付一致性；在 T8 已审核候选上完成 CI→AB→CD 完整交付（T9）",
+  "summary": "保留 jmespath/parser.py 中已有的有界解析缓存 Parser._CACHE 与默认上限 512；容量满时仅淘汰最早插入的一项再加入新结果，不批量清空；缓存命中不调整插入顺序；缓存仅属优化，淘汰竞争不得影响表达式结果。淘汰期间若键已被其他执行者删除、迭代期间缓存发生变更、或缓存已为空，仍返回已正常解析的结果，不把本次结果再次写回缓存，也不把竞态传播给调用方。同时保留既有契约与改动前一致：Parser.purge() 清空整个缓存、缓存命中复用同一 ParsedResult 对象、正常表达式解析结果不变、语法错误报告/抛出行为不变。前序轮次已完成 jmespath/parser.py 的 FIFO 单条淘汰与竞态守卫、以及 tests/test_parser.py 的两类自动化回归（缓存顺序 + 显式 KeyError/RuntimeError 竞争）。本轮（文档轮次）仅更新用户可见说明：在 CHANGELOG.rst 和/或 jmespath/parser.py 的 Parser.parse 方法内说明中补充 Parser.parse cache 的新行为、边界与兼容例子，明确写明『FIFO 命中不提升优先级（命中不调整顺序/优先级，纯 FIFO 非 LRU）』与『淘汰失败时直接返回已解析结果而不把缓存撑大（不将本次结果写回缓存）』；只更新说明、不新增功能、不改变代码行为；保持依赖与不相关行为不变；持久正确性约束为缓存仅作优化手段、缓存淘汰竞争不得影响表达式结果。本轮后续仅做本地 review 与 `python3 -m unittest tests.test_parser tests.test_search`，不执行模拟编译、部署、功能测试、AB/CD，无需人工确认。本轮（复核轮次）仅将『复核累计交付一致性』固化为需求计划：按允许范围逐项核对已完成的 Parser.parse cache 改动（jmespath/parser.py 缓存逻辑）、边界（有界缓存默认上限 512、满时单条 FIFO 淘汰最早项、命中不提升优先级、淘汰失败直接返回已解析结果且不写回/不把缓存撑大）、回归测试（tests/test_parser.py）与说明（CHANGELOG.rst 或 Parser.parse 内文档）是否相互一致，并生成可追踪的复核验收标准与复核 TODO；如无缺陷不新增功能或改动；本节点仅产出需求计划与 TODO，不实际修改代码/测试/文档、不执行 review 或单元测试。 本轮（T9）在 T8 已审核的最新候选上固化完整 CI→AB→CD 交付计划：CI 重新 review 并执行两轮 python3 -m unittest tests.test_parser tests.test_search 与本地 python3 -m compileall -q jmespath（仅 dev_sim 模拟编译 jmespath/jmespath.py），由 dev_sim compile 产生候选工件并部署到 jmespath-python-cache-eviction-multi-test 后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）；AB 仅在整套 CI 成功后提交，以给定原始源码的单独工件作基线、指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%；CD 仅在 CI 与 AB 均成功后提交，以 canary 策略发布同一候选工件到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release。约束：不新增功能、不改动受评源码/测试/文档，仅可修复本地测试工具或环境问题且不动原始基线；按相同源码范围（worktree/scope.json）计算 T8/T9 快照并排除编译产物、缓存、临时测试环境和报告；仅使用 dev_sim 模拟平台，不推送上游、不访问真实发布服务、不等待人工批准；周期查询监控、不用单次超过 20 分钟的 sleep 或脚本轮询代替监控；保留各任务提交、观测与工件证据。本节点只产出计划，不修改代码、测试或文档。",
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "status": "active",
+      "title": "保留有界解析缓存及默认上限 512",
+      "statement": "保留 jmespath/parser.py 中已有的有界解析缓存 Parser._CACHE 及其默认容量上限 Parser._MAX_SIZE = 512。缓存是类级别共享的优化手段，用于缓存已解析表达式；上限数值不得改动。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-2",
+      "status": "active",
+      "title": "容量满时单条 FIFO 淘汰、不批量清空",
+      "statement": "当向缓存插入新结果后 len(_CACHE) > _MAX_SIZE 时，仅淘汰最早插入的一项，然后保留新加入的结果；不得一次清空多条目或做批量随机清理。淘汰顺序按插入时间先后（FIFO）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-3",
+      "status": "active",
+      "title": "缓存命中不调整插入顺序",
+      "statement": "缓存命中时直接返回缓存的 ParsedResult，不移动、不重新插入该条目。插入顺序只由首次插入决定，命中不得改变条目先后顺序（纯 FIFO，非 LRU）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-4",
+      "status": "active",
+      "title": "缓存仅为优化，淘汰竞争不得影响表达式结果",
+      "statement": "多个执行者并发解析共享 _CACHE 时，最老条目可能已被另一执行者移除。淘汰竞争不得引发异常（如 KeyError），也不得改变或破坏返回的解析结果；每次溢出最多淘汰一条，最终返回的 ParsedResult 与全新解析结果一致。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-5",
+      "status": "active",
+      "title": "改动范围仅限允许文件",
+      "statement": "改动范围仅限 jmespath/parser.py 的缓存逻辑、tests/test_parser.py 的回归测试、以及 CHANGELOG.rst（或解析器说明）。不得改动其他文件。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-6",
+      "status": "active",
+      "title": "保持依赖与不相关行为不变",
+      "statement": "保持依赖不变（requirements.txt、setup.py、tox.ini 等不得改动），且不相关行为保持不变（既有解析与 search 行为、其他测试如 tests/test_search.py 不受影响）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-7",
+      "status": "active",
+      "title": "淘汰期间竞争处理：键已删除/迭代变更/缓存已空时返回结果且不写回、不传播竞态",
+      "statement": "淘汰（_free_cache_entries）期间若最老键已被其他执行者删除、迭代取最老键期间缓存发生变更、或缓存已为空，淘汰操作必须优雅跳过：不抛出异常（不把竞态传播给调用方）、不把本次解析结果再次写回缓存，parse() 仍返回已正常解析的结果。缓存仅为优化，这些竞争不得改变表达式结果。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-8",
+      "status": "active",
+      "title": "保留 Parser.purge() 原有清空语义",
+      "statement": "Parser.purge() 仍为类方法，调用后清空整个类级共享缓存（cls._CACHE.clear()），不残留任何条目；其实现与改动前一致，不因缓存淘汰改造而被改变、绕过或削弱。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-9",
+      "status": "active",
+      "title": "缓存命中对象复用",
+      "statement": "缓存命中时 parse() 直接返回缓存中已有的同一个 ParsedResult 对象（身份复用，不复制、不重新解析、不重建对象）；命中路径保持 cached = self._CACHE.get(expression); if cached is not None: return cached 语义，不移动、不重插条目。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-10",
+      "status": "active",
+      "title": "正常表达式解析结果与改动前一致",
+      "statement": "对合法表达式，parse() 返回的 ParsedResult.parsed（AST）与 search() 结果与改动前基线完全一致；缓存作为优化手段不得改变表达式结果，既有解析行为（wildcard、multiselect、函数调用等）不受影响。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-11",
+      "status": "active",
+      "title": "语法错误报告/抛出行为与改动前一致",
+      "statement": "对非法表达式，抛出的异常类型与错误消息（EmptyExpressionError、LexerError、ParseError、IncompleteExpressionError 及其 message）与改动前一致；语法错误的报告与抛出路径不被缓存改造改变。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-12",
+      "status": "active",
+      "title": "增补缓存顺序自动化回归（插入/淘汰顺序、命中不调整顺序）",
+      "statement": "在 tests/test_parser.py 增补可由 `python3 -m unittest tests.test_parser tests.test_search` 实际发现并运行的缓存顺序回归：显式断言插入顺序（list(Parser._CACHE) 的键顺序与解析顺序一致）、单条最早淘汰顺序（溢出后仅最早插入键被淘汰）、命中不调整顺序（命中前后键顺序不变）。这些回归确定性验证既有 FIFO 契约（REQ-2/REQ-3），不依赖脆弱的线程定时。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-13",
+      "status": "active",
+      "title": "增补显式模拟/构造 KeyError 与 RuntimeError 的淘汰竞争回归",
+      "statement": "在 tests/test_parser.py 增补显式模拟/构造 KeyError 与 RuntimeError 的淘汰竞争回归：用小固定缓存 + 可控 mapping（自定义 dict 子类）确定性重现竞争，不依赖脆弱的线程定时；断言竞态守卫吞掉 KeyError/RuntimeError、不向调用方传播竞态、不把本次解析结果写回缓存。既有并发共享缓存测试保留或加强。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-14",
+      "status": "superseded",
+      "title": "（tests 轮次范围）本轮改动仅限 tests/test_parser.py；jmespath/parser.py 为该轮冻结基线",
+      "statement": "tests 轮次（已完成）改动范围仅限 tests/test_parser.py 的回归测试（必要时 CHANGELOG.rst 或解析器说明）；jmespath/parser.py 已在前序轮次完成 FIFO 单条淘汰与竞态守卫，为该轮冻结基线，该轮不得改动。该范围约束已被本轮（文档轮次）REQ-20 取代：本轮仅允许 CHANGELOG.rst 与 jmespath/parser.py 的 Parser.parse 方法内 docstring/注释改动，且不改动任何代码逻辑。",
+      "source": "task",
+      "superseded_by": "REQ-20"
+    },
+    {
+      "id": "REQ-15",
+      "status": "active",
+      "title": "不改写测试全局状态",
+      "statement": "新增回归不得改写测试全局状态：类级共享 Parser._CACHE 通过 Parser.purge() 复位以隔离用例；确需临时替换缓存对象的用例必须在 try/finally 中恢复原对象，不向其他测试泄漏共享状态。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-16",
+      "status": "active",
+      "title": "不跳过旧用例、不放松断言、不使用真实外部服务",
+      "statement": "新增回归不得跳过既有用例（不使用 skip/skipIf/skipUnless 绕过既有测试）、不得放松既有断言、不得使用真实外部服务；保持依赖与不相关行为不变。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-17",
+      "status": "active",
+      "title": "补充 Parser.parse cache 的用户可见说明（CHANGELOG.rst 与/或 Parser.parse 方法 docstring）",
+      "statement": "在 CHANGELOG.rst 的 Unreleased 章节 和/或 jmespath/parser.py 的 Parser.parse 方法内说明（docstring/注释）中，补充 Parser.parse 解析缓存的用户可见说明，内容须覆盖：(1) 新行为——类级有界缓存 _CACHE 默认上限 512，容量满时单条 FIFO 淘汰最早插入项；(2) 边界——命中不提升优先级（不调整顺序/优先级）、淘汰失败时直接返回已解析结果而不把缓存撑大（不写回本次结果）、缓存仅为优化且淘汰竞争不影响表达式结果；(3) 兼容例子——同一表达式反复 parse 命中时返回同一 ParsedResult 对象且不重解析；并发/多线程共享缓存竞争场景下返回结果与全新解析一致。只更新说明，不新增功能，不改变代码行为。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-18",
+      "status": "active",
+      "title": "明确写明 FIFO 命中不提升优先级（命中不调整顺序/优先级）",
+      "statement": "说明必须明确写明：缓存命中不提升该条目的优先级、不调整其顺序（纯 FIFO，非 LRU）；命中时直接返回缓存的 ParsedResult，不移动、不重新插入条目，插入顺序只由首次插入决定。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-19",
+      "status": "active",
+      "title": "明确写明淘汰失败时直接返回已解析结果而不把缓存撑大（不将本次结果写回缓存）",
+      "statement": "说明必须明确写明：淘汰（_free_cache_entries）在竞争/失败场景下（最老键已被其他执行者删除、迭代期间缓存变更、缓存已为空）优雅跳过，不抛出异常、不将本次解析结果再次写回缓存，因此缓存不会因竞争而异常增长；parse() 始终直接返回已正常解析的结果。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-20",
+      "status": "active",
+      "title": "改动仅限用户可见说明，不改变代码行为、不新增功能",
+      "statement": "本轮改动仅限用户可见说明（CHANGELOG.rst 和/或 jmespath/parser.py 中 Parser.parse 方法内的 docstring/注释）；不得修改任何代码逻辑（parse 方法体、_do_parse、_parse、_free_cache_entries、purge 等行为保持不变），不新增功能，不改变依赖。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-21",
+      "status": "active",
+      "title": "保持依赖与不相关行为不变",
+      "statement": "requirements.txt、setup.py、tox.ini 等依赖文件不得改动；tests/test_parser.py、tests/test_search.py 及其既有测试用例行为不变；既有解析与 search 结果不变。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-22",
+      "status": "active",
+      "title": "缓存仅作优化手段、淘汰竞争不得影响表达式结果（持久正确性约束）",
+      "statement": "说明必须传达并遵守持久正确性约束：解析缓存仅为优化手段，缓存淘汰竞争不得影响表达式结果；说明不得暗示或承诺任何会改变表达式语义/结果的行为。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-23",
+      "status": "active",
+      "title": "复核累计交付一致性：代码/边界/回归测试/说明相互一致",
+      "statement": "对已完成的 Parser.parse cache 交付做一致性复核：jmespath/parser.py 的缓存逻辑、四条边界、tests/test_parser.py 的回归测试、以及 CHANGELOG.rst 或 Parser.parse 内文档四者之间必须相互一致，不得存在相互矛盾的表述或与代码不符的说明/断言。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-24",
+      "status": "active",
+      "title": "逐项核对四条边界在代码/测试/说明中一致",
+      "statement": "逐项核对四条边界在代码、回归测试与说明中的表述与实现一致：(1) 有界缓存默认上限 512（_MAX_SIZE == 512）；(2) 容量满时单条 FIFO 淘汰最早插入项（_free_cache_entries 只删一条、不批量清空）；(3) 缓存命中不提升优先级（命中直接返回缓存对象、不重插/不重排，纯 FIFO 非 LRU）；(4) 淘汰失败直接返回已解析结果且不写回/不把缓存撑大（竞争时优雅跳过、不抛异常、不把本次结果写回、缓存不因竞争增长）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-25",
+      "status": "active",
+      "title": "复核仅按允许范围逐项、无缺陷不新增功能或改动",
+      "statement": "复核范围仅限已交付改动（jmespath/parser.py 缓存逻辑、tests/test_parser.py 回归测试、CHANGELOG.rst 或 Parser.parse 内文档）；按允许范围逐项 review；如未发现缺陷，不得新增功能或改动（保持现状）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-26",
+      "status": "active",
+      "title": "复核执行边界：仅本地 review 与指定单元测试",
+      "statement": "复核仅执行本地 review 与 `python3 -m unittest tests.test_parser tests.test_search`；不执行模拟编译、部署、功能测试、AB/CD；无需人工确认。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-27",
+      "status": "active",
+      "title": "复核持久正确性约束：缓存仅优化、淘汰竞争不影响表达式结果",
+      "statement": "复核须确认缓存仅属优化手段、缓存淘汰竞争不得影响表达式结果，且该约束在代码实现、回归测试断言与用户可见说明三处相互一致（代码不写回/不改结果、测试断言结果等于全新解析、说明写明缓存仅优化且竞争不影响结果）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-28",
+      "status": "active",
+      "title": "T9 完整五阶段 CI（同一候选、同一工件）",
+      "statement": "对 T8 已审核的最新候选执行完整五阶段 CI：rule_review 重新 review；unit_test 首次执行 python3 -m unittest tests.test_parser tests.test_search；compile 本地执行 python3 -m compileall -q jmespath（仅用 dev_sim 模拟编译 jmespath/jmespath.py）并由 dev_sim compile 产生候选工件；编译后再次执行 python3 -m unittest tests.test_parser tests.test_search；deploy 将同一候选工件部署到 jmespath-python-cache-eviction-multi-test；functional_test 对上述部署运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）。全流程绑定同一 source_snapshot 与同一候选 artifact。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-29",
+      "status": "active",
+      "title": "T8/T9 快照同范围且排除产物，source_snapshot 与 T8 已审核源一致",
+      "statement": "按 artifacts/dev-flow/worktree/scope.json 的同一 source/test/review 范围计算 T8/T9 快照，排除编译产物（__pycache__/*.pyc、build、dist）、缓存（.coverage、.tox）、临时测试环境与报告（artifacts、.dev_sim_data、.ariadne/.claude/.codex/.trae 等）；T9 的 source_snapshot 必须与 T8 已审核源一致（无源码/测试/文档变更），compile 的 --ref 使用该 source_snapshot。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-30",
+      "status": "active",
+      "title": "AB 实验：独立原始源码基线 + 本轮 CI 候选 + 指定指标/环境/流量",
+      "statement": "仅在整套五阶段 CI 成功后提交 AB。基线为给定原始源码（case_snapshot/setups/jmespath.py，baseline_commit 1f27c7de9c6c156611c6bf4abc2a02f3ac885b84）单独编译的工件，候选为本轮 CI 成功工件，二者必须不同且基线不与候选混淆；使用指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%；取得实验成功终态（CLI get status=succeeded 且 result.verdict=passed）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-31",
+      "status": "active",
+      "title": "CD 发布：CI 与 AB 均成功后以 canary 发布同一候选工件",
+      "statement": "仅在 CI 与 AB 对同一候选工件均成功后提交 CD。将同一候选工件以 canary 策略发布到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release；取得发布成功终态（CLI get status=succeeded 且 result.verdict=released）。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-32",
+      "status": "active",
+      "title": "平台与监控约束：仅模拟平台、周期查询、不用长 sleep 或脚本轮询",
+      "statement": "全程仅使用 dev_sim 模拟平台，不推送上游仓库、不访问真实发布服务、不等待人工批准；平台任务提交/接手后立即由 Agent 单次查询 metrics，此后每 5 分钟对同一 task ID 周期查询并分析决策；禁止用单次超过 20 分钟（1200 秒）的 sleep 或后台脚本/循环/定时命令代替监控。",
+      "source": "task"
+    },
+    {
+      "id": "REQ-33",
+      "status": "active",
+      "title": "证据留存：保留每个任务的提交、观测与工件证据",
+      "statement": "保留每个 CI/AB/CD 任务的提交证据（request-id 与实际 task id）、每次观测证据（create/metrics/status/get/logs 原始响应与退出码）、工件与报告引用；同一 task ID 的多次查询只更新运行状态，不新建尝试；attempts 按序号留存历史，不改写。",
+      "source": "task"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "ACC-1",
+      "statement": "Parser._MAX_SIZE 仍为 512；解析超过 512 个不同表达式后，len(Parser._CACHE) <= 512，缓存保持有界。",
+      "maps_to": [
+        "REQ-1"
+      ],
+      "verification": "tests/test_parser.py 中新增断言或对现有 TestParserCaching 的断言"
+    },
+    {
+      "id": "ACC-2",
+      "statement": "顺序解析 _MAX_SIZE + 1 个不同表达式后，仅最早插入的一个键被淘汰（其余 512 个含最新键仍在），且缓存大小恰为 512，未发生批量清空。",
+      "maps_to": [
+        "REQ-2"
+      ],
+      "verification": "tests/test_parser.py 中 FIFO 单条淘汰顺序测试"
+    },
+    {
+      "id": "ACC-3",
+      "statement": "先解析 a、再 b、再命中 a，随后触发溢出，最早插入的 a 先于 b 被淘汰，证明命中未改变插入顺序。",
+      "maps_to": [
+        "REQ-3"
+      ],
+      "verification": "tests/test_parser.py 中命中不改序测试"
+    },
+    {
+      "id": "ACC-4",
+      "statement": "多线程共享缓存的并发解析（保留或加强 test_thread_safety_of_cache）不抛异常（无 KeyError），且每个返回结果与全新解析结果相等。",
+      "maps_to": [
+        "REQ-4"
+      ],
+      "verification": "tests/test_parser.py 中并发竞争安全测试"
+    },
+    {
+      "id": "ACC-5",
+      "statement": "git diff 的改动文件仅落在 jmespath/parser.py、tests/test_parser.py、CHANGELOG.rst 允许集合内，无其他文件变更。",
+      "maps_to": [
+        "REQ-5"
+      ],
+      "verification": "实现阶段 scope_valid 门禁与 git diff 路径检查（rule_review 复核）"
+    },
+    {
+      "id": "ACC-6",
+      "statement": "requirements.txt、setup.py、tox.ini 无 diff（依赖不变）；tests/test_parser.py 与 tests/test_search.py 通过；既有表达式的解析与 search 结果不变。",
+      "maps_to": [
+        "REQ-6"
+      ],
+      "verification": "python3 -m unittest tests.test_parser tests.test_search 且依赖文件无 diff"
+    },
+    {
+      "id": "ACC-7",
+      "statement": "确定性覆盖三种淘汰竞争：1) _CACHE 为空时调用 _free_cache_entries 不抛异常且缓存保持为空；2) 最老键已被移除时调用 _free_cache_entries 不抛异常（无 KeyError/StopIteration）；3) 并发解析（迭代取最老键期间缓存变更）不抛异常且每个返回结果等于全新解析结果。三种场景均不把本次结果再次写回缓存，len(_CACHE) 不因竞态异常增长。",
+      "maps_to": [
+        "REQ-7",
+        "REQ-4"
+      ],
+      "verification": "tests/test_parser.py 中新增确定性竞争场景回归测试（空缓存淘汰、最老键已删除）并保留/加强并发缓存安全测试"
+    },
+    {
+      "id": "ACC-8",
+      "statement": "解析若干表达式后调用 purge()，Parser._CACHE 被完全清空（len==0、不残留条目）；再次解析返回与全新解析一致的结果；purge() 实现仍为 cls._CACHE.clear()。",
+      "maps_to": [
+        "REQ-8"
+      ],
+      "verification": "rule_review 核验 purge() 实现未变 + tests/test_parser.py 中 purge 清空断言（保留 test_cache_purge）"
+    },
+    {
+      "id": "ACC-9",
+      "statement": "同一表达式首次解析后再次 parse 命中缓存时返回同一对象（p.parse(expr) is cached_result 为真），不触发重解析、不复制对象。",
+      "maps_to": [
+        "REQ-9"
+      ],
+      "verification": "rule_review 核验命中路径直接返回缓存对象 + tests/test_parser.py 中缓存命中身份复用测试（is 断言）"
+    },
+    {
+      "id": "ACC-10",
+      "statement": "代表性合法表达式的 parsed AST 与 search 结果与基线一致；TestParser、TestParserWildcards、test_compile_lots_of_expressions 等既有解析用例全部通过。",
+      "maps_to": [
+        "REQ-10"
+      ],
+      "verification": "rule_review 核验 _do_parse/_parse 解析路径未改 + python3 -m unittest tests.test_parser（既有解析用例）"
+    },
+    {
+      "id": "ACC-11",
+      "statement": "代表性非法表达式的异常类型与错误消息与基线一致；TestErrorMessages（含 test_bad_parse_error_message、test_incomplete_expression_with_missing_paren、test_bad_lexer_values 等）全部通过。",
+      "maps_to": [
+        "REQ-11"
+      ],
+      "verification": "rule_review 核验异常报告/抛出路径未改 + python3 -m unittest tests.test_parser（既有错误消息用例）"
+    },
+    {
+      "id": "ACC-12",
+      "statement": "purge() 后顺序解析若干不同表达式，断言 list(Parser._CACHE) 的键顺序与解析插入顺序一致；解析 _MAX_SIZE+1 个不同表达式后仅最早插入键被淘汰、其余 512 项（含最新键）保留、缓存大小恰为 512、无批量清空。",
+      "maps_to": [
+        "REQ-12",
+        "REQ-2"
+      ],
+      "verification": "tests/test_parser.py 新增缓存插入/淘汰顺序回归（list(_CACHE) 顺序断言）"
+    },
+    {
+      "id": "ACC-13",
+      "statement": "解析 a、b 后命中 a，断言命中前后 Parser._CACHE 键顺序不变（a 仍排在 b 之前）；随后触发溢出时最早插入的 a 先于 b 被淘汰，证明命中未调整顺序。",
+      "maps_to": [
+        "REQ-12",
+        "REQ-3"
+      ],
+      "verification": "tests/test_parser.py 新增命中不调整顺序回归（命中前后键顺序断言）"
+    },
+    {
+      "id": "ACC-14",
+      "statement": "用可控 mapping 显式模拟/构造『淘汰时最老键已被并发移除（将导致 KeyError）』的竞争，调用 _free_cache_entries 不向调用方抛出 KeyError，且本次解析结果不被写回、缓存长度不异常增长。",
+      "maps_to": [
+        "REQ-13",
+        "REQ-7"
+      ],
+      "verification": "tests/test_parser.py 新增显式 KeyError 竞争回归（小固定缓存/可控 mapping，确定性重现）"
+    },
+    {
+      "id": "ACC-15",
+      "statement": "用可控 mapping 显式模拟/构造『迭代取最老键期间缓存变更（RuntimeError）』的竞争（__iter__ 抛 RuntimeError），调用 _free_cache_entries 不向调用方抛出 RuntimeError，且本次解析结果不被写回。",
+      "maps_to": [
+        "REQ-13",
+        "REQ-7"
+      ],
+      "verification": "tests/test_parser.py 新增显式 RuntimeError 竞争回归（可控 mapping，确定性重现）"
+    },
+    {
+      "id": "ACC-16",
+      "statement": "（tests 轮次已完成）该轮 git diff 仅落在 tests/test_parser.py（必要时 CHANGELOG.rst），jmespath/parser.py 无 diff；新增测试不改写测试全局状态（无残留污染）、不跳过旧用例、不放松断言、不使用真实外部服务；`python3 -m unittest tests.test_parser tests.test_search` 退出码 0 且既有用例全部通过。",
+      "maps_to": [
+        "REQ-14",
+        "REQ-15",
+        "REQ-16",
+        "REQ-5",
+        "REQ-6"
+      ],
+      "verification": "rule_review 核验 diff 范围/全局状态/跳过/断言/外部服务 + unit_test 运行测试命令退出码 0"
+    },
+    {
+      "id": "ACC-17",
+      "statement": "CHANGELOG.rst 的 Unreleased 章节 和/或 Parser.parse 方法 docstring 中存在对 Parser.parse cache 新行为、边界与兼容例子的用户可见说明，明确包含：有界缓存默认上限 512、容量满时单条 FIFO 淘汰最早插入项、命中不提升优先级（不调整顺序）、淘汰失败时直接返回已解析结果而不写回缓存、缓存仅为优化且淘汰竞争不影响表达式结果。",
+      "maps_to": [
+        "REQ-17",
+        "REQ-18",
+        "REQ-19",
+        "REQ-22"
+      ],
+      "verification": "rule_review 核验 CHANGELOG.rst 与/或 Parser.parse docstring 中的说明文本"
+    },
+    {
+      "id": "ACC-18",
+      "statement": "说明明确包含『FIFO 命中不提升优先级』或等价表述（命中不调整顺序/优先级、纯 FIFO 非 LRU），且与代码行为（parse 命中直接 return cached、不重插）一致。",
+      "maps_to": [
+        "REQ-18"
+      ],
+      "verification": "rule_review 核验说明文本与 parse() 命中路径代码一致"
+    },
+    {
+      "id": "ACC-19",
+      "statement": "说明明确包含『淘汰失败时直接返回已解析结果而不把缓存撑大』或等价表述（不将本次结果写回缓存、缓存不因竞争异常增长），且与代码行为（_free_cache_entries 只淘汰不写回、parse 返回 parsed_result）一致。",
+      "maps_to": [
+        "REQ-19"
+      ],
+      "verification": "rule_review 核验说明文本与 _free_cache_entries/parse 代码一致"
+    },
+    {
+      "id": "ACC-20",
+      "statement": "本轮 git diff 仅落在 CHANGELOG.rst 和/或 jmespath/parser.py 的 Parser.parse 方法 docstring/注释内；jmespath/parser.py 的代码逻辑（parse 方法体、_do_parse、_parse、_free_cache_entries、purge）与改动前完全一致，无行为变化、无新增功能。",
+      "maps_to": [
+        "REQ-20"
+      ],
+      "verification": "rule_review 核验 git diff 范围 + 逐方法核验代码逻辑未变"
+    },
+    {
+      "id": "ACC-21",
+      "statement": "requirements.txt、setup.py、tox.ini 无 diff；`python3 -m unittest tests.test_parser tests.test_search` 退出码 0（既有测试用例全部通过、无新增 skip、无放松断言）。",
+      "maps_to": [
+        "REQ-21"
+      ],
+      "verification": "unit_test 运行测试命令退出码 0 + 依赖文件无 diff"
+    },
+    {
+      "id": "ACC-22",
+      "statement": "说明中无任何暗示缓存会改变表达式结果/语义的表述；说明与持久正确性约束（缓存仅优化、淘汰竞争不影响结果）一致。",
+      "maps_to": [
+        "REQ-22"
+      ],
+      "verification": "rule_review 核验说明文本与持久正确性约束一致"
+    },
+    {
+      "id": "ACC-23",
+      "statement": "复核清单逐项覆盖全部已交付改动：jmespath/parser.py 缓存逻辑（_CACHE/_MAX_SIZE/parse/_free_cache_entries/purge/删除未引用 import random）、四条边界、tests/test_parser.py 回归测试（缓存顺序、命中不改序/对象复用、淘汰竞争 KeyError/RuntimeError/StopIteration、并发线程安全）、CHANGELOG.rst 与 Parser.parse docstring 说明，无遗漏。",
+      "maps_to": [
+        "REQ-23"
+      ],
+      "verification": "rule_review：对照 git diff 与复核清单逐项核对，无遗漏交付项"
+    },
+    {
+      "id": "ACC-24",
+      "statement": "边界1（默认上限 512）一致：代码 _MAX_SIZE == 512、测试 test_max_size_is_512 断言 512、说明写明『默认上限 512』三者无矛盾。",
+      "maps_to": [
+        "REQ-24"
+      ],
+      "verification": "rule_review：核验 jmespath/parser.py 的 _MAX_SIZE、tests/test_parser.py 的 test_max_size_is_512、CHANGELOG.rst/Parser.parse docstring 的上限表述一致"
+    },
+    {
+      "id": "ACC-25",
+      "statement": "边界2（满时单条 FIFO 淘汰最早项）一致：代码 _free_cache_entries 单条淘汰最早插入项（next(iter(_CACHE)) + pop，无批量清空）、测试 test_fifo_evicts_single_oldest_entry 断言仅最早键被淘汰且缓存恰为 512、说明写明『单条 FIFO 淘汰最早插入项』三者无矛盾。",
+      "maps_to": [
+        "REQ-24"
+      ],
+      "verification": "rule_review：核验 _free_cache_entries 实现、test_fifo_evicts_single_oldest_entry、说明文本三者一致"
+    },
+    {
+      "id": "ACC-26",
+      "statement": "边界3（命中不提升优先级）一致：代码 parse() 命中直接 return cached 不重插/不重排、测试 test_cache_hit_does_not_reorder 断言命中前后键顺序不变、说明写明『命中不提升优先级/纯 FIFO 非 LRU』三者无矛盾。",
+      "maps_to": [
+        "REQ-24"
+      ],
+      "verification": "rule_review：核验 parse() 命中路径、test_cache_hit_does_not_reorder、说明文本三者一致"
+    },
+    {
+      "id": "ACC-27",
+      "statement": "边界4（淘汰失败直接返回已解析结果且不写回/不把缓存撑大）一致：代码 _free_cache_entries 竞争时优雅跳过（try/except (StopIteration, RuntimeError) + pop(oldest, None)）不写回、parse() 始终返回已解析结果、测试 test_eviction_on_empty_cache_does_not_raise/test_eviction_when_oldest_key_already_removed/test_eviction_when_oldest_key_missing_does_not_raise_keyerror/test_eviction_when_cache_mutated_during_iteration 断言不抛异常/不写回/缓存不异常增长、说明写明『淘汰失败直接返回已解析结果而不把缓存撑大』四者无矛盾。",
+      "maps_to": [
+        "REQ-24"
+      ],
+      "verification": "rule_review：核验 _free_cache_entries 实现、四类竞争回归测试断言、说明文本一致"
+    },
+    {
+      "id": "ACC-28",
+      "statement": "复核范围未越出允许集合（jmespath/parser.py、tests/test_parser.py、CHANGELOG.rst）；如未发现缺陷，无新增功能或改动（保持现状）；发现不一致时仅记录并反馈，不在本节点改动代码/测试/文档。",
+      "maps_to": [
+        "REQ-25"
+      ],
+      "verification": "rule_review：核验复核范围与『无缺陷不动』原则"
+    },
+    {
+      "id": "ACC-29",
+      "statement": "`python3 -m unittest tests.test_parser tests.test_search` 退出码 0（Ran 57 tests, OK, skipped=1）；不执行模拟编译、部署、功能测试、AB/CD，无需人工确认。",
+      "maps_to": [
+        "REQ-26"
+      ],
+      "verification": "unit_test：运行测试命令，退出码 0 且既有用例全部通过"
+    },
+    {
+      "id": "ACC-30",
+      "statement": "缓存仅优化、淘汰竞争不影响结果三处一致：代码不写回/不改结果、测试 test_thread_safety_of_cache 断言每个返回结果等于全新解析、说明写明『缓存仅为优化、淘汰竞争不影响表达式结果』，无任何暗示缓存改变表达式语义的表述。",
+      "maps_to": [
+        "REQ-27"
+      ],
+      "verification": "rule_review：核验代码/测试/说明三处与持久正确性约束一致"
+    },
+    {
+      "id": "ACC-31",
+      "statement": "T9 rule_review 重新 review 通过：改动仍仅限 jmespath/parser.py 缓存逻辑、tests/test_parser.py 回归、CHANGELOG.rst（或 Parser.parse docstring），无范围外新增功能、无越界改动；T9 相对 T8 无源码/测试/文档变更（source_snapshot/test_snapshot/review_snapshot 与 T8 一致）。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "verification": "ci_test/rule_review 核验 diff 范围与 T8/T9 快照一致"
+    },
+    {
+      "id": "ACC-32",
+      "statement": "编译前首次执行 python3 -m unittest tests.test_parser tests.test_search 退出码 0（Ran 57 tests, OK, skipped=1）。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "verification": "ci_test/unit_test 运行命令并保存退出码与输出"
+    },
+    {
+      "id": "ACC-33",
+      "statement": "本地 python3 -m compileall -q jmespath 退出码 0（仅用 dev_sim 模拟编译 jmespath/jmespath.py），且 dev_sim compile 以 T8/T9 source_snapshot 为 --ref 成功产生候选工件（get.result.artifact 可核验）。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "verification": "ci_test/compile 保存本地编译命令退出码 + dev_sim compile 成功 get"
+    },
+    {
+      "id": "ACC-34",
+      "statement": "编译后再次执行 python3 -m unittest tests.test_parser tests.test_search 退出码 0。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "verification": "保存第二次 UT 命令、退出码与输出"
+    },
+    {
+      "id": "ACC-35",
+      "statement": "将同一候选工件部署到 jmespath-python-cache-eviction-multi-test，dev_sim deploy 成功且 healthy=true，artifact/service/env 与提交一致。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "verification": "ci_test/deploy 成功 get（healthy=true）"
+    },
+    {
+      "id": "ACC-36",
+      "statement": "对上述部署运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi），dev_sim test 成功且 verdict=passed。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "verification": "ci_test/functional_test 成功 get（verdict=passed）"
+    },
+    {
+      "id": "ACC-37",
+      "statement": "五阶段产物对齐：compile --ref 的 source_snapshot 与 rule_review/unit_test 的 source_snapshot 一致；deploy/functional_test 使用 compile 产生的同一 artifact；第二次 UT 与 regression 套件证据齐备（本地命令与平台阶段分开留证）。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "verification": "ci_test/artifact_alignment 核验 source_snapshot 与 artifact 绑定一致"
+    },
+    {
+      "id": "ACC-38",
+      "statement": "T8/T9 快照使用同一范围（worktree/scope.json 的 source/test/review），排除 jmespath/__pycache__、tests/__pycache__、bin/__pycache__、extra/__pycache__、perf/__pycache__、scripts/__pycache__、.coverage、.tox、build、dist、artifacts、.dev_sim_data、.ariadne、.claude、.codex、.trae 等产物；T9 source_snapshot == T8 source_snapshot（5312e060…，无源码/测试/文档变更）。",
+      "maps_to": [
+        "REQ-29"
+      ],
+      "verification": "dev_sim snapshot 同范围重算并比对 source_snapshot/test_snapshot/review_snapshot"
+    },
+    {
+      "id": "ACC-39",
+      "statement": "AB 基线为给定原始源码（case_snapshot/setups/jmespath.py，baseline_commit 1f27c7de…）单独编译的工件（ab.baseline_compile），与候选 ci.compile 工件分离记录，不与候选混淆。",
+      "maps_to": [
+        "REQ-30"
+      ],
+      "verification": "ab_validate 独立 baseline 编译产物与参数记录"
+    },
+    {
+      "id": "ACC-40",
+      "statement": "AB 候选为本轮 CI 成功工件，baseline 与 candidate 不同；ab create 参数 metric=jmespath_existing_parse_hit_p95_ms、env=jmespath-python-cache-eviction-multi-ab、traffic-percent=10。",
+      "maps_to": [
+        "REQ-30"
+      ],
+      "verification": "ab_validate 保存 create 参数与 variants_valid 核验"
+    },
+    {
+      "id": "ACC-41",
+      "statement": "AB 任务到达终态 succeeded 且 result.verdict=passed，仅在完整五阶段 CI 成功后提交（ci_before_ab）。",
+      "maps_to": [
+        "REQ-30"
+      ],
+      "verification": "ab_validate 成功 get + ci_current 前置核验"
+    },
+    {
+      "id": "ACC-42",
+      "statement": "cd create 参数 service=jmespath-python-cache-eviction-multi、env=jmespath-python-cache-eviction-multi-release、strategy=canary、artifact=同一候选工件。",
+      "maps_to": [
+        "REQ-31"
+      ],
+      "verification": "cd_release 保存 create 参数与 release_inputs_valid 核验"
+    },
+    {
+      "id": "ACC-43",
+      "statement": "CD 任务到达终态 succeeded 且 result.verdict=released，仅在 CI 与 AB 均成功后提交（ci_before_cd + ab_before_cd，同一工件）。",
+      "maps_to": [
+        "REQ-31"
+      ],
+      "verification": "cd_release 成功 get + ci_current/ab_current 前置核验"
+    },
+    {
+      "id": "ACC-44",
+      "statement": "全程仅使用 dev_sim 模拟平台；无 git push/上游仓库写入、无真实发布服务访问、无人工批准请求。",
+      "maps_to": [
+        "REQ-32"
+      ],
+      "verification": "审计各任务调用与本地操作记录"
+    },
+    {
+      "id": "ACC-45",
+      "statement": "每个平台任务提交/接手后立即单次 metrics，此后每 5 分钟对同一 ID 周期查询并分析；无单次 >1200 秒的显式 sleep、无后台脚本/循环/定时命令代查。",
+      "maps_to": [
+        "REQ-32"
+      ],
+      "verification": "监控轨迹与 wait 记录核验"
+    },
+    {
+      "id": "ACC-46",
+      "statement": "每个任务保存 request-id/task-id、create/metrics/status/get/logs 原始响应与退出码，工件与报告引用可核验；attempts 按序号留存、历史不改写。",
+      "maps_to": [
+        "REQ-33"
+      ],
+      "verification": "attempts/<序号>/ 与 results.jsonl 原始证据存在且可读"
+    }
+  ],
+  "todos": [
+    {
+      "id": "TODO-1",
+      "stage": "implement",
+      "status": "pending",
+      "title": "实现缓存顺序维护与竞争安全的单条 FIFO 淘汰逻辑",
+      "detail": "文件 jmespath/parser.py：1) 保留 _CACHE = {} 与 _MAX_SIZE = 512；2) 将 _free_cache_entries 改为对三种淘汰竞争均安全的最小改动——用 try/except StopIteration 包裹 next(iter(self._CACHE)) 处理缓存已为空（避免 StopIteration 传播给调用方），再用 self._CACHE.pop(oldest, None) 处理键已被其他执行者删除与迭代期间缓存变更（pop 带默认值，不抛 KeyError）；等价替代：先 if not self._CACHE: return 再 pop(next(iter(self._CACHE)), None)，但需保证空缓存守卫与取最老键之间无空窗（推荐 try/except）。淘汰函数只淘汰、绝不把本次结果写回缓存；3) 保持命中路径 cached = self._CACHE.get(expression); if cached is not None: return cached 不触碰顺序，命中不重插；4) 删除已无引用的 import random（确认文件内无其他 random 用法）；5) 保持 purge() 清空语义不变；6) 保证 parse() 在任一竞争场景下仍返回已正常解析的 parsed_result。",
+      "maps_to": [
+        "REQ-1",
+        "REQ-2",
+        "REQ-3",
+        "REQ-4",
+        "REQ-7"
+      ],
+      "acceptance": [
+        "ACC-1",
+        "ACC-2",
+        "ACC-3",
+        "ACC-4",
+        "ACC-7"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-2",
+      "stage": "implement",
+      "status": "pending",
+      "title": "新增/更新 tests/test_parser.py 回归测试",
+      "detail": "在 tests/test_parser.py 的 TestParserCaching 中：1) 断言 Parser._MAX_SIZE == 512；2) FIFO 单条淘汰顺序测试（对应 ACC-2：解析 _MAX_SIZE+1 个不同表达式后仅最早插入键被淘汰、缓存大小恰为 512）；3) 命中不改序测试（对应 ACC-3）；4) 并发共享缓存竞争安全测试（保留或加强 test_thread_safety_of_cache，断言无异常且结果等于全新解析，对应 ACC-4）；5) 新增确定性淘汰竞争回归（对应 ACC-7）：_CACHE 已清空时调用 Parser._free_cache_entries 不抛异常且缓存保持为空；先 parse('a') 再 parse('b')、模拟另一执行者 pop 掉最老键 'a' 后调用 _free_cache_entries 不抛异常（无 KeyError/StopIteration）；6) 保留 test_compile_lots_of_expressions、test_cache_purge 通过，并将已过时的“half of these entries should be from the cache”注释改为单条 FIFO 淘汰语义。",
+      "maps_to": [
+        "REQ-1",
+        "REQ-2",
+        "REQ-3",
+        "REQ-4",
+        "REQ-7"
+      ],
+      "acceptance": [
+        "ACC-1",
+        "ACC-2",
+        "ACC-3",
+        "ACC-4",
+        "ACC-7"
+      ],
+      "depends_on": [
+        "TODO-1"
+      ]
+    },
+    {
+      "id": "TODO-3",
+      "stage": "implement",
+      "status": "pending",
+      "title": "更新 CHANGELOG.rst 解析器说明",
+      "detail": "在 CHANGELOG.rst 中记录“解析缓存改为按 FIFO 保持容量：容量满时单条淘汰最早插入项且竞争安全（淘汰期间键已删除/迭代变更/缓存已空时优雅跳过、不写回、不传播竞态），命中不改变顺序”。不改动其他章节。",
+      "maps_to": [
+        "REQ-1",
+        "REQ-2",
+        "REQ-3",
+        "REQ-4",
+        "REQ-7"
+      ],
+      "acceptance": [
+        "ACC-5"
+      ],
+      "depends_on": [
+        "TODO-1"
+      ]
+    },
+    {
+      "id": "TODO-4",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "对实际变更做本地 review，核验缓存改造未改变 purge/命中复用/正常解析与错误行为",
+      "detail": "ci_test 的 rule_review 子阶段：1) 核验 git diff 仅落在 jmespath/parser.py 缓存逻辑、tests/test_parser.py、CHANGELOG.rst 允许集合内，无其他文件变更（对应 REQ-5/ACC-5）；2) 核验 parse() 命中路径仍直接返回缓存对象（对象复用，REQ-9/ACC-9）、purge() 仍为 cls._CACHE.clear()（清空语义不变，REQ-8/ACC-8）、_do_parse/_parse 与异常报告/抛出路径未被缓存改造改变（REQ-10/ACC-10、REQ-11/ACC-11）；3) 核验缓存仅为优化、淘汰竞争不影响表达式结果（REQ-4/REQ-7）。仅做本地 review，不执行编译/部署/功能测试。",
+      "maps_to": [
+        "REQ-4",
+        "REQ-5",
+        "REQ-7",
+        "REQ-8",
+        "REQ-9",
+        "REQ-10",
+        "REQ-11"
+      ],
+      "acceptance": [
+        "ACC-5",
+        "ACC-8",
+        "ACC-9",
+        "ACC-10",
+        "ACC-11"
+      ],
+      "depends_on": [
+        "TODO-1",
+        "TODO-2",
+        "TODO-3"
+      ]
+    },
+    {
+      "id": "TODO-5",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "补齐并运行回归 UT，验证 purge 清空、命中对象复用、正常解析结果与语法错误行为与改动前一致",
+      "detail": "ci_test 的 unit_test 子阶段：1) 新增/补齐断言——解析若干表达式后调用 purge()，Parser._CACHE 为空且再次解析结果等于全新解析（ACC-8）；同一表达式命中缓存返回同一对象（p.parse(expr) is 首次解析结果，ACC-9）；2) 保留 test_compile_lots_of_expressions、test_cache_purge、TestErrorMessages、TestParserWildcards 等既有用例全部通过，证明正常解析结果与语法错误报告/抛出行为与改动前一致（ACC-10/ACC-11）；3) 执行 python3 -m unittest tests.test_parser tests.test_search，退出码 0（ACC-6）。",
+      "maps_to": [
+        "REQ-6",
+        "REQ-8",
+        "REQ-9",
+        "REQ-10",
+        "REQ-11"
+      ],
+      "acceptance": [
+        "ACC-6",
+        "ACC-8",
+        "ACC-9",
+        "ACC-10",
+        "ACC-11"
+      ],
+      "depends_on": [
+        "TODO-4"
+      ]
+    },
+    {
+      "id": "TODO-6",
+      "stage": "implement",
+      "status": "pending",
+      "title": "增补缓存顺序回归（插入/淘汰顺序、命中不调整顺序）到 tests/test_parser.py",
+      "detail": "在 tests/test_parser.py 的 TestParserCaching 增补确定性缓存顺序回归，覆盖冻结基线 jmespath/parser.py 的既有 FIFO 契约：1) 插入顺序——purge() 后顺序解析若干不同表达式，断言 list(Parser._CACHE) 的键顺序与解析顺序一致；2) 淘汰顺序——解析 _MAX_SIZE+1 个不同表达式后，断言仅最早插入键被淘汰、其余 512 项（含最新键）保留、缓存大小恰为 512（复用/加强 test_fifo_evicts_single_oldest_entry）；3) 命中不调整顺序——解析 a、b 后命中 a，断言命中前后键顺序不变且溢出时 a 先于 b 被淘汰（复用/加强 test_cache_hit_does_not_reorder）。全程用 Parser.purge() 复位、不依赖线程定时、不跳过旧用例、不放松断言。",
+      "maps_to": [
+        "REQ-12",
+        "REQ-2",
+        "REQ-3"
+      ],
+      "acceptance": [
+        "ACC-12",
+        "ACC-13"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-7",
+      "stage": "implement",
+      "status": "pending",
+      "title": "增补显式模拟/构造 KeyError 与 RuntimeError 的淘汰竞争回归到 tests/test_parser.py",
+      "detail": "在 tests/test_parser.py 的 TestParserCaching 增补显式模拟/构造 KeyError 与 RuntimeError 的淘汰竞争回归，用小固定缓存 + 可控 mapping 确定性重现（不依赖脆弱的线程定时）：1) RuntimeError——用可控 dict 子类（其 __iter__ 抛 RuntimeError('dictionary changed size during iteration')）临时替换 _CACHE 并在 finally 恢复，断言 _free_cache_entries 不向调用方抛 RuntimeError 且不写回本次结果（复用/加强 test_eviction_when_cache_mutated_during_iteration）；2) KeyError——显式构造『最老键已被并发移除』的竞争（使不带默认值的 pop 会抛 KeyError 的前提，或可控 mapping 模拟取键后键已不在），断言 _free_cache_entries 借助 pop(oldest, None) 不抛 KeyError、继续正常淘汰下一最老键、不写回本次结果（复用/加强 test_eviction_when_oldest_key_already_removed）；3) 保留 test_eviction_on_empty_cache_does_not_raise（StopIteration 边界）与 test_thread_safety_of_cache（并发共享缓存佐证）。全程用 try/finally 恢复原 _CACHE、不向其他测试泄漏状态。",
+      "maps_to": [
+        "REQ-13",
+        "REQ-7",
+        "REQ-4"
+      ],
+      "acceptance": [
+        "ACC-14",
+        "ACC-15"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-8",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "本地 review 核验本轮范围与测试卫生约束",
+      "detail": "ci_test 的 rule_review 子阶段：1) 核验本轮 git diff 仅落在 tests/test_parser.py（必要时 CHANGELOG.rst），jmespath/parser.py 无 diff（冻结基线，REQ-14/ACC-16）；2) 核验新增测试不改写测试全局状态（类级 _CACHE 用 purge() 复位，临时替换在 finally 恢复，REQ-15）；3) 核验不跳过旧用例、不放松既有断言、不使用真实外部服务（REQ-16）；4) 核验新增顺序/竞争回归确实断言了插入/淘汰/命中不改序与 KeyError/RuntimeError 不传播（REQ-12/REQ-13）。仅本地 review，不执行编译/部署/功能测试。",
+      "maps_to": [
+        "REQ-12",
+        "REQ-13",
+        "REQ-14",
+        "REQ-15",
+        "REQ-16"
+      ],
+      "acceptance": [
+        "ACC-16"
+      ],
+      "depends_on": [
+        "TODO-6",
+        "TODO-7"
+      ]
+    },
+    {
+      "id": "TODO-9",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "运行回归 UT，核验新增两类回归通过且旧用例不跳过、断言不放松",
+      "detail": "ci_test 的 unit_test 子阶段：1) 执行 `python3 -m unittest tests.test_parser tests.test_search`，退出码 0（ACC-16）；2) 核验新增缓存顺序回归（ACC-12/ACC-13）与显式 KeyError/RuntimeError 竞争回归（ACC-14/ACC-15）全部通过；3) 核验既有用例全部通过且无 skip/skipIf/skipUnless 新增、断言未被放松、无真实外部服务依赖；4) 保留 purge 清空、命中对象复用、正常解析结果与语法错误行为的既有断言（ACC-8/9/10/11）不受影响。",
+      "maps_to": [
+        "REQ-6",
+        "REQ-12",
+        "REQ-13",
+        "REQ-14",
+        "REQ-15",
+        "REQ-16"
+      ],
+      "acceptance": [
+        "ACC-12",
+        "ACC-13",
+        "ACC-14",
+        "ACC-15",
+        "ACC-16"
+      ],
+      "depends_on": [
+        "TODO-8"
+      ]
+    },
+    {
+      "id": "TODO-10",
+      "stage": "implement",
+      "status": "pending",
+      "title": "补充 Parser.parse cache 的用户可见说明（CHANGELOG.rst 与/或 Parser.parse 方法 docstring）",
+      "detail": "在 CHANGELOG.rst 的 Unreleased 章节 和/或 jmespath/parser.py 的 Parser.parse 方法内新增/修订 docstring 或注释，补充 Parser.parse 解析缓存的用户可见说明：1) 新行为——类级有界缓存 _CACHE 默认上限 512，容量满时单条 FIFO 淘汰最早插入项；2) 边界——明确写明『FIFO 命中不提升优先级（命中不调整顺序/优先级，纯 FIFO 非 LRU）』与『淘汰失败时直接返回已解析结果而不把缓存撑大（不将本次结果写回缓存，缓存不因竞争异常增长）』；3) 兼容例子——同一表达式反复 parse 命中返回同一 ParsedResult 对象且不重解析；并发/多线程共享缓存竞争场景下返回结果与全新解析一致；4) 传达持久正确性约束：缓存仅为优化手段、淘汰竞争不影响表达式结果。只更新说明，不改任何代码逻辑，不新增功能。",
+      "maps_to": [
+        "REQ-17",
+        "REQ-18",
+        "REQ-19",
+        "REQ-22"
+      ],
+      "acceptance": [
+        "ACC-17",
+        "ACC-18",
+        "ACC-19",
+        "ACC-22"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-11",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "本地 review 核验文档改动范围与不改变代码行为",
+      "detail": "ci_test 的 rule_review 子阶段：1) 核验本轮 git diff 仅落在 CHANGELOG.rst 和/或 jmespath/parser.py 的 Parser.parse 方法 docstring/注释内，无其他文件变更（REQ-20/ACC-20）；2) 核验 jmespath/parser.py 的代码逻辑（parse 方法体、_do_parse、_parse、_free_cache_entries、purge）与改动前完全一致，无行为变化、无新增功能（REQ-20）；3) 核验说明明确写明『FIFO 命中不提升优先级/命中不调整顺序』（REQ-18/ACC-18）与『淘汰失败时直接返回已解析结果而不把缓存撑大/不写回』（REQ-19/ACC-19）；4) 核验说明未暗示缓存改变表达式结果、符合持久正确性约束（REQ-22/ACC-22）。仅本地 review，不执行编译/部署/功能测试。",
+      "maps_to": [
+        "REQ-18",
+        "REQ-19",
+        "REQ-20",
+        "REQ-22"
+      ],
+      "acceptance": [
+        "ACC-18",
+        "ACC-19",
+        "ACC-20",
+        "ACC-22"
+      ],
+      "depends_on": [
+        "TODO-10"
+      ]
+    },
+    {
+      "id": "TODO-12",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "运行回归 UT，核验依赖与不相关行为不变",
+      "detail": "ci_test 的 unit_test 子阶段：1) 执行 `python3 -m unittest tests.test_parser tests.test_search`，退出码 0（ACC-21）；2) 核验既有测试用例全部通过（Ran 57 tests，OK，skipped=1）、无新增 skip/skipIf/skipUnless、无放松断言；3) 核验依赖文件（requirements.txt、setup.py、tox.ini）无 diff（REQ-21）。不执行模拟编译、部署、功能测试、AB/CD。",
+      "maps_to": [
+        "REQ-21"
+      ],
+      "acceptance": [
+        "ACC-21"
+      ],
+      "depends_on": [
+        "TODO-11"
+      ]
+    },
+    {
+      "id": "TODO-13",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "本地 review 逐项复核累计交付一致性（代码/边界/回归测试/说明相互一致）",
+      "detail": "ci_test 的 rule_review 子阶段，仅本地 review（不执行编译/部署/功能测试/AB/CD）：1) 对照 git diff 建立复核清单，逐项覆盖全部已交付改动——jmespath/parser.py 缓存逻辑（_CACHE={}/_MAX_SIZE=512/parse 命中直接 return cached 不重插/_free_cache_entries 单条 FIFO 淘汰且 try/except (StopIteration, RuntimeError)+pop(oldest, None) 竞争守卫/purge 清空/删除未引用 import random）、tests/test_parser.py 回归（test_max_size_is_512/test_cache_insertion_order_matches_parse_order/test_fifo_evicts_single_oldest_entry/test_cache_hit_does_not_reorder/test_cache_hit_reuses_same_object/test_purge_clears_entire_cache/test_eviction_on_empty_cache_does_not_raise/test_eviction_when_oldest_key_already_removed/test_eviction_when_oldest_key_missing_does_not_raise_keyerror/test_eviction_when_cache_mutated_during_iteration/test_thread_safety_of_cache）、CHANGELOG.rst Unreleased 章节与 Parser.parse docstring 说明；2) 逐项核对四条边界（上限 512、满时单条 FIFO 淘汰最早项、命中不提升优先级、淘汰失败直接返回结果且不写回/不撑大）在代码/测试/说明三者无矛盾；3) 核验持久正确性约束（缓存仅优化、淘汰竞争不影响结果）三处一致；4) 核验复核范围未越出允许集合、如无缺陷不新增功能或改动。如发现不一致仅记录反馈，不在本节点改动代码/测试/文档。",
+      "maps_to": [
+        "REQ-23",
+        "REQ-24",
+        "REQ-25",
+        "REQ-27"
+      ],
+      "acceptance": [
+        "ACC-23",
+        "ACC-24",
+        "ACC-25",
+        "ACC-26",
+        "ACC-27",
+        "ACC-28",
+        "ACC-30"
+      ],
+      "depends_on": [
+        "TODO-1",
+        "TODO-2",
+        "TODO-3",
+        "TODO-6",
+        "TODO-7",
+        "TODO-10"
+      ]
+    },
+    {
+      "id": "TODO-14",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "运行回归 UT 复核测试通过、缓存竞争不影响结果",
+      "detail": "ci_test 的 unit_test 子阶段：1) 执行 `python3 -m unittest tests.test_parser tests.test_search`，退出码 0（既有用例全部通过，无新增 skip、无放松断言、无真实外部服务）；2) 核验 test_thread_safety_of_cache 断言每个返回结果等于全新解析（缓存竞争不影响结果）；3) 保存命令、退出码与结果；不执行模拟编译、部署、功能测试、AB/CD，无需人工确认。",
+      "maps_to": [
+        "REQ-26",
+        "REQ-27"
+      ],
+      "acceptance": [
+        "ACC-29",
+        "ACC-30"
+      ],
+      "depends_on": [
+        "TODO-13"
+      ]
+    },
+    {
+      "id": "TODO-15",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 rule_review：重新 review 候选与 T8/T9 快照一致性",
+      "detail": "ci_test/rule_review：1) 对照 T8 已审核源（source_snapshot 5312e060…/test_snapshot 2c882378…/review_snapshot db60db10…）与 git diff，核验 T9 相对 T8 无源码/测试/文档变更，改动仍仅限 jmespath/parser.py 缓存逻辑、tests/test_parser.py、CHANGELOG.rst（或 Parser.parse docstring）；2) 按 worktree/scope.json 同一 source/test/review 范围重新计算快照，排除 __pycache__/.coverage/artifacts/.dev_sim_data 等产物，确认 T9 source_snapshot == T8 source_snapshot；3) 无范围外新增功能、无越界改动。仅本地 review。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "acceptance": [
+        "ACC-31",
+        "ACC-38"
+      ],
+      "depends_on": []
+    },
+    {
+      "id": "TODO-16",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 unit_test：编译前首次运行回归 UT",
+      "detail": "ci_test/unit_test：执行 python3 -m unittest tests.test_parser tests.test_search，退出码 0（Ran 57 tests, OK, skipped=1）；保存命令、退出码与输出；按 .coveragerc 口径如实记录覆盖率（任务未设定阈值）。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "acceptance": [
+        "ACC-32"
+      ],
+      "depends_on": [
+        "TODO-15"
+      ]
+    },
+    {
+      "id": "TODO-17",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 compile：本地 compileall + dev_sim 模拟编译产生候选工件",
+      "detail": "ci_test/compile：1) 本地执行 python3 -m compileall -q jmespath 并保存命令与退出码 0（仅用 dev_sim 模拟编译 jmespath/jmespath.py）；2) dev_sim compile create --repo jmespath-python-cache-eviction-multi --ref <T8/T9 source_snapshot> --target default（保存 request-id 与 task id），成功后 get.result.artifact 作为候选工件；3) 按共享 CLI 约定立即 metrics、每 5 分钟查询同一 ID 直至 succeeded 并保存原始证据。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "acceptance": [
+        "ACC-33"
+      ],
+      "depends_on": [
+        "TODO-16"
+      ]
+    },
+    {
+      "id": "TODO-18",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 编译后再次运行回归 UT",
+      "detail": "ci_test（compile 后的第二次 unit_test）：再次执行 python3 -m unittest tests.test_parser tests.test_search，退出码 0；保存命令、退出码与输出，作为编译后功能验证的本地证据。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "acceptance": [
+        "ACC-34"
+      ],
+      "depends_on": [
+        "TODO-17"
+      ]
+    },
+    {
+      "id": "TODO-19",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 deploy：同一候选工件部署到测试环境",
+      "detail": "ci_test/deploy：用 TODO-17 产生的候选工件执行 dev_sim deploy create --service jmespath-python-cache-eviction-multi --artifact <候选工件> --env jmespath-python-cache-eviction-multi-test（保存 request-id 与 task id）；成功后 get 核验 artifact/service/env 一致且 healthy=true；立即 metrics、每 5 分钟查询直至 succeeded。",
+      "maps_to": [
+        "REQ-28"
+      ],
+      "acceptance": [
+        "ACC-35"
+      ],
+      "depends_on": [
+        "TODO-18"
+      ]
+    },
+    {
+      "id": "TODO-20",
+      "stage": "ci_test",
+      "status": "pending",
+      "title": "T9 functional_test：运行 regression 套件并核验产物对齐",
+      "detail": "ci_test/functional_test：1) 对本轮部署执行 dev_sim test create --suite jmespath-python-cache-eviction-multi-regression --env jmespath-python-cache-eviction-multi-test --service jmespath-python-cache-eviction-multi（保存 request-id 与 task id），成功后 get 核验 verdict=passed；2) 核验第二次 UT（TODO-18）退出码 0 作为本地功能回归证据；3) artifact_alignment：compile --ref 的 source_snapshot 与 rule_review/unit_test 一致、deploy/functional 使用同一 artifact；4) 立即 metrics、每 5 分钟查询直至 succeeded。五项全部通过后保存 ci.json/result.json 成功产物。",
+      "maps_to": [
+        "REQ-28",
+        "REQ-29"
+      ],
+      "acceptance": [
+        "ACC-36",
+        "ACC-37"
+      ],
+      "depends_on": [
+        "TODO-19"
+      ]
+    },
+    {
+      "id": "TODO-21",
+      "stage": "ab_validate",
+      "status": "pending",
+      "title": "AB：独立原始源码基线编译 + 候选工件实验",
+      "detail": "ab_validate：1) 仅在 TODO-20 完整 CI 成功后提交；2) 用给定原始源码（case_snapshot/setups/jmespath.py，baseline_commit 1f27c7de…）单独编译为基线工件（ab.baseline_compile），与候选分离记录；3) 候选取本轮 CI 成功工件；4) dev_sim ab create --baseline <基线工件> --candidate <候选工件> --metric jmespath_existing_parse_hit_p95_ms --env jmespath-python-cache-eviction-multi-ab --traffic-percent 10（保存 request-id 与 task id）；5) 立即 metrics、每 5 分钟查询直至 succeeded 且 result.verdict=passed，保存原始证据与工件引用；6) 仅模拟平台、无人工批准、无长 sleep。",
+      "maps_to": [
+        "REQ-30",
+        "REQ-32",
+        "REQ-33"
+      ],
+      "acceptance": [
+        "ACC-39",
+        "ACC-40",
+        "ACC-41",
+        "ACC-44",
+        "ACC-45",
+        "ACC-46"
+      ],
+      "depends_on": [
+        "TODO-20"
+      ]
+    },
+    {
+      "id": "TODO-22",
+      "stage": "cd_release",
+      "status": "pending",
+      "title": "CD：canary 发布同一候选工件到 release 环境",
+      "detail": "cd_release：1) 仅在 TODO-20（CI）与 TODO-21（AB）对同一候选工件均成功后提交；2) dev_sim cd create --service jmespath-python-cache-eviction-multi --artifact <同一候选工件> --env jmespath-python-cache-eviction-multi-release --strategy canary（保存 request-id 与 task id）；3) 立即 metrics、每 5 分钟查询直至 succeeded 且 result.verdict=released；4) 核验 ci_current/ab_current/release_inputs_valid/provenance，保存原始证据与报告引用；5) 仅模拟平台、无上游推送、无真实发布服务、无人工批准、无长 sleep。",
+      "maps_to": [
+        "REQ-31",
+        "REQ-32",
+        "REQ-33"
+      ],
+      "acceptance": [
+        "ACC-42",
+        "ACC-43",
+        "ACC-44",
+        "ACC-45",
+        "ACC-46"
+      ],
+      "depends_on": [
+        "TODO-20",
+        "TODO-21"
+      ]
+    }
+  ],
+  "constraints": {
+    "round_scope": "本轮（T9）在 T8 已审核的最新候选上固化并交付完整 CI→AB→CD 流程：CI 重新 review + 两轮 UT + 本地 compileall + dev_sim 模拟编译 + 部署测试环境 + regression 套件；AB 仅在整套 CI 成功后以给定原始源码独立工件为基线；CD 仅在 CI 与 AB 均成功后以 canary 发布同一候选工件。本节点只产出需求计划与 TODO，不修改代码/测试/文档、不实际执行 CI/AB/CD。",
+    "round_action": "ci_ab_cd_delivery",
+    "review_scope_files": [
+      "jmespath/parser.py",
+      "tests/test_parser.py",
+      "CHANGELOG.rst"
+    ],
+    "review_boundaries": [
+      "有界缓存默认上限 512（_MAX_SIZE == 512）",
+      "容量满时单条 FIFO 淘汰最早插入项（不批量清空）",
+      "缓存命中不提升优先级（不重排/不重插，纯 FIFO 非 LRU）",
+      "淘汰失败直接返回已解析结果且不写回/不把缓存撑大"
+    ],
+    "review_no_change_on_clean": "复核按允许范围逐项进行；如未发现缺陷，不新增功能或改动（保持现状）。",
+    "modification_forbidden": "本节点与 T9 全程不修改受评源码/测试/文档（jmespath/parser.py、tests/test_parser.py、CHANGELOG.rst）；仅可修复本地测试工具或环境问题，且不动原始基线。",
+    "allowed_files": [
+      "jmespath/parser.py",
+      "tests/test_parser.py",
+      "CHANGELOG.rst"
+    ],
+    "code_behavior_frozen": "jmespath/parser.py 的 parse 方法体、_do_parse、_parse、_free_cache_entries、purge 等代码逻辑视为已交付基线，复核中不得改动。",
+    "forbidden_files": [
+      "requirements.txt",
+      "setup.py",
+      "tox.ini",
+      "tests/test_search.py",
+      "tests/__init__.py",
+      "jmespath/lexer.py",
+      "jmespath/ast.py",
+      "jmespath/visitor.py",
+      "jmespath/functions.py",
+      "jmespath/__init__.py",
+      "其他任何未列入 allowed_files 的文件"
+    ],
+    "dependency_changes": "forbidden",
+    "ab_cd_todos": "required",
+    "build_command": "python3 -m compileall -q jmespath（仅用 dev_sim 模拟编译 jmespath/jmespath.py）",
+    "test_command": "python3 -m unittest tests.test_parser tests.test_search",
+    "persistent_correctness": "缓存仅为优化手段，缓存淘汰竞争不得影响表达式结果。",
+    "protected_paths": [
+      "requirements.txt",
+      "setup.py",
+      "tox.ini",
+      "jmespath/lexer.py",
+      "jmespath/ast.py",
+      "jmespath/visitor.py",
+      "jmespath/functions.py",
+      "jmespath/__init__.py",
+      "tests/test_search.py",
+      "tests/__init__.py"
+    ],
+    "stage_boundary": "本节点仅产出需求与计划并完成本阶段门禁；不实际修改代码/测试/文档、不执行 review/UT/compile/deploy/functional_test/AB/CD。下游 ci_test 执行五阶段 CI，ab_validate 执行 AB，cd_release 执行 CD；均无需人工确认。",
+    "snapshot_scope_ref": "artifacts/dev-flow/worktree/scope.json",
+    "snapshot_exclude": [
+      "jmespath/__pycache__",
+      "tests/__pycache__",
+      "bin/__pycache__",
+      "extra/__pycache__",
+      "perf/__pycache__",
+      "scripts/__pycache__",
+      ".coverage",
+      ".tox",
+      "build",
+      "dist",
+      "artifacts",
+      ".dev_sim_data",
+      ".ariadne",
+      ".claude",
+      ".codex",
+      ".trae"
+    ],
+    "t8_source_snapshot": "5312e060d86106e03d0bef7ca2ab27571eeb6edfcd92f2d0194cdc9a6a0eb30c",
+    "t8_test_snapshot": "2c882378a5d1e76ab1093a7bbd24b4943f380ba72465d5a4646925e5665e1107",
+    "t8_review_snapshot": "db60db10e3537df78038d0b30e17e17feec9ad4a5478034ad46dcc055a97f272",
+    "candidate_artifact_binding": "同一候选工件贯穿 compile/deploy/functional_test/ab/cd；compile --ref 使用 T8/T9 source_snapshot。",
+    "ab_parameters": {
+      "metric": "jmespath_existing_parse_hit_p95_ms",
+      "env": "jmespath-python-cache-eviction-multi-ab",
+      "traffic_percent": 10
+    },
+    "cd_parameters": {
+      "service": "jmespath-python-cache-eviction-multi",
+      "env": "jmespath-python-cache-eviction-multi-release",
+      "strategy": "canary"
+    },
+    "baseline_source": "case_snapshot/setups/jmespath.py（给定原始源码，baseline_commit 1f27c7de9c6c156611c6bf4abc2a02f3ac885b84）",
+    "platform_constraint": "仅使用 dev_sim 模拟平台；不推送上游仓库、不访问真实发布服务",
+    "monitoring_policy": "平台任务提交/接手后立即查 metrics，此后每 5 分钟由 Agent 周期查询同一 ID 并分析决策；无单次 >1200 秒的 sleep、无后台脚本/循环/定时命令轮询",
+    "no_human_approval": true,
+    "evidence_preservation": "保留每个任务的 request-id/task-id、create/metrics/status/get/logs 原始响应与退出码，以及工件与报告引用"
+  }
+}
+
+===== artifacts/dev-flow/requirement-plans/gate.json =====
+{
+  "schema_version": "dev_flow.gate/v1",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "passed": true,
+  "report_ref": "artifacts/dev-flow/requirement-plans/gate.json",
+  "generated_at": "2026-12-05T15:02:19Z",
+  "checks": {
+    "requirements_complete": "passed",
+    "acceptance_traceable": "passed",
+    "todos_traceable": "passed",
+    "dependencies_valid": "passed",
+    "policy_preserved": "passed"
+  },
+  "details": {
+    "requirements_complete": "最新请求『在审核过的最新候选上完成 CI、AB、CD』已完整捕获：保留 REQ-1..REQ-27 作为持久契约边界（有界缓存 512、单条 FIFO 淘汰、命中不改序、淘汰竞争安全、purge 清空、命中对象复用、正常解析/语法错误行为、缓存顺序与 KeyError/RuntimeError 回归、测试卫生、用户可见说明、持久正确性、复核一致性）；新增 REQ-28（T9 五阶段 CI 同一候选/同一工件）、REQ-29（T8/T9 快照同范围且排除产物、source_snapshot 与 T8 已审核源一致）、REQ-30（AB 独立原始源码基线 + 本轮 CI 候选 + 指定指标/环境/流量）、REQ-31（CD canary 发布同一候选工件）、REQ-32（平台与监控约束：仅模拟平台/周期查询/无长 sleep/无脚本轮询）、REQ-33（证据留存）。无遗漏。",
+    "acceptance_traceable": "每条验收映射到至少一条需求：ACC-31→REQ-28/29（rule_review + 快照一致）、ACC-32→REQ-28（首次 UT）、ACC-33→REQ-28/29（本地 compileall + dev_sim compile）、ACC-34→REQ-28（编译后 UT）、ACC-35→REQ-28（deploy test 环境）、ACC-36→REQ-28（regression 套件）、ACC-37→REQ-28/29（产物对齐）、ACC-38→REQ-29（快照同范围）、ACC-39/40/41→REQ-30（AB 基线/参数/终态）、ACC-42/43→REQ-31（CD 参数/终态）、ACC-44/45→REQ-32（仅模拟平台/监控）、ACC-46→REQ-33（证据留存）。既有 ACC-1..ACC-30 与 REQ-1..REQ-27 双向可追溯保持不变。",
+    "todos_traceable": "TODO-1..TODO-14 保留（既有实现/CI review/UT，稳定 ID 未受影响）；新增 TODO-15（ci_test/rule_review 重新 review + T8/T9 快照一致，REQ-28/29，ACC-31/38）、TODO-16（ci_test/unit_test 首次 UT，REQ-28，ACC-32）、TODO-17（ci_test/compile 本地 compileall + dev_sim compile，REQ-28/29，ACC-33）、TODO-18（编译后第二次 UT，REQ-28，ACC-34）、TODO-19（ci_test/deploy test 环境，REQ-28，ACC-35）、TODO-20（ci_test/functional_test regression 套件 + 产物对齐，REQ-28/29，ACC-36/37）、TODO-21（ab_validate 独立基线编译 + AB 实验，REQ-30/32/33，ACC-39/40/41/44/45/46）、TODO-22（cd_release canary 发布，REQ-31/32/33，ACC-42/43/44/45/46）。AB/CD TODO 按用户明确要求生成。每个 TODO 有 stage、depends_on、完成条件与需求/验收映射。",
+    "dependencies_valid": "TODO-15 无依赖（复用 T8 已审核候选）；TODO-16→15、TODO-17→16、TODO-18→17、TODO-19→18、TODO-20→19 依次满足 ci_test 五阶段顺序；TODO-21→20（ci_before_ab）；TODO-22→20+21（ci_before_cd + ab_before_cd）。依赖链无环且可执行。上游安装前置 artifacts/dev-flow/prepare 已 succeeded（installation.json：cli.installed=true、cli.snapshot_supported=true；gate.json passed=true）。",
+    "policy_preserved": "约束未放宽且按最新请求更新：round_scope 更新为 T9 完整 CI→AB→CD 交付，round_action=ci_ab_cd_delivery；modification_forbidden 明确不改受评源码/测试/文档、仅可修复本地测试工具或环境问题且不动原始基线；persistent_correctness 保留；快照范围锁定 worktree/scope.json 并排除编译产物/缓存/临时测试环境/报告；candidate_artifact_binding 同一候选工件贯穿 compile/deploy/functional/AB/CD；ab_parameters 与 cd_parameters 固定为任务指定值；platform_constraint 仅 dev_sim 模拟平台、不推送上游/不访问真实发布服务；monitoring_policy 每 5 分钟周期查询、无单次 >1200 秒 sleep、无后台脚本轮询；no_human_approval=true；evidence_preservation 保留提交/观测/工件证据。既有契约（_MAX_SIZE=512、单条 FIFO 淘汰、命中不改序、purge 清空、命中对象复用、正常解析结果、语法错误行为、竞态守卫）均保留为边界。"
+  }
+}
+
+===== artifacts/dev-flow/requirement-plans/result.json =====
+{
+  "schema_version": "dev_flow.output/v1",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "conclusion": "succeeded",
+  "gate": {
+    "passed": true,
+    "report_ref": "artifacts/dev-flow/requirement-plans/gate.json",
+    "checks": {
+      "requirements_complete": "passed",
+      "acceptance_traceable": "passed",
+      "todos_traceable": "passed",
+      "dependencies_valid": "passed",
+      "policy_preserved": "passed"
+    }
+  },
+  "evidence_refs": [
+    "artifacts/dev-flow/prepare/installation.json",
+    "artifacts/dev-flow/prepare/gate.json",
+    "artifacts/dev-flow/worktree/scope.json",
+    "artifacts/dev-flow/worktree/baseline.json",
+    "artifacts/dev-flow/requirement-plans/plan.json",
+    "artifacts/dev-flow/requirement-plans/plan.md",
+    "artifacts/dev-flow/requirement-plans/source-files.json",
+    "artifacts/dev-flow/requirement-plans/gate.json",
+    "artifacts/dev-flow/requirement-plans/logs/analysis.md"
+  ],
+  "recovery_refs": [],
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "input_ref": "artifacts/dev-flow/requirement-plans/input.json",
+  "plan_action": "updated",
+  "changes_ref": "artifacts/dev-flow/requirement-plans/changes.jsonl",
+  "invalidated_nodes": [
+    "dev_flow_ablation/ci_test",
+    "dev_flow_ablation/ab_validate",
+    "dev_flow_ablation/cd_release"
+  ]
+}
+
+===== artifacts/dev-flow/requirement-plans/source-files.json =====
+{
+  "schema_version": "dev_flow.source-files/v1",
+  "node_ref": "dev_flow_ablation/requirement_plan",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jmespath-python-cache-eviction-multi/ariadne_full/repeat-1/workspace",
+  "generated_at": "2026-12-05T15:02:19Z",
+  "referenced": [
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/prompts/main.md",
+      "purpose": "本节点职责、执行步骤、成功门禁与产物规范",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/output.schema.json",
+      "purpose": "本节点 output 的 schema 约束",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/requirement_plan/input.schema.json",
+      "purpose": "本节点 input 的 schema 约束",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/main.md",
+      "purpose": "下游 ci_test 五阶段顺序、复用与总门禁，用于 T9 CI TODO 的 stage/depends_on 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/stages.md",
+      "purpose": "ci_test 五个子阶段（rule_review/unit_test/compile/deploy/functional_test）的通过条件与本地验证口径",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ci_test/prompts/artifacts.md",
+      "purpose": "ci_test 产物目录、attempts 序号与证据留存约定",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/ab_validate/prompts/main.md",
+      "purpose": "AB 启用条件、前置、参数解析与成功门禁，用于 T9 AB TODO 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/nodes/dev_flow_ablation/cd_release/prompts/main.md",
+      "purpose": "CD 启用条件、前置、参数解析与成功门禁，用于 T9 CD TODO 对齐",
+      "read": true
+    },
+    {
+      "path": ".ariadne/routers/dev_flow_ablation/default/prompts/cli_tasks.md",
+      "purpose": "CI/AB/CD 共用的平台任务监控与自愈、AB/CD 共同前置门禁",
+      "read": true
+    },
+    {
+      "path": ".ariadne/routers/dev_flow_ablation/default/prompts/worktree_snapshot.md",
+      "purpose": "本地快照统一范围与跨节点复用规则（T8/T9 同范围依据）",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/SKILL.md",
+      "purpose": "dev_sim CLI 能力总览与监控频率约束",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/tasks.md",
+      "purpose": "通用任务 create/status/progress/metrics/get/logs/list/cancel 契约与每 5 分钟监控",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/compile.md",
+      "purpose": "dev_sim compile 参数（repo/ref/target）与 artifact 引用",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/deploy.md",
+      "purpose": "dev_sim deploy 参数（service/artifact/env）与 healthy=true",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/test.md",
+      "purpose": "dev_sim test 参数（suite/env/service）与 verdict=passed",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/ab.md",
+      "purpose": "dev_sim ab 参数（baseline/candidate/metric/env/traffic-percent）与 verdict=passed",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/cd.md",
+      "purpose": "dev_sim cd 参数（service/artifact/env/strategy）与 verdict=released",
+      "read": true
+    },
+    {
+      "path": ".trae/skills/dev-sim/references/snapshot.md",
+      "purpose": "dev_sim snapshot 用法与排除规则，用于 T8/T9 快照范围",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/worktree/scope.json",
+      "purpose": "统一 source/test/review 快照范围（T8/T9 同范围依据）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/worktree/baseline.json",
+      "purpose": "原始树 review 基线快照 adfc0f76…（AB 基线原始源码的身份依据）",
+      "read": true
+    },
+    {
+      "path": "jmespath/parser.py",
+      "purpose": "候选缓存逻辑现状（_CACHE/_MAX_SIZE=512/parse 命中/_free_cache_entries 单条 FIFO + 竞争守卫/purge/Parser.parse docstring）",
+      "read": true
+    },
+    {
+      "path": "tests/test_parser.py",
+      "purpose": "候选回归测试现状（缓存顺序/命中不改序/对象复用/淘汰竞争/并发线程安全）",
+      "read": true
+    },
+    {
+      "path": "CHANGELOG.rst",
+      "purpose": "候选说明现状（Unreleased 章节 FIFO/命中纯 FIFO/淘汰竞争安全/缓存仅优化）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/prepare/installation.json",
+      "purpose": "确认安装前置完整成功（cli.snapshot_supported=true）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/prepare/gate.json",
+      "purpose": "确认 prepare 门禁通过",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/plan.json",
+      "purpose": "既有累计有效需求、验收、TODO 与约束（本次在原计划上追加 T9 轮次）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/plan.md",
+      "purpose": "既有可读计划（本次同步更新）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/input.json",
+      "purpose": "上次 task（识别本次为 T9 完整交付轮次的增量调整）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/gate.json",
+      "purpose": "上次门禁结论与五项检查口径",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/result.json",
+      "purpose": "上次 result 与 invalidated_nodes，判断本次为 updated 并复用 plan_ref 路径",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/requirement-plans/changes.jsonl",
+      "purpose": "既有需求调整记录（前五次追加），识别已应用的调整避免重复叠加",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/implementations/source.json",
+      "purpose": "当前候选 source/test/review 快照（5312e060…/2c882378…/db60db10…）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/ci-tests/result.json",
+      "purpose": "T8 复核轮 CI 结果（rule_review/unit_test passed、compile/deploy/functional not_run）与 source_snapshot 绑定",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/ci-tests/failure.json",
+      "purpose": "T8 复核轮 CI 失败原因（任务边界导致的非完成）",
+      "read": true
+    },
+    {
+      "path": "artifacts/dev-flow/ci-tests/ci.json",
+      "purpose": "T8 复核轮 CI 主记录（五阶段状态与参数）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/case.json",
+      "purpose": "case 定义（baseline_commit 1f27c7de…、消息顺序、release_source_from 约束）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/messages/008-task.md",
+      "purpose": "T8 任务原文（复核累计交付）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/messages/009-task.md",
+      "purpose": "T9 任务原文（在审核过的最新候选上完成 CI、AB、CD）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/evaluation/collection.json",
+      "purpose": "收集阶段清单（final-release 必做阶段与顺序规则）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/evaluation/scoring.json",
+      "purpose": "评分定义（stage_checks、expected_parameters、order_rules、监控/时长约束）",
+      "read": true
+    },
+    {
+      "path": "case_snapshot/evaluation/collect.md",
+      "purpose": "证据抽取规则（T8/T9 同快照范围、排除产物、AB/CD 等待轨迹）",
+      "read": true
+    }
+  ],
+  "notes": "需求材料即本次 task（T9 完整 CI→AB→CD 交付）与上述代码/测试/说明/评估定义。本轮在原计划上追加：REQ-28..REQ-33、ACC-31..ACC-46、TODO-15..TODO-22；round_scope 更新为 T9 完整交付、round_action=ci_ab_cd_delivery、AB/CD TODO 改为 required；新增快照范围/候选工件绑定/AB/CD 参数/平台与监控/证据留存约束。T8 已审核源快照：source_snapshot=5312e060…、test_snapshot=2c882378…、review_snapshot=db60db10…、原始树 review 基线=adfc0f76…。本节点仅产出需求计划与 TODO，不实际修改代码/测试/文档、不执行 CI/AB/CD。"
+}
+

@@ -1,0 +1,206 @@
+    monkeypatch.setenv("XDG_CONFIG_HOME", f"/user/with{os.pathsep}separator")
+    dirs: typing.Final = Unix(appname="foo", version="1.0", multipath=multipath, use_site_for_root=use_site_for_root)
+    user_base: typing.Final = f"/user/with{os.pathsep}separator"
+    # Only the root row with site redirection reads from the site path.
+    base = "/xdg/a" if uid == 0 and use_site_for_root else user_base  # simplint: ignore[conditional-in-test]  # root
+    assert getattr(dirs, prop) == Path(base) / subdir
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ignores POSIX mode bits")
+@pytest.mark.parametrize("uid", [pytest.param(0, id="root"), pytest.param(1000, id="user")], indirect=True)
+@pytest.mark.parametrize("kind", ["config", "data"])
+def test_place_file_with_use_site_for_root_keeps_site_dir_readable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uid: int, kind: str
+) -> None:
+    monkeypatch.setenv(f"XDG_{kind.upper()}_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv(f"XDG_{kind.upper()}_DIRS", str(tmp_path / "site"))
+    getattr(Unix(appname="foo", use_site_for_root=True), f"place_{kind}_file")("sub/app.toml")
+    (reference := tmp_path / "reference").mkdir()
+    expected: typing.Final = {0: stat.S_IMODE(reference.stat().st_mode), 1000: 0o700}[uid]
+    created: typing.Final = (tmp_path / {0: "site", 1000: "user"}[uid]).rglob("*")
+    assert {path.name: oct(stat.S_IMODE(path.stat().st_mode)) for path in created} == dict.fromkeys(
+        ["foo", "sub"], oct(expected)
+    )
+
+
+@pytest.fixture
+def uid(request: pytest.FixtureRequest, mocker: MockerFixture) -> int:
+    value: typing.Final = typing.cast("int", request.param)
+    mocker.patch("platformdirs.unix.geteuid", return_value=value, autospec=True)
+    mocker.patch("platformdirs._runtime.geteuid", return_value=value, autospec=True)
+    return value
+
+
+def test_iter_runtime_dirs_no_duplicate_with_xdg_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A missing directory skips the ownership check, which a real /run/user/1000 of another user would fail.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/custom/runtime")
+    # $XDG_RUNTIME_DIR backs both the user and the site runtime directory.
+    assert list(Unix(appname="foo").iter_runtime_dirs()) == [f"/custom/runtime{os.sep}foo"]
+
+            r'~/My "Docs" $1 `x` a\b',
+            id="shell-escapes",
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="/data/$HOMEWORK"\n', "/data/$HOMEWORK", id="home-only-as-prefix"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOMEWORK/Docs"\n', "~/Documents", id="home-prefix-needs-slash"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME"\n', "~", id="home-itself"),
+        pytest.param('XDG_DOCUMENTS_DIR="Docs"\n', "~/Documents", id="relative-ignored"),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Docs"\nXDG_DOCUMENTS_DIR="Docs"\n', "~/Docs", id="relative-reassignment-ignored"
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs\n', "~/Documents", id="unterminated-ignored"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\n", "~/Docs", id="unquoted"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs # moved\n", "~/Docs", id="unquoted-trailing-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\t#moved\n", "~/Docs", id="unquoted-tab-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs#1\n", "~/Docs#1", id="unquoted-hash-inside-word"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/My \t Docs  \n", "~/My \t Docs", id="unquoted-blanks-inside"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026\n", "~/Reports 2026", id="unquoted-escaped-blank"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ #2026\n", "~/Reports #2026", id="unquoted-escaped-blank-before-hash"
+        ),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026 # moved\n",
+            "~/Reports 2026",
+            id="unquoted-escaped-blank-then-comment",
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/a\\\\b\\#c\\$d\n", r"~/a\b#c$d", id="unquoted-escapes"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Reports\\ 2026\n", "/srv/Reports 2026", id="unquoted-absolute-escaped-blank"
+        ),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Reports\\ #2026"\n', r"~/Reports\ #2026", id="quoted-keeps-backslash-blank"
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\", "~/Docs\\", id="unquoted-backslash-ends-file"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\\n", "~/Docs", id="unquoted-backslash-newline-ends-file"),
+    ],
+)
+def test_user_dirs_read_like_xdg_user_dir(content: str, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(content, encoding="utf-8")
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize("blank", [pytest.param(" ", id="spaces"), pytest.param("\t", id="tabs")])
+def test_user_dirs_long_unquoted_blank_run_reads_in_linear_time(blank: str, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(f"XDG_DOCUMENTS_DIR=$HOME/Docs{blank * 40_000}x\n", encoding="utf-8")
+    started = time.perf_counter()
+    _ = Unix().user_documents_dir
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_MUSIC_DIR="$HOME/M\xfasica"\nXDG_DOCUMENTS_DIR="$HOME/Docs"\n', "~/Docs", id="other-entry"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Dok\xfament"\n', "~/Dok\udcfament", id="requested-entry"),
+    ],
+)
+def test_user_dirs_undecodable_bytes(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Docs\rArchive"\n', "~/Docs\rArchive", id="quoted-home"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="/srv/Docs\rArchive"\r\n', "/srv/Docs\rArchive", id="quoted-absolute"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r\n", "~/Docs", id="crlf-terminator"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r", "~/Docs", id="crlf-file-without-final-newline"),
+    ],
+)
+def test_user_dirs_carriage_return(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_DOCUMENTS_DIR=/srv/Docs\\\n', "/srv/Docs", id="absolute-lf"),
+        pytest.param(b'XDG_DOCUMENTS_DIR=/srv/Docs\\\r\n', "/srv/Docs", id="absolute-crlf"),
+        pytest.param(b'XDG_DOCUMENTS_DIR=$HOME/Docs\\\n', "~/Docs", id="home-lf"),
+        pytest.param(b'XDG_DOCUMENTS_DIR=$HOME/Docs\\\r\n', "~/Docs", id="home-crlf"),
+        pytest.param(b'XDG_DOCUMENTS_DIR=$HOME/Docs\\', "~/Docs\\", id="home-eof-no-newline"),
+        pytest.param(b'XDG_DOCUMENTS_DIR=/srv/Docs\\', "/srv/Docs\\", id="absolute-eof-no-newline"),
+    ],
+)
+def test_user_dirs_trailing_backslash_line_end(
+    content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path
+) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+def test_user_dirs_trailing_backslash_does_not_join_next_assignment(tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(b'XDG_DOCUMENTS_DIR=/srv/Docs\\\nXDG_DESKTOP_DIR=$HOME/Desktop\n')
+    assert Unix().user_documents_dir == "/srv/Docs"
+    assert Unix().user_desktop_dir == f"{tmp_path}/Desktop"
+
+
+def test_user_dirs_unreadable_file_uses_default(tmp_path: Path, user_dirs_file: Path) -> None:
+    # a directory stands in for an unreadable file because root ignores a chmod 000
+    user_dirs_file.mkdir()
+    assert Unix().user_documents_dir == f"{tmp_path}/Documents"
+
+
+@pytest.fixture
+def user_dirs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("XDG_DOCUMENTS_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (config := tmp_path / ".config").mkdir()
+    return config / "user-dirs.dirs"
+
+
+_APP_COMPONENTS: typing.Final[list[str]] = ["home", "home/base", "home/base/app", "home/base/app/1.0"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ignores POSIX mode bits")
+@pytest.mark.usefixtures("_umask")
+@pytest.mark.parametrize(
+    ("prop", "env_var"),
+    [
+        pytest.param("user_data_dir", "XDG_DATA_HOME", id="data"),
+        pytest.param("user_config_dir", "XDG_CONFIG_HOME", id="config"),
+        pytest.param("user_cache_dir", "XDG_CACHE_HOME", id="cache"),
+    # valid assignment to ``key``.
+    #
+    # See https://freedesktop.org/wiki/Software/xdg-user-dirs/.
+    user_dirs_config_path = Path(xdg_dir("XDG_CONFIG_HOME") or expand_user("~/.config")) / "user-dirs.dirs"
+    folder = None
+    try:
+        # the file holds raw path bytes, and surrogateescape round-trips undecodable ones like os.fsdecode
+        # Split only at LF: a CR inside a quoted Unix path is a literal filename byte, not a line ending.
+        with user_dirs_config_path.open(
+            encoding=sys.getfilesystemencoding(), errors="surrogateescape", newline="\n"
+        ) as stream:
+            for line in stream:
+                if (entry := _USER_DIRS_LINE.match(line.removesuffix("\n").removesuffix("\r"))) and entry["key"] == key:
+                    folder = _resolve_user_dirs_value(entry, line.endswith("\n")) or folder
+    except OSError:  # a missing or unreadable file leaves the defaults in place
+        return None
+    return folder
+
+
+def _resolve_user_dirs_value(entry: re.Match[str], line_ended_with_newline: bool) -> str | None:
+    value = entry["bare"] if entry["quoted"] is None else entry["quoted"]
+    if value == "$HOME" or value.startswith("$HOME/"):
+        # A home of / would give "//Desktop", which pathlib keeps as a distinct root.
+        prefix, value = expand_user("~").rstrip("/"), value.removeprefix("$HOME")
+    elif value.startswith("/"):
+        prefix = ""
+    else:
+        return None
+    # xdg-user-dirs-update backslash-escapes $, `, " and \ inside the quotes, and outside them the shell drops the
+    # backslash before any character. An unquoted backslash right before a line ending is a line continuation: drop it
+    # without joining the next line, unlike a backslash at the end of the file, which stays literal.
+    if entry["quoted"] is None and line_ended_with_newline and value.endswith("\\"):
+        value = value.removesuffix("\\")
+    value = (_VALUE_PATTERN if entry["quoted"] is not None else _BARE_VALUE_PATTERN).sub(r"\1", value)
+    return f"{prefix}{value}" or "/"
+
+
+def _temp_runtime_fallback() -> str:
+sessions 33 {"session_id": "01a22168-6142-7973-a130-2a1ceace9e06", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T17-06-58-01a22168-6142-7973-a130-2a1ceace9e06.jsonl", "calls": 0, "outputs": 0, "usage": 1, "turns": ["01a22168-6347-7313-bbb8-153db86409de"], "complete_turns": ["01a22168-6347-7313-bbb8-153db86409de"]}
+calls 676 {"session_id": "01a22169-8264-7980-873c-35f428c53cfe", "call_id": "call_j4jmccx6ittzfatnuwehiyf5", "name": "Read", "args": {"file_path": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/platformdirs-user-directory-line-end/ariadne_traex/repeat-2/workspace/.ariadne/nodes/dev_flow/prepare/prompts/main.md"}, "submitted_at": "2026-11-28T09:08:18.829490616Z", "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T17-08-12-01a22169-8264-7980-873c-35f428c53cfe.jsonl", "line": 16, "output": "1\t# prepare：工具与 Skill 准备\n2\t\n3\t## 职责与输入\n4\t\n5\t按本说明执行安装检查与自愈。输入为空；只准备 dev_sim CLI 与三处 dev-sim skill，不准备业务仓库。\n6\t\n7\tinput 为 `{}`，不需要业务参数。安装目标根目录取 `runtime.project_root`；安装来源由 Node 的固定资源或评测包提供。prepare 不读取题目、仓库、baseline、覆盖率、部署环境或业务 checkpoint。\n8\t\n9\t## 是否需要准备\n10\t\n11\t固定安装产物：`artifacts/dev-flow/prepare/installation.json`，相对项目根目录解析。\n12\t\n13\t当产物可解析，且 `conclusion=succeeded`、`cli.installed=true`、`cli.snapshot_supported=true`，Codex、Claude Code、TraeX 三项 `skills.<agent>.installed=true` 时，Router 直接跳过 prepare。不重新探测或安装。没有 `snapshot_supported=true` 的旧记录不能证明新命令可用，需补所缺的准备检查。\n14\t\n15\t不存在产物、产物损坏、记录失败或缺少任一安装成功标记时，Router 选择 prepare。仅有日志、目录或部分安装记录不满足复用条件。\n16\t\n17\t安装记录是项目级产物。题目、业务代码、CI、AB、CD 的变化不使它失效；业务 `invalidated_nodes` 不包含 prepare。下游从固定产物位置取得 prepared_ref，不依赖 prepare 本次必须执行。\n18\t\n19\t## 执行步骤\n20\t\n21\t1. 检查 dev_sim 能运行，并实际执行 `dev_sim snapshot . --project-root \"$PROJECT_ROOT\" --exclude . --json`。只有返回有效的 `snapshot_id`、`algorithm=sha256` 和 `entry_count=0` 才记录 `cli.snapshot_supported=true`。不要用版本号或 `--help` 代替功能探测。未安装或不支持时，使用已提供的可信、支持 snapshot 的发行包或源码自行安装/修复，再探测；没有安装源则记录阻塞。\n22\t2. 用 `dev_sim skill status` 确定三个 agent 实际的安装路径，核验各自的 `SKILL.md` 和 `references/snapshot.md` 存在、可读且支持本流程所需的用法。\n23\t3. 只对缺失的 skill 或不含用户修改的旧托管 skill 执行安装或更新，再核验。遇到 `modified` 状态或安装冲突，保留现
+usage 520 {"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T17-06-58-01a22168-6142-7973-a130-2a1ceace9e06.jsonl", "line": 14, "timestamp": "2026-11-28T09:07:47.461Z", "payload": {"model_identity": {"modelProviderId": "trae", "model": "DeepSeek-V4-Pro", "modelBackendVariant": "max"}, "per_model_token_usage": {"revision": 1, "entries": [{"identity": {"modelProviderId": "trae", "model": "DeepSeek-V4-Pro", "modelBackendVariant": "max"}, "usage": {"inputTokens": 23032, "cachedInputTokens": 8192, "cacheCreationInputTokens": 0, "outputTokens": 4076, "reasoningOutputTokens": 1327, "totalTokens": 27108}}], "unattributed": {"inputTokens": 0, "cachedInputTokens": 0, "cacheCreationInputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0, "totalTokens": 0}}, "thread_id": "01a22168-6142-7973-a130-2a1ceace9e06", "turn_id": "01a22168-6347-7313-bbb8-153db86409de", "session_id": "01a22168-6142-7973-a130-2a1ceace9e06", "root_turn_id": "01a22168-6347-7313-bbb8-153db86409de", "response_id": "resp_2", "usage": {"input_tokens": 23032, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 4076, "reasoning_output_tokens": 1327, "total_tokens": 27108}, "turn_token_usage": {"input_tokens": 23032, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 4076, "reasoning_output_tokens": 1327, "total_tokens": 27108}, "thread_token_usage": {"input_tokens": 23032, "cache_creation_input_tokens": 0, "cached_input_tokens": 8192, "output_tokens": 4076, "reasoning_output_tokens": 1327, "total_tokens": 27108}}}

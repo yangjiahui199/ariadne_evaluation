@@ -1,0 +1,234 @@
+diff --git a/README.md b/README.md
+index ef4efaf..b0ef53c 100644
+--- a/README.md
++++ b/README.md
+@@ -105,6 +105,74 @@ $ jp -f /tmp/input.json foo.bar
+ "baz"
+ ```
+ 
++## JSON Lines Streaming (`--jsonl`)
++
++By default ``jp`` reads a single JSON value. Use ``--jsonl`` to process a
++stream of JSON Lines: each non-blank input line is treated as one independent
++JSON value, the same JMESPath expression is compiled once and applied to every
++line, and each result is written immediately as one line of compact JSON (in
++input order, without waiting for EOF and without reading the whole stream into
++memory). ``null`` results are still printed.
++
++```
++$ printf '{"name":"Ada"}\n{"name":"Lin"}\n' | jp --jsonl name
++"Ada"
++"Lin"
++```
++
++Input can come from stdin or ``-f``/``--filename``, and the expression can be
++passed as an argument or read with ``-e``/``--expr-file``. Lines may end with
++``LF`` or ``CRLF``, and the final line does not need a trailing newline. A
++line that is whitespace only is skipped as long as it stays within the length
++limit; diagnostics always use 1-based physical line numbers.
++
++Every non-blank line must contain exactly one valid JSON value. A line with
++more than one value or trailing garbage (for example ``{}{}`` or
++``{"a":1}x``) is a bad line, as is a line that is too long or whose value
++fails to evaluate.
++
++### Length limit (`--max-record-bytes`)
++
++``--max-record-bytes=N`` limits the number of raw bytes allowed per record,
++counting intra-line whitespace but not the ``LF``/``CRLF`` terminator. The
++default is ``10485776`` and accepted values are integers from ``1`` through
++``67108864``. A record of exactly ``N`` bytes is allowed; ``N+1`` bytes is
++rejected as ``record-too-long``. The length is checked before whitespace
++skipping, and overlong lines are discarded in bounded memory.
++
++### Error handling (`--on-error`)
++
++``--on-error=stop|skip`` (default ``stop``) controls what happens on a bad
++line. ``stop`` keeps any results already written and then stops; ``skip``
++skips the bad line and continues, but the process still exits non-zero.
++Diagnostics are written to stderr with the physical line number and a category:
++``invalid-json``, ``record-too-long``, or ``eval-error``.
++
++```
++$ printf '{"name":"Ada"}\n{bad\n\n{"name":"Lin"}\n' | jp --jsonl --on-error=skip name
++"Ada"
++line 2: invalid-json: invalid character 'b' looking for beginning of object key string
++"Lin"
++```
++
++``--jsonl`` may be combined with ``-c``/``--compact``. It conflicts with
++``--ast`` and with ``-u``/``--unquoted`` (including the ``JP_UNQUOTED``
++environment variable), which is an error. Fatal errors — an expression that
++cannot be read or compiled, an input file that cannot be opened, or a stream
++read/write failure — are never skipped by ``--on-error=skip``.
++
++### Exit codes
++
++| Code | Meaning |
++| --- | --- |
++| `0` | No errors (empty input also succeeds). |
++| `1` | Invalid option, unreadable/uncompilable expression, or unopenable input file. |
++| `2` | One or more bad lines were encountered. |
++| `3` | Stream read, result serialization, or output write failure. |
++
++Passing ``--on-error`` or ``--max-record-bytes`` without ``--jsonl`` returns
++exit code ``1``.
++
+ ## Unquoted Output
+ 
+ [[Notice]] the output of the above command is ``"baz"``, that is,
+diff --git a/jp.go b/jp.go
+index c8e284b..720a897 100644
+--- a/jp.go
++++ b/jp.go
+@@ -3,6 +3,7 @@ package main
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
+ 
+@@ -12,7 +13,23 @@ import (
+ 
+ const version = "0.2.1"
+ 
++// The process standard streams are held in package variables so that tests
++// can inject in-memory readers and writers without spawning subprocesses.
++var (
++	stdin  io.Reader = os.Stdin
++	stdout io.Writer = os.Stdout
++	stderr io.Writer = os.Stderr
++)
++
+ func main() {
++	app := newApp()
++	if err := app.Run(os.Args); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
++}
++
++func newApp() *cli.App {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+ 	app.Version = version
+@@ -41,10 +58,23 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Process each line of input as an independent JSON value, streaming one compact result per line.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Value: "stop",
++			Usage: "How to handle a bad line in --jsonl mode: stop (default) or skip.",
++		},
++		cli.IntFlag{
++			Name:  "max-record-bytes",
++			Value: defaultMaxRecordBytes,
++			Usage: "Maximum number of bytes allowed per input record in --jsonl mode.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+-
+-	app.Run(os.Args)
++	return app
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -52,26 +82,38 @@ func runMainAndExit(c *cli.Context) {
+ }
+ 
+ func errMsg(msg string, a ...interface{}) int {
+-	fmt.Fprintf(os.Stderr, msg, a...)
+-	fmt.Fprintln(os.Stderr)
++	fmt.Fprintf(stderr, msg, a...)
++	fmt.Fprintln(stderr)
+ 	return 1
+ }
+ 
+ func runMain(c *cli.Context) int {
++	// The --on-error and --max-record-bytes options only apply to --jsonl
++	// mode; passing them without --jsonl is an invalid option combination.
++	if !c.Bool("jsonl") {
++		if c.IsSet("on-error") || c.IsSet("max-record-bytes") {
++			return errMsg("--on-error and --max-record-bytes are only valid together with --jsonl.")
++		}
++	}
++
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+-		expression = string(byteExpr)
+ 		if err != nil {
+ 			return errMsg("Error opening expression file: %s", err)
+ 		}
++		expression = string(byteExpr)
+ 	} else {
+ 		if len(c.Args()) == 0 {
+ 			return errMsg("Must provide at least one argument.")
+ 		}
+ 		expression = c.Args()[0]
+ 	}
++
+ 	if c.Bool("ast") {
++		if c.Bool("jsonl") {
++			return errMsg("--jsonl cannot be combined with --ast.")
++		}
+ 		parser := jmespath.NewParser()
+ 		parsed, err := parser.Parse(expression)
+ 		if err != nil {
+@@ -82,10 +124,15 @@ func runMain(c *cli.Context) int {
+ 			}
+ 			return errMsg("%s", err)
+ 		}
+-		fmt.Println("")
+-		fmt.Printf("%s\n", parsed)
++		fmt.Fprintln(stdout, "")
++		fmt.Fprintf(stdout, "%s\n", parsed)
+ 		return 0
+ 	}
++
++	if c.Bool("jsonl") {
++		return runJsonl(c, expression)
++	}
++
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -93,10 +140,10 @@ func runMain(c *cli.Context) int {
+ 		if err != nil {
+ 			return errMsg("Error opening input file: %s", err)
+ 		}
++		defer f.Close()
+ 		jsonParser = json.NewDecoder(f)
+-
+ 	} else {
+-		jsonParser = json.NewDecoder(os.Stdin)
++		jsonParser = json.NewDecoder(stdin)
+ 	}
+ 	if err := jsonParser.Decode(&input); err != nil {
+ 		errMsg("Error parsing input json: %s\n", err)
+@@ -113,7 +160,7 @@ func runMain(c *cli.Context) int {
+ 	}
+ 	converted, isString := result.(string)
+ 	if c.Bool("unquoted") && isString {
+-		os.Stdout.WriteString(converted)
++		io.WriteString(stdout, converted)
+ 	} else {
+ 		var toJSON []byte
+ 		if c.Bool("compact") {
+@@ -125,8 +172,8 @@ func runMain(c *cli.Context) int {
+ 			errMsg("Error marshalling result to JSON: %s\n", err)
+ 			return 3
+ 		}
+-		os.Stdout.Write(toJSON)
++		stdout.Write(toJSON)
+ 	}
+-	os.Stdout.WriteString("\n")
++	io.WriteString(stdout, "\n")
+ 	return 0
+ }

@@ -1,0 +1,114 @@
+=== existing changes.diff head ===
+diff --git a/README.md b/README.md
+index 0018dc7..848beb7 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,32 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to Map
++
++When decoding a struct into a `map[string]interface{}`, a non-nil pointer field
++that points to a struct with `mapstructure` tags is recursively decoded into a
++nested map. The keys of the nested map are determined by the tags of the
++pointed-to struct (falling back to the field names). Nil pointer fields,
++pointers to non-struct types, and pointers to untagged structs are kept as-is.
++
++The tag name is read from `DecoderConfig.TagName` (defaulting to
++`mapstructure`), so a custom tag name configured via `NewDecoder` is honored
++for both the key of a field and the tags of the pointed-to struct.
++
+...
+448 artifacts/dev-flow/implementations/changes.diff
+=== existing review.md ===
+# Implement Local Review
+
+- reviewed_at_utc: 2026-11-27T20:59:01Z
+- reviewer: implement agent (fixed serial dev_flow)
+- scope: `git diff` of working tree (unstaged), files allowed by requirement plan.
+
+## Files changed
+
+Only three files differ from the original baseline, all within the allowed
+edit paths (`mapstructure.go` struct→map path, `mapstructure_test.go`,
+`README.md`):
+
+- README.md (26 insertions)
+- mapstructure.go (61 insertions, 1 deletion)
+- mapstructure_test.go (297 insertions)
+
+`go.mod`, `decode_hooks.go`, `error.go`, and the other test files are
+unchanged; no new dependency is introduced.
+
+## Review findings
+
+1. **mapstructure.go (struct→map path only)**
+   - `structHasTag(t reflect.Type, tagName string)` inspects exported fields of
+     a struct type and reports whether any field carries a non-empty tag for
+     the supplied tag name. It skips unexported fields and returns false for
+     non-struct types. The tag name is always read from `d.config.TagName`;
+     there is no hardcoded `"mapstructure"` literal in the new logic (the
+     default fallback remains only in `NewDecoder`).
+   - `decodeMapFromStruct` dereferences a field when it is a non-nil
+     `reflect.Ptr` whose `Elem` is a `reflect.Struct` that has a tag for
+     `d.config.TagName`. This is the only dereference-and-expand path, so
+     `*time.Time` pointers, scalar pointers (`*string`/`*int`), and pointers to
+     untagged leaf structs (`structHasTag` false, e.g. `*Basic`) keep their
+     existing behavior and are stored as-is via the `default` branch.
+   - The `,squash` branch now checks `!v.IsNil()` before `v.Elem()`, so a nil
+     embedded pointer flattened by `,squash` is never dereferenced and cannot
+     panic. Existing squash semantics are preserved (a nil embedded pointer is
+     reported as an error rather than expanded).
+   - `structHasExportedField(t reflect.Type)` reports whether a struct has at
+     least one exported field. In the `reflect.Struct` case, a struct with no
+     exported fields (e.g. `time.Time`) is stored as a leaf value instead of
+     being expanded into an empty nested map. When a decode hook is configured
+     the recursive decode is retained so the hook can still transform the value
+     (this keeps `TestDecodeIntermediateMapsSettable` and its `*time.Time`
+     hook intact).
+   - `decodeStructFromMap` (map→struct reverse path) and `decodePtr` are
+     untouched; reverse decode rules are unchanged.
+
+2. **mapstructure_test.go**
+   - Existing tagged-pointer tests (single-level, deep, nil, squash, custom
+     tag name) remain and pass.
+   - New `TestDecode_LeafValues_FromStructToMap` verifies: a `time.Time` value
+     is kept as a leaf (not expanded into a nested map); `*time.Time`,
+     `*string`, `*int`, and `*Basic` (untagged leaf struct pointer) are
+     preserved as-is.
+   - New `TestDecode_NilEmbeddedPointerSquash_FromStructToMap` verifies a nil
+     embedded pointer with `,squash` does not panic (existing semantics return
+     an error instead of expanding the nil pointer).
+   - Reverse map→struct tests (`TestNestedType*`, `TestDecode_Embedded*`,
+     `TestMapSquash`, `TestDecodeIntermediateMapsSettable`, etc.) all pass,
+     confirming map→struct behavior is unchanged.
+
+3. **README.md**
+   - The "Struct to Map" section now documents: non-nil tagged struct pointer
+     expansion, keys from the pointed-to struct's tags, `DecoderConfig.TagName`
+     (defaulting to `mapstructure`), squash-container behavior, and the
+     preservation of leaf values (`*time.Time`, scalar pointers, untagged
+     struct pointers, and a `time.Time` value), nil-pointer safety, and
+     unchanged reverse decoding.
+
+## Verification
+
+- Command: `go test -count=1 ./...`
+- Exit code: 0
+- Result: `ok github.com/mitchellh/mapstructure 0.009s`
+- Raw output saved to `artifacts/dev-flow/implementations/logs/go-test.log`.
+- Targeted run of new/related tests
+  (`TestDecode_LeafValues_FromStructToMap`,
+  `TestDecode_NilEmbeddedPointerSquash_FromStructToMap`,
+  `TestDecodeIntermediateMapsSettable`, `TestMapSquash`, and the tagged-pointer
+  tests) passed.
+- No simulated compile, deploy, functional test, AB, or CD was executed.
+
+## Conclusion
+
+The change matches the effective requirements (REQ-1 through REQ-11): scope is
+limited to the three allowed files, no dependency was added, reverse decode
+rules are unchanged, tagged pointers (including inside squash containers) are
+recursively expanded, leaf values are preserved, nil pointers do not panic, and
+the tag name comes from `DecoderConfig.TagName`. Review: pass.

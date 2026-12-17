@@ -1,0 +1,355 @@
+../../evidences/trae/sessions/2026/11/28/rollout-2026-11-28T17-12-49-01a2216d-bac0-7ce2-845b-fd071bc6adbc.jsonl
+../../evidences/trae/session-index.json
+    # match host separators
+    (Unix.iter_cache_dirs, os.path.join("/var/cache", "foo")),  # ruff:ignore[os-path-join]
+    (Unix.iter_state_dirs, os.path.join("/var/lib", "foo")),  # ruff:ignore[os-path-join]  # host separators
+    (Unix.iter_log_dirs, os.path.join("/var/log", "foo")),  # ruff:ignore[os-path-join]  # match host separators
+    (
+        Unix.iter_runtime_dirs,
+        os.path.join(  # ruff:ignore[os-path-join]  # match host separators
+            "/var/run" if sys.platform.startswith(("freebsd", "openbsd", "netbsd")) else "/run",
+            "foo",
+        ),
+    ),
+]
+
+
+@pytest.mark.usefixtures("_as_root", "_no_xdg_runtime_dir")
+@pytest.mark.parametrize(("func", "expected"), _SINGLE_SITE_ITER_CASES)
+def test_use_site_iter_dirs_no_duplicates_single_site_dir(func: Callable[[Unix], Iterator[str]], expected: str) -> None:
+    result = func(Unix(appname="foo", use_site_for_root=True))
+    assert list(result) == [expected]
+
+
+@pytest.mark.usefixtures("_as_root", "_inherited_xdg_runtime_dir")
+def test_use_site_iter_runtime_dirs_bypasses_xdg_runtime_dir() -> None:
+    assert list(Unix(appname="foo", use_site_for_root=True).iter_runtime_dirs()) == [_SITE_RUNTIME_DIR]
+
+
+@pytest.mark.usefixtures("_as_root", "_inherited_xdg_runtime_dir")
+def test_use_site_keeps_xdg_runtime_dir_for_site_runtime_dir() -> None:
+    # match host separators
+    expected: typing.Final = os.path.join("/run/user/1000", "foo")  # ruff:ignore[os-path-join]
+    assert Unix(appname="foo", use_site_for_root=True).site_runtime_dir == expected
+
+
+@pytest.fixture
+def _inherited_xdg_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+
+
+@pytest.mark.usefixtures("_as_non_root", "_no_xdg_runtime_dir", "runtime_temp_dir")
+@pytest.mark.parametrize(("func", "expected"), _SINGLE_SITE_ITER_CASES)
+def test_iter_dirs_as_non_root_keeps_user_dir(func: Callable[[Unix], Iterator[str]], expected: str) -> None:
+    # Only an unset XDG_RUNTIME_DIR keeps the user runtime directory apart from the site one, and it warns.
+    with _fallback_warning(expected=func is Unix.iter_runtime_dirs):
+        result = list(func(Unix(appname="foo", use_site_for_root=True)))
+    assert len(result) == 2
+    assert result[0] != expected
+    assert result[1] == expected
+
+
+@pytest.mark.usefixtures("_as_root")
+@pytest.mark.parametrize(
+    ("xdg_var", "func"),
+    [
+        pytest.param("XDG_CONFIG_DIRS", Unix.iter_config_dirs, id="XDG_CONFIG_DIRS"),
+        pytest.param("XDG_DATA_DIRS", Unix.iter_data_dirs, id="XDG_DATA_DIRS"),
+    ],
+)
+def test_iter_dirs_as_root_with_multipath_skips_joined_user_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    xdg_var: str,
+    func: Callable[[Unix], Iterator[str]],
+) -> None:
+    monkeypatch.setenv(xdg_var, f"/xdg/a{os.pathsep}/xdg/b")
+    # Under multipath the user dir is the joined string, which no single site entry matches.
+    assert list(func(Unix(multipath=True, use_site_for_root=True))) == ["/xdg/a", "/xdg/b"]
+
+
+@pytest.mark.parametrize("uid", [pytest.param(0, id="root"), pytest.param(1000, id="user")], indirect=True)
+@pytest.mark.parametrize("use_site_for_root", [pytest.param(True, id="redirect"), pytest.param(False, id="user-dirs")])
+@pytest.mark.parametrize("multipath", [pytest.param(True, id="multipath"), pytest.param(False, id="singlepath")])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(("user_data_path", "foo/1.0"), id="data"),
+        pytest.param(("user_config_path", "foo/1.0"), id="config"),
+        pytest.param(("user_preference_path", "foo/1.0"), id="preference"),
+        pytest.param(("user_applications_path", "applications"), id="applications"),
+    ],
+)
+def test_user_path_site_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+    uid: int,
+    use_site_for_root: bool,
+    multipath: bool,
+    case: tuple[str, str],
+) -> None:
+    prop, subdir = case
+    monkeypatch.setenv("XDG_DATA_DIRS", f"/xdg/a{os.pathsep}/xdg/b")
+    monkeypatch.setenv("XDG_CONFIG_DIRS", f"/xdg/a{os.pathsep}/xdg/b")
+    monkeypatch.setenv("XDG_DATA_HOME", f"/user/with{os.pathsep}separator")
+    monkeypatch.setenv("XDG_CONFIG_HOME", f"/user/with{os.pathsep}separator")
+    dirs: typing.Final = Unix(appname="foo", version="1.0", multipath=multipath, use_site_for_root=use_site_for_root)
+    user_base: typing.Final = f"/user/with{os.pathsep}separator"
+    # Only the root row with site redirection reads from the site path.
+    base = "/xdg/a" if uid == 0 and use_site_for_root else user_base  # simplint: ignore[conditional-in-test]  # root
+    assert getattr(dirs, prop) == Path(base) / subdir
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ignores POSIX mode bits")
+@pytest.mark.parametrize("uid", [pytest.param(0, id="root"), pytest.param(1000, id="user")], indirect=True)
+@pytest.mark.parametrize("kind", ["config", "data"])
+def test_place_file_with_use_site_for_root_keeps_site_dir_readable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uid: int, kind: str
+) -> None:
+    monkeypatch.setenv(f"XDG_{kind.upper()}_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv(f"XDG_{kind.upper()}_DIRS", str(tmp_path / "site"))
+    getattr(Unix(appname="foo", use_site_for_root=True), f"place_{kind}_file")("sub/app.toml")
+    (reference := tmp_path / "reference").mkdir()
+    expected: typing.Final = {0: stat.S_IMODE(reference.stat().st_mode), 1000: 0o700}[uid]
+    created: typing.Final = (tmp_path / {0: "site", 1000: "user"}[uid]).rglob("*")
+    assert {path.name: oct(stat.S_IMODE(path.stat().st_mode)) for path in created} == dict.fromkeys(
+        ["foo", "sub"], oct(expected)
+    )
+
+
+@pytest.fixture
+def uid(request: pytest.FixtureRequest, mocker: MockerFixture) -> int:
+    value: typing.Final = typing.cast("int", request.param)
+    mocker.patch("platformdirs.unix.geteuid", return_value=value, autospec=True)
+    mocker.patch("platformdirs._runtime.geteuid", return_value=value, autospec=True)
+    return value
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs"\nnot an assignment\n', "~/Docs", id="stray-line"),
+        pytest.param('XDG_DESKTOP_DIR="$HOME/Desktop"\n  XDG_DOCUMENTS_DIR="$HOME/Docs"\n', "~/Docs", id="indented"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs" # was "$HOME/Old"\n', "~/Docs", id="trailing-comment"),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/My \\"Docs\\" \\$1 \\`x\\` a\\\\b"\n',
+            r'~/My "Docs" $1 `x` a\b',
+            id="shell-escapes",
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="/data/$HOMEWORK"\n', "/data/$HOMEWORK", id="home-only-as-prefix"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOMEWORK/Docs"\n', "~/Documents", id="home-prefix-needs-slash"),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME"\n', "~", id="home-itself"),
+        pytest.param('XDG_DOCUMENTS_DIR="Docs"\n', "~/Documents", id="relative-ignored"),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Docs"\nXDG_DOCUMENTS_DIR="Docs"\n', "~/Docs", id="relative-reassignment-ignored"
+        ),
+        pytest.param('XDG_DOCUMENTS_DIR="$HOME/Docs\n', "~/Documents", id="unterminated-ignored"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\n", "~/Docs", id="unquoted"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs # moved\n", "~/Docs", id="unquoted-trailing-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\t#moved\n", "~/Docs", id="unquoted-tab-comment"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs#1\n", "~/Docs#1", id="unquoted-hash-inside-word"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/My \t Docs  \n", "~/My \t Docs", id="unquoted-blanks-inside"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026\n", "~/Reports 2026", id="unquoted-escaped-blank"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ #2026\n", "~/Reports #2026", id="unquoted-escaped-blank-before-hash"
+        ),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Reports\\ 2026 # moved\n",
+            "~/Reports 2026",
+            id="unquoted-escaped-blank-then-comment",
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/a\\\\b\\#c\\$d\n", r"~/a\b#c$d", id="unquoted-escapes"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Reports\\ 2026\n", "/srv/Reports 2026", id="unquoted-absolute-escaped-blank"
+        ),
+        pytest.param(
+            'XDG_DOCUMENTS_DIR="$HOME/Reports\\ #2026"\n', r"~/Reports\ #2026", id="quoted-keeps-backslash-blank"
+        ),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\", "~/Docs\\", id="unquoted-backslash-ends-file"),
+        pytest.param("XDG_DOCUMENTS_DIR=$HOME/Docs\\\n", "~/Docs", id="unquoted-backslash-newline-ends-file"),
+        pytest.param("XDG_DOCUMENTS_DIR=/srv/Docs\\", "/srv/Docs\\", id="unquoted-absolute-backslash-ends-file"),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=/srv/Docs\\\n", "/srv/Docs", id="unquoted-absolute-backslash-newline-ends-file"
+        ),
+        pytest.param(
+            "XDG_DOCUMENTS_DIR=$HOME/Docs\\\nXDG_DESKTOP_DIR=$HOME/Desktop\n",
+            "~/Docs",
+            id="unquoted-backslash-newline-does-not-join-next-line",
+        ),
+    ],
+)
+def test_user_dirs_read_like_xdg_user_dir(content: str, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(content, encoding="utf-8")
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize("blank", [pytest.param(" ", id="spaces"), pytest.param("\t", id="tabs")])
+def test_user_dirs_long_unquoted_blank_run_reads_in_linear_time(blank: str, user_dirs_file: Path) -> None:
+    user_dirs_file.write_text(f"XDG_DOCUMENTS_DIR=$HOME/Docs{blank * 40_000}x\n", encoding="utf-8")
+    started = time.perf_counter()
+    _ = Unix().user_documents_dir
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_MUSIC_DIR="$HOME/M\xfasica"\nXDG_DOCUMENTS_DIR="$HOME/Docs"\n', "~/Docs", id="other-entry"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Dok\xfament"\n', "~/Dok\udcfament", id="requested-entry"),
+    ],
+)
+def test_user_dirs_undecodable_bytes(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(b'XDG_DOCUMENTS_DIR="$HOME/Docs\rArchive"\n', "~/Docs\rArchive", id="quoted-home"),
+        pytest.param(b'XDG_DOCUMENTS_DIR="/srv/Docs\rArchive"\r\n', "/srv/Docs\rArchive", id="quoted-absolute"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r\n", "~/Docs", id="crlf-terminator"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\r", "~/Docs", id="crlf-file-without-final-newline"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=$HOME/Docs\\\r\n", "~/Docs", id="unquoted-backslash-crlf"),
+        pytest.param(b"XDG_DOCUMENTS_DIR=/srv/Docs\\\r\n", "/srv/Docs", id="unquoted-absolute-backslash-crlf"),
+    ],
+)
+def test_user_dirs_carriage_return(content: bytes, expected: str, tmp_path: Path, user_dirs_file: Path) -> None:
+    user_dirs_file.write_bytes(content)
+    assert Unix().user_documents_dir == expected.replace("~", str(tmp_path), 1)
+
+
+def test_user_dirs_unreadable_file_uses_default(tmp_path: Path, user_dirs_file: Path) -> None:
+    # a directory stands in for an unreadable file because root ignores a chmod 000
+    user_dirs_file.mkdir()
+    assert Unix().user_documents_dir == f"{tmp_path}/Documents"
+
+
+@pytest.fixture
+def user_dirs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("XDG_DOCUMENTS_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (config := tmp_path / ".config").mkdir()
+    return config / "user-dirs.dirs"
+
+
+_APP_COMPONENTS: typing.Final[list[str]] = ["home", "home/base", "home/base/app", "home/base/app/1.0"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ignores POSIX mode bits")
+@pytest.mark.usefixtures("_umask")
+@pytest.mark.parametrize(
+    ("prop", "env_var"),
+    [
+        pytest.param("user_data_dir", "XDG_DATA_HOME", id="data"),
+        pytest.param("user_config_dir", "XDG_CONFIG_HOME", id="config"),
+        pytest.param("user_cache_dir", "XDG_CACHE_HOME", id="cache"),
+        pytest.param("user_state_dir", "XDG_STATE_HOME", id="state"),
+        pytest.param("user_runtime_dir", "XDG_RUNTIME_DIR", id="runtime"),
+        pytest.param("user_preference_dir", "XDG_CONFIG_HOME", id="preference"),
+    ],
+)
+def test_unix_user_dir_creates_missing_components_private(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, modes: Callable[[Path], dict[str, int]], prop: str, env_var: str
+) -> None:
+    monkeypatch.setenv(env_var, str(tmp_path / "home" / "base"))
+    getattr(Unix(appname="app", version="1.0", ensure_exists=True), prop)
+    assert modes(tmp_path) == dict.fromkeys(_APP_COMPONENTS, 0o700)
+
+
+        # Earlier releases created this directory with the default 0755.
+        if self.ensure_exists:
+            Path(path).chmod(_RUNTIME_DIR_MODE)
+        return path
+
+
+def _get_user_dirs_folder(key: str) -> str | None:
+    # Return directory from user-dirs.dirs config file.
+    #
+    # ``xdg-user-dirs-update`` writes shell assignments, so match each line like ``xdg-user-dir`` does and keep the last
+    # valid assignment to ``key``.
+    #
+    # See https://freedesktop.org/wiki/Software/xdg-user-dirs/.
+    user_dirs_config_path = Path(xdg_dir("XDG_CONFIG_HOME") or expand_user("~/.config")) / "user-dirs.dirs"
+    folder = None
+    try:
+        # the file holds raw path bytes, and surrogateescape round-trips undecodable ones like os.fsdecode
+        # Split only at LF: a CR inside a quoted Unix path is a literal filename byte, not a line ending.
+        with user_dirs_config_path.open(
+            encoding=sys.getfilesystemencoding(), errors="surrogateescape", newline="\n"
+        ) as stream:
+            for line in stream:
+                content = line.removesuffix("\n").removesuffix("\r")
+                if line.endswith(("\\\n", "\\\r\n")):
+                    # A backslash right before the line ending escapes it, so it is not part of the path.
+                    content = content.removesuffix("\\")
+                if (entry := _USER_DIRS_LINE.match(content)) and entry["key"] == key:
+                    folder = _resolve_user_dirs_value(entry) or folder
+    except OSError:  # a missing or unreadable file leaves the defaults in place
+        return None
+    return folder
+
+
+def _resolve_user_dirs_value(entry: re.Match[str]) -> str | None:
+    value = entry["bare"] if entry["quoted"] is None else entry["quoted"]
+    if value == "$HOME" or value.startswith("$HOME/"):
+        # A home of / would give "//Desktop", which pathlib keeps as a distinct root.
+        prefix, value = expand_user("~").rstrip("/"), value.removeprefix("$HOME")
+    elif value.startswith("/"):
+        prefix = ""
+    else:
+        return None
+    # xdg-user-dirs-update backslash-escapes $, `, " and \ inside the quotes, and outside them the shell drops the
+    # backslash before any character.
+    value = (_VALUE_PATTERN if entry["quoted"] is not None else _BARE_VALUE_PATTERN).sub(r"\1", value)
+    return f"{prefix}{value}" or "/"
+
+
+def _temp_runtime_fallback() -> str:
+    # A temporary directory of / would give "//runtime-<uid>", which pathlib keeps as a distinct root.
+    return posixpath.join(gettempdir(), f"runtime-{geteuid()}")
+
+
+class Unix(XDGMixin, _UnixDefaults):
+    """On Unix/Linux, we follow the `XDG Basedir Spec <https://specifications.freedesktop.org/basedir/latest/>`_.
+
+    The spec allows overriding directories with environment variables. The examples shown are the default values,
+    alongside the name of the environment variable that overrides them. Makes use of the `appname
+    <platformdirs.api.PlatformDirsABC.appname>`, `version <platformdirs.api.PlatformDirsABC.version>`, `multipath
+    <platformdirs.api.PlatformDirsABC.multipath>`, `opinion <platformdirs.api.PlatformDirsABC.opinion>`, `ensure_exists
+    <platformdirs.api.PlatformDirsABC.ensure_exists>`.
+
+    """
+
+    @property
+    def user_data_dir(self) -> str:
+        """Data directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_data_dir if self._use_site else super().user_data_dir
+
+    @property
+    def user_config_dir(self) -> str:
+        """Config directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_config_dir if self._use_site else super().user_config_dir
+
+    @property
+    def user_cache_dir(self) -> str:
+        """Cache directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_cache_dir if self._use_site else super().user_cache_dir
+
+    @property
+    def user_state_dir(self) -> str:
+        """State directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_state_dir if self._use_site else super().user_state_dir
+
+    @property
+    def user_log_dir(self) -> str:
+        """Log directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_log_dir if self._use_site else super().user_log_dir
+
+    @property
+    def user_applications_dir(self) -> str:
+        """Applications directory tied to the user, or site equivalent when root with ``use_site_for_root``."""
+        return self.site_applications_dir if self._use_site else super().user_applications_dir
+
+    @property
+    def user_runtime_dir(self) -> str:
+        """Runtime directory tied to the user, e.g. ``$XDG_RUNTIME_DIR/$appname/$version``.
+
+        Accepts ``$XDG_RUNTIME_DIR`` only as a directory, not a symlink, that the user owns with mode ``0700``, as the
+        XDG spec requires, and only below parents no other user can replace. Creates a missing one that way under
+        ``ensure_exists``. When the variable is unset or fails that check, emits one

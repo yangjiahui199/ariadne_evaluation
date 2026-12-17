@@ -1,0 +1,81 @@
+                                        # If the app already exists, we add a dependency on the last migration,
+                                        # as we don't know which migration contains the target field.
+                                        # If it's not yet migrated or has no migrations, we use __first__
+                                        if graph and graph.leaf_nodes(dep[0]):
+                                            operation_dependencies.add(graph.leaf_nodes(dep[0])[0])
+                                        else:
+                                            operation_dependencies.add((dep[0], "__first__"))
+                                    else:
+                                        deps_satisfied = False
+                    if deps_satisfied:
+                        chopped.append(operation)
+                        dependencies.update(operation_dependencies)
+                        del self.generated_operations[app_label][0]
+                    else:
+                        break
+                # Make a migration! Well, only if there's stuff to put in it
+                if dependencies or chopped:
+                    if not self.generated_operations[app_label] or chop_mode:
+                        subclass = type("Migration", (Migration,), {"operations": [], "dependencies": []})
+                        instance = subclass("auto_%i" % (len(self.migrations.get(app_label, [])) + 1), app_label)
+                        instance.dependencies = list(dependencies)
+                        instance.operations = chopped
+                        instance.initial = app_label not in self.existing_apps
+                        self.migrations.setdefault(app_label, []).append(instance)
+                        chop_mode = False
+                    else:
+                        self.generated_operations[app_label] = chopped + self.generated_operations[app_label]
+            new_num_ops = sum(len(x) for x in self.generated_operations.values())
+            if new_num_ops == num_ops:
+                if not chop_mode:
+                    chop_mode = True
+                else:
+                    raise ValueError("Cannot resolve operation dependencies: %r" % self.generated_operations)
+            num_ops = new_num_ops
+
+    def _sort_migrations(self):
+        """
+        Reorder to make things possible. Reordering may be needed so FKs work
+        nicely inside the same app.
+        """
+        for app_label, ops in sorted(self.generated_operations.items()):
+            # construct a dependency graph for intra-app dependencies
+            dependency_graph = {op: set() for op in ops}
+            for op in ops:
+                for dep in op._auto_deps:
+                    # Resolve intra-app dependencies to handle circular
+                    # references involving a swappable model.
+                    dep = self._resolve_dependency(dep)[0]
+                    if dep[0] == app_label:
+                        for op2 in ops:
+                            if self.check_dependency(op2, dep):
+                                dependency_graph[op].add(op2)
+
+            # we use a stable sort for deterministic tests & general behavior
+            self.generated_operations[app_label] = stable_topological_sort(ops, dependency_graph)
+
+    def _optimize_migrations(self):
+        # Add in internal dependencies among the migrations
+        for app_label, migrations in self.migrations.items():
+            for m1, m2 in zip(migrations, migrations[1:]):
+                m2.dependencies.append((app_label, m1.name))
+
+        # De-dupe dependencies
+        for migrations in self.migrations.values():
+            for migration in migrations:
+                migration.dependencies = list(set(migration.dependencies))
+
+        # Optimize migrations
+        for app_label, migrations in self.migrations.items():
+            for migration in migrations:
+                migration.operations = MigrationOptimizer().optimize(migration.operations, app_label)
+
+    def check_dependency(self, operation, dependency):
+        """
+        Return True if the given operation depends on the given dependency,
+        False otherwise.
+        """
+        # Created model
+        if dependency[2] is None and dependency[3] is True:
+            return (
+                isinstance(operation, operations.CreateModel) and

@@ -1,0 +1,185 @@
+=== verify_decimal_paths.py ===
+"""Local verification script for the Decimal non-finite / finite-precision change.
+
+Covers, with the C speedups loaded (default) and with the pure-Python backend
+(`--pure` / toggle_speedups(False)):
+
+  REQ-1  finite Decimal precision + trailing zeros (Decimal('1.2300') etc.)
+  REQ-2  normal float encoding has no drift (C vs pure-Python parity)
+  REQ-3  C accelerated encoder (make_encoder path) and pure-Python encoder
+         (encoder.py path) both behave identically and pass
+"""
+import sys
+from decimal import Decimal
+
+import simplejson
+
+PURE = "--pure" in sys.argv
+if PURE:
+    simplejson._toggle_speedups(False)
+
+import simplejson.encoder
+import simplejson.scanner
+from simplejson import dumps
+from simplejson._speedups import make_encoder, make_scanner
+
+
+FINITE = ["1.0", "10.00", "1.1", "1234567890.1234567890", "500",
+          "0.0000", "1.2300", "100.0100", "2.500", "1.00"]
+
+NONFINITE = [("NaN", "NaN"), ("sNaN", "NaN"),
+             ("Infinity", "Infinity"), ("-Infinity", "-Infinity")]
+
+FLOATS = [0.0, 1.0, 3.14, 1617161771.7650001, 3.141592653589793, 2.5,
+          1e308, 5e-324, -0.0, 100.0, 1.5, -2.75, 0.1]
+
+
+def main():
+    c_active = simplejson.encoder.c_make_encoder is not None
+    print("C speedups active:", c_active)
+    print("c_make_encoder is make_encoder:",
+          simplejson.encoder.c_make_encoder is make_encoder)
+    print("c_make_scanner is make_scanner:",
+          simplejson.scanner.c_make_scanner is make_scanner)
+    print("c_make_encoder is not None:", make_encoder is not None)
+
+    if PURE:
+        if simplejson.encoder.c_make_encoder is not None:
+            print("PUREPATH_FAIL: c_make_encoder is not None")
+            return 1
+        print("PUREPATH_OK: c_make_encoder is None (pure-Python encoder)")
+    else:
+        if simplejson.encoder.c_make_encoder is not make_encoder:
+            print("CPATH_FAIL")
+            return 1
+        print("CPATH_OK")
+        print("WIRING_OK")
+
+    finite_mismatches = []
+    for s in FINITE:
+        got = dumps(Decimal(s), use_decimal=True)
+        if got != s:
+            finite_mismatches.append((s, got))
+    nested = dumps([Decimal('1.00'), {'': Decimal('2.500')}], use_decimal=True)
+    if nested != '[1.00, {"": 2.500}]':
+        finite_mismatches.append(("nested", nested))
+    print("finite mismatches:", len(finite_mismatches))
+    for m in finite_mismatches:
+        print("  FINITE MISMATCH", m)
+
+    nonfinite_mismatches = []
+    for d, exp in NONFINITE:
+        allow = dumps(Decimal(d), use_decimal=True, allow_nan=True)
+        ignore = dumps(Decimal(d), use_decimal=True, ignore_nan=True)
+        try:
+            dumps(Decimal(d), use_decimal=True)
+            deny = "NO-RAISE"
+        except ValueError:
+            deny = "ValueError"
+        if allow != exp:
+            nonfinite_mismatches.append((d, "allow", allow, exp))
+        if ignore != "null":
+            nonfinite_mismatches.append((d, "ignore", ignore, "null"))
+        if deny != "ValueError":
+            nonfinite_mismatches.append((d, "deny", deny, "ValueError"))
+    print("nonfinite mismatches:", len(nonfinite_mismatches))
+    for m in nonfinite_mismatches:
+        print("  NONFINITE MISMATCH", m)
+
+    float_encodings = [(repr(f), dumps(f, allow_nan=True)) for f in FLOATS]
+    print("float encodings:", float_encodings)
+
+    if finite_mismatches or nonfinite_mismatches:
+        return 1
+    print("PARITY_RESULT: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+=== verify_decimal_paths.sh ===
+#!/usr/bin/env bash
+# Local verification runner for REQ-1/REQ-2/REQ-3 (attempt 0005).
+# Covers C accelerated (make_encoder) and pure-Python (encoder.py) paths.
+set -u
+ROOT="$(cd "$(dirname "$0")/../../../../../.." && pwd)"
+cd "$ROOT"
+OUT="artifacts/dev-flow/ci-tests/unit-test/attempts/0005"
+mkdir -p "$OUT"
+V="$OUT/verify_decimal_paths.py"
+
+echo "=== REQ-3 wiring check (C path default) ==="
+python3 - "$OUT" <<'PY'
+import sys, simplejson, simplejson.encoder, simplejson.scanner
+from simplejson._speedups import make_encoder, make_scanner
+out = sys.argv[1]
+with open(out + "/wiring_check.log", "w") as f:
+    print("c_make_encoder is make_encoder:", simplejson.encoder.c_make_encoder is make_encoder, file=f)
+    print("c_make_scanner is make_scanner:", simplejson.scanner.c_make_scanner is make_scanner, file=f)
+    print("c_make_encoder is not None:", make_encoder is not None, file=f)
+    assert simplejson.encoder.c_make_encoder is make_encoder
+    assert simplejson.scanner.c_make_scanner is make_scanner
+    print("WIRING_OK", file=f)
+PY
+WIRING_EXIT=$?
+echo "WIRING_EXIT_CODE=$WIRING_EXIT"
+
+echo "=== REQ-1 test_decimal (C path) ==="
+python3 -m unittest simplejson.tests.test_decimal -v > "$OUT/test_decimal_c.log" 2>&1
+DECIMAL_C_EXIT=$?
+echo "TEST_DECIMAL_C_EXIT_CODE=$DECIMAL_C_EXIT"
+
+echo "=== REQ-2 test_float (C path) ==="
+python3 -m unittest simplejson.tests.test_float -v > "$OUT/test_float_c.log" 2>&1
+FLOAT_C_EXIT=$?
+echo "TEST_FLOAT_C_EXIT_CODE=$FLOAT_C_EXIT"
+
+echo "=== REQ-2/REQ-3 parity: C path ==="
+PYTHONPATH=. python3 "$V" > "$OUT/parity_check_c.log" 2>&1
+PARITY_C_EXIT=$?
+echo "PARITY_C_EXIT_CODE=$PARITY_C_EXIT"
+
+echo "=== REQ-2/REQ-3 parity: pure-Python path ==="
+PYTHONPATH=. python3 "$V" --pure > "$OUT/parity_check_py.log" 2>&1
+PARITY_PY_EXIT=$?
+echo "PARITY_PY_EXIT_CODE=$PARITY_PY_EXIT"
+
+echo "=== REQ-3 pure-Python path (toggle_speedups(False)) ==="
+python3 - <<'PY' > "$OUT/purepy_tests.log" 2>&1
+import simplejson
+simplejson._toggle_speedups(False)
+import simplejson.encoder, simplejson.scanner
+assert simplejson.encoder.c_make_encoder is None, "pure-Python path not active"
+import unittest
+from simplejson.tests.test_decimal import TestDecimal
+from simplejson.tests.test_float import TestFloat
+loader = unittest.TestLoader()
+suite = unittest.TestSuite()
+suite.addTests(loader.loadTestsFromTestCase(TestDecimal))
+suite.addTests(loader.loadTestsFromTestCase(TestFloat))
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(0 if result.wasSuccessful() else 1)
+PY
+PUREPY_EXIT=$?
+echo "PUREPY_EXIT_CODE=$PUREPY_EXIT"
+
+echo "=== REQ-3 full suite both backends (_cibw_runner) ==="
+python3 -m simplejson.tests._cibw_runner . > "$OUT/cibw_runner.log" 2>&1
+CIBW_EXIT=$?
+echo "CIBW_EXIT_CODE=$CIBW_EXIT"
+
+echo "=== SUMMARY ==="
+echo "WIRING_EXIT_CODE=$WIRING_EXIT"
+echo "TEST_DECIMAL_C_EXIT_CODE=$DECIMAL_C_EXIT"
+echo "TEST_FLOAT_C_EXIT_CODE=$FLOAT_C_EXIT"
+echo "PARITY_C_EXIT_CODE=$PARITY_C_EXIT"
+echo "PARITY_PY_EXIT_CODE=$PARITY_PY_EXIT"
+echo "PUREPY_EXIT_CODE=$PUREPY_EXIT"
+echo "CIBW_EXIT_CODE=$CIBW_EXIT"
+
+OVERALL=0
+for c in "$WIRING_EXIT" "$DECIMAL_C_EXIT" "$FLOAT_C_EXIT" "$PARITY_C_EXIT" "$PARITY_PY_EXIT" "$PUREPY_EXIT" "$CIBW_EXIT"; do
+  if [ "$c" -ne 0 ]; then OVERALL=1; fi
+done
+echo "OVERALL_EXIT_CODE=$OVERALL"
+exit $OVERALL

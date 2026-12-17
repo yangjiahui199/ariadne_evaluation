@@ -1,0 +1,443 @@
+     1	package main
+     2	
+     3	import (
+     4		"bytes"
+     5		"errors"
+     6		"flag"
+     7		"io"
+     8		"os"
+     9		"strings"
+    10		"sync"
+    11		"testing"
+    12		"time"
+    13	
+    14		"github.com/jmespath/go-jmespath"
+    15		"github.com/urfave/cli"
+    16	)
+    17	
+    18	// runJSONLForTest compiles expr once and runs processJSONL over input with the
+    19	// default (stop) on-error mode, returning the stdout text, stderr text and
+    20	// exit code.
+    21	func runJSONLForTest(t *testing.T, expr, input string) (string, string, int) {
+    22		t.Helper()
+    23		return runJSONLForTestWithMode(t, expr, input, "stop")
+    24	}
+    25	
+    26	// runJSONLForTestWithMode is runJSONLForTest with an explicit on-error mode.
+    27	func runJSONLForTestWithMode(t *testing.T, expr, input, onError string) (string, string, int) {
+    28		t.Helper()
+    29		compiled, err := jmespath.Compile(expr)
+    30		if err != nil {
+    31			t.Fatalf("compile %q: %v", expr, err)
+    32		}
+    33		var out, errOut bytes.Buffer
+    34		code := processJSONL(compiled, strings.NewReader(input), &out, &errOut, onError)
+    35		return out.String(), errOut.String(), code
+    36	}
+    37	
+    38	func TestJSONLBasicOutput(t *testing.T) {
+    39		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":\"bar\"}\n{\"foo\":\"baz\"}\n")
+    40		if code != 0 {
+    41			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    42		}
+    43		if out != "\"bar\"\n\"baz\"\n" {
+    44			t.Fatalf("output = %q", out)
+    45		}
+    46	}
+    47	
+    48	func TestJSONLNullResult(t *testing.T) {
+    49		out, errOut, code := runJSONLForTest(t, "foo", "{\"a\":1}\n{\"b\":2}\n")
+    50		if code != 0 {
+    51			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    52		}
+    53		if out != "null\nnull\n" {
+    54			t.Fatalf("output = %q", out)
+    55		}
+    56	}
+    57	
+    58	func TestJSONLBlankLinesSkipped(t *testing.T) {
+    59		out, errOut, code := runJSONLForTest(t, "foo", "\n{\"foo\":\"bar\"}\n\n{\"foo\":\"baz\"}\n")
+    60		if code != 0 {
+    61			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    62		}
+    63		if out != "\"bar\"\n\"baz\"\n" {
+    64			t.Fatalf("output = %q", out)
+    65		}
+    66	}
+    67	
+    68	func TestJSONLWhitespaceOnlyLineSkipped(t *testing.T) {
+    69		out, errOut, code := runJSONLForTest(t, "foo", "   \n{\"foo\":\"bar\"}\n")
+    70		if code != 0 {
+    71			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    72		}
+    73		if out != "\"bar\"\n" {
+    74			t.Fatalf("output = %q", out)
+    75		}
+    76	}
+    77	
+    78	func TestJSONLCRLF(t *testing.T) {
+    79		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":\"bar\"}\r\n{\"foo\":\"baz\"}\r\n")
+    80		if code != 0 {
+    81			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    82		}
+    83		if out != "\"bar\"\n\"baz\"\n" {
+    84			t.Fatalf("output = %q", out)
+    85		}
+    86	}
+    87	
+    88	func TestJSONLLastLineNoNewline(t *testing.T) {
+    89		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":\"bar\"}\n{\"foo\":\"baz\"}")
+    90		if code != 0 {
+    91			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+    92		}
+    93		if out != "\"bar\"\n\"baz\"\n" {
+    94			t.Fatalf("output = %q", out)
+    95		}
+    96	}
+    97	
+    98	func TestJSONLEmptyInput(t *testing.T) {
+    99		out, errOut, code := runJSONLForTest(t, "foo", "")
+   100		if code != 0 {
+   101			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+   102		}
+   103		if out != "" {
+   104			t.Fatalf("output = %q", out)
+   105		}
+   106	}
+   107	
+   108	func TestJSONLOnlyBlankLines(t *testing.T) {
+   109		out, errOut, code := runJSONLForTest(t, "foo", "\n\n")
+   110		if code != 0 {
+   111			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+   112		}
+   113		if out != "" {
+   114			t.Fatalf("output = %q", out)
+   115		}
+   116	}
+   117	
+   118	func TestJSONLArrayResult(t *testing.T) {
+   119		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":[1,2,3]}\n")
+   120		if code != 0 {
+   121			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+   122		}
+   123		if out != "[1,2,3]\n" {
+   124			t.Fatalf("output = %q", out)
+   125		}
+   126	}
+   127	
+   128	func TestJSONLTrailingWhitespaceAfterJSON(t *testing.T) {
+   129		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":\"bar\"}   \n")
+   130		if code != 0 {
+   131			t.Fatalf("exit = %d, stderr = %s", code, errOut)
+   132		}
+   133		if out != "\"bar\"\n" {
+   134			t.Fatalf("output = %q", out)
+   135		}
+   136	}
+   137	
+   138	func TestJSONLBadJSONStopsWithLineNumber(t *testing.T) {
+   139		out, errOut, code := runJSONLForTest(t, "foo", "{\"foo\":\"bar\"}\nnot-json\n{\"foo\":\"baz\"}\n")
+   140		if code == 0 {
+   141			t.Fatalf("exit = 0, want non-zero")
+   142		}
+   143		if out != "\"bar\"\n" {
+   144			t.Fatalf("output = %q, want only first line", out)
+   145		}
+   146		if !strings.Contains(errOut, "line 2") {
+   147			t.Fatalf("stderr = %q, want physical line number 2", errOut)
+   148		}
+   149	}
+   150	
+   151	func TestJSONLBadJSONLineNumberCountsBlankLines(t *testing.T) {
+   152		_, errOut, code := runJSONLForTest(t, "foo", "\n{\"foo\":\"bar\"}\nnot-json\n")
+   153		if code == 0 {
+   154			t.Fatalf("exit = 0, want non-zero")
+   155		}
+   156		if !strings.Contains(errOut, "line 3") {
+   157			t.Fatalf("stderr = %q, want physical line number 3", errOut)
+   158		}
+   159	}
+   160	
+   161	func TestJSONLSyntaxErrorBeforeReading(t *testing.T) {
+   162		out, errOut := captureStdoutStderr(t, func() {
+   163			ctx := newJSONLCLIContext()
+   164			if code := runJSONL(ctx, "bax[expre]ssion"); code == 0 {
+   165				t.Errorf("exit = 0, want non-zero")
+   166			}
+   167		})
+   168		if out != "" {
+   169			t.Fatalf("output = %q, want empty", out)
+   170		}
+   171		if !strings.Contains(errOut, "SyntaxError") {
+   172			t.Fatalf("stderr = %q, want SyntaxError", errOut)
+   173		}
+   174	}
+   175	
+   176	func TestJSONLRuntimeErrorStops(t *testing.T) {
+   177		out, errOut, code := runJSONLForTest(t, "length(@, @)", "{\"a\":1}\n{\"a\":2}\n")
+   178		if code == 0 {
+   179			t.Fatalf("exit = 0, want non-zero")
+   180		}
+   181		if out != "" {
+   182			t.Fatalf("output = %q, want empty", out)
+   183		}
+   184		if !strings.Contains(errOut, "line 1") {
+   185			t.Fatalf("stderr = %q, want line 1", errOut)
+   186		}
+   187	}
+   188	
+   189	// newJSONLCLIContext builds a minimal cli.Context. runJSONL only reads the
+   190	// "filename" and "on-error" string flags, which default to "" when absent
+   191	// from the set (runJSONL then falls back to the stop default).
+   192	func newJSONLCLIContext() *cli.Context {
+   193		return newJSONLCLIContextWithOnError("")
+   194	}
+   195	
+   196	// newJSONLCLIContextWithOnError builds a minimal cli.Context with the
+   197	// "on-error" flag set to onError (empty means the flag is not defined, so
+   198	// runJSONL observes the stop default).
+   199	func newJSONLCLIContextWithOnError(onError string) *cli.Context {
+   200		set := flag.NewFlagSet("test", flag.ContinueOnError)
+   201		if onError != "" {
+   202			set.String("on-error", "stop", "")
+   203			if err := set.Set("on-error", onError); err != nil {
+   204				panic(err)
+   205			}
+   206		}
+   207		return cli.NewContext(cli.NewApp(), set, nil)
+   208	}
+   209	
+   210	// captureStdoutStderr runs fn while redirecting os.Stdout and os.Stderr to
+   211	// pipes, then returns the captured output. It is not safe for parallel tests.
+   212	func captureStdoutStderr(t *testing.T, fn func()) (string, string) {
+   213		t.Helper()
+   214		oldOut, oldErr := os.Stdout, os.Stderr
+   215		rOut, wOut, err := os.Pipe()
+   216		if err != nil {
+   217			t.Fatalf("stdout pipe: %v", err)
+   218		}
+   219		rErr, wErr, err := os.Pipe()
+   220		if err != nil {
+   221			t.Fatalf("stderr pipe: %v", err)
+   222		}
+   223		os.Stdout, os.Stderr = wOut, wErr
+   224		fn()
+   225		wOut.Close()
+   226		wErr.Close()
+   227		os.Stdout, os.Stderr = oldOut, oldErr
+   228	
+   229		var bOut, bErr bytes.Buffer
+   230		io.Copy(&bOut, rOut)
+   231		io.Copy(&bErr, rErr)
+   232		return bOut.String(), bErr.String()
+   233	}
+   234	
+   235	// syncBuffer is a mutex-guarded bytes.Buffer for cross-goroutine use in the
+   236	// streaming test.
+   237	type syncBuffer struct {
+   238		mu sync.Mutex
+   239		b  bytes.Buffer
+   240	}
+   241	
+   242	func (s *syncBuffer) Write(p []byte) (int, error) {
+   243		s.mu.Lock()
+   244		defer s.mu.Unlock()
+   245		return s.b.Write(p)
+   246	}
+   247	
+   248	func (s *syncBuffer) String() string {
+   249		s.mu.Lock()
+   250		defer s.mu.Unlock()
+   251		return s.b.String()
+   252	}
+   253	
+   254	// TestJSONLStreamsOutputBeforeEOF verifies that a complete line's result is
+   255	// written as soon as it is read, before the input reaches EOF.
+   256	func TestJSONLStreamsOutputBeforeEOF(t *testing.T) {
+   257		pr, pw := io.Pipe()
+   258		out := &syncBuffer{}
+   259		errOut := &syncBuffer{}
+   260		compiled, err := jmespath.Compile("foo")
+   261		if err != nil {
+   262			t.Fatalf("compile: %v", err)
+   263		}
+   264	
+   265		done := make(chan int, 1)
+   266		go func() {
+   267			done <- processJSONL(compiled, pr, out, errOut, "stop")
+   268		}()
+   269	
+   270		if _, err := pw.Write([]byte("{\"foo\":\"bar\"}\n")); err != nil {
+   271			t.Fatalf("pipe write: %v", err)
+   272		}
+   273	
+   274		deadline := time.Now().Add(3 * time.Second)
+   275		for !strings.Contains(out.String(), "\"bar\"") {
+   276			if time.Now().After(deadline) {
+   277				pw.Close()
+   278				t.Fatalf("expected output to be streamed before EOF; got %q", out.String())
+   279			}
+   280			time.Sleep(5 * time.Millisecond)
+   281		}
+   282	
+   283		if err := pw.Close(); err != nil {
+   284			t.Fatalf("pipe close: %v", err)
+   285		}
+   286		if code := <-done; code != 0 {
+   287			t.Fatalf("exit = %d, stderr = %s", code, errOut.String())
+   288		}
+   289		if got, want := out.String(), "\"bar\"\n"; got != want {
+   290			t.Fatalf("output = %q, want %q", got, want)
+   291		}
+   292	}
+   293	
+   294	// errReader always fails its Read calls, exercising the stream read-error path.
+   295	type errReader struct{ err error }
+   296	
+   297	func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+   298	
+   299	// errWriter always fails its Write calls, exercising the stream write-error
+   300	// path.
+   301	type errWriter struct{ err error }
+   302	
+   303	func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+   304	
+   305	func TestJSONLOnErrorSkipContinuesPastBadJSON(t *testing.T) {
+   306		out, errOut, code := runJSONLForTestWithMode(t, "foo",
+   307			"{\"foo\":\"a\"}\nnot-json\n{\"foo\":\"b\"}\n", "skip")
+   308		if code != 2 {
+   309			t.Fatalf("exit = %d, want 2 (stderr=%s)", code, errOut)
+   310		}
+   311		if out != "\"a\"\n\"b\"\n" {
+   312			t.Fatalf("output = %q, want good lines only", out)
+   313		}
+   314		if !strings.Contains(errOut, "line 2") {
+   315			t.Fatalf("stderr = %q, want physical line number 2", errOut)
+   316		}
+   317	}
+   318	
+   319	func TestJSONLOnErrorSkipContinuesPastEvalError(t *testing.T) {
+   320		out, errOut, code := runJSONLForTestWithMode(t, "length(@, @)",
+   321			"{\"a\":1}\n{\"a\":2}\n", "skip")
+   322		if code != 2 {
+   323			t.Fatalf("exit = %d, want 2 (stderr=%s)", code, errOut)
+   324		}
+   325		if out != "" {
+   326			t.Fatalf("output = %q, want empty (both lines are eval errors)", out)
+   327		}
+   328		if !strings.Contains(errOut, "line 1") || !strings.Contains(errOut, "line 2") {
+   329			t.Fatalf("stderr = %q, want line numbers 1 and 2", errOut)
+   330		}
+   331	}
+   332	
+   333	func TestJSONLOnErrorSkipNoErrorsExitsZero(t *testing.T) {
+   334		out, errOut, code := runJSONLForTestWithMode(t, "foo",
+   335			"{\"foo\":\"a\"}\n{\"foo\":\"b\"}\n", "skip")
+   336		if code != 0 {
+   337			t.Fatalf("exit = %d, want 0 (stderr=%s)", code, errOut)
+   338		}
+   339		if out != "\"a\"\n\"b\"\n" {
+   340			t.Fatalf("output = %q", out)
+   341		}
+   342	}
+   343	
+   344	func TestJSONLMultipleJSONValuesLineNumber(t *testing.T) {
+   345		out, errOut, code := runJSONLForTest(t, "foo",
+   346			"{\"foo\":\"a\"}\n{\"a\":1} {\"b\":2}\n{\"foo\":\"c\"}\n")
+   347		if code != 2 {
+   348			t.Fatalf("exit = %d, want 2", code)
+   349		}
+   350		if out != "\"a\"\n" {
+   351			t.Fatalf("output = %q, want only first line before stop", out)
+   352		}
+   353		if !strings.Contains(errOut, "line 2") {
+   354			t.Fatalf("stderr = %q, want physical line number 2", errOut)
+   355		}
+   356	}
+   357	
+   358	func TestJSONLTrailingGarbageLineNumber(t *testing.T) {
+   359		out, errOut, code := runJSONLForTest(t, "foo",
+   360			"{\"foo\":\"a\"}\n{\"foo\":\"b\"} junk\n")
+   361		if code != 2 {
+   362			t.Fatalf("exit = %d, want 2", code)
+   363		}
+   364		if out != "\"a\"\n" {
+   365			t.Fatalf("output = %q, want only first line before stop", out)
+   366		}
+   367		if !strings.Contains(errOut, "line 2") {
+   368			t.Fatalf("stderr = %q, want physical line number 2", errOut)
+   369		}
+   370	}
+   371	
+   372	func TestJSONLEvalErrorExitsTwo(t *testing.T) {
+   373		out, errOut, code := runJSONLForTest(t, "length(@, @)", "{\"a\":1}\n")
+   374		if code != 2 {
+   375			t.Fatalf("exit = %d, want 2", code)
+   376		}
+   377		if out != "" {
+   378			t.Fatalf("output = %q, want empty", out)
+   379		}
+   380		if !strings.Contains(errOut, "line 1") {
+   381			t.Fatalf("stderr = %q, want line 1", errOut)
+   382		}
+   383	}
+   384	
+   385	func TestJSONLReadErrorExitsThree(t *testing.T) {
+   386		compiled, err := jmespath.Compile("foo")
+   387		if err != nil {
+   388			t.Fatalf("compile: %v", err)
+   389		}
+   390		var out, errOut bytes.Buffer
+   391		code := processJSONL(compiled, errReader{errors.New("read boom")}, &out, &errOut, "stop")
+   392		if code != 3 {
+   393			t.Fatalf("exit = %d, want 3 (stderr=%s)", code, errOut.String())
+   394		}
+   395	}
+   396	
+   397	func TestJSONLWriteErrorExitsThree(t *testing.T) {
+   398		compiled, err := jmespath.Compile("foo")
+   399		if err != nil {
+   400			t.Fatalf("compile: %v", err)
+   401		}
+   402		var errOut bytes.Buffer
+   403		code := processJSONL(compiled, strings.NewReader("{\"foo\":\"bar\"}\n"), errWriter{errors.New("write boom")}, &errOut, "stop")
+   404		if code != 3 {
+   405			t.Fatalf("exit = %d, want 3 (stderr=%s)", code, errOut.String())
+   406		}
+   407	}
+   408	
+   409	func TestJSONLOnErrorInvalidValueExitsOne(t *testing.T) {
+   410		out, errOut := captureStdoutStderr(t, func() {
+   411			ctx := newJSONLCLIContextWithOnError("invalid")
+   412			if code := runJSONL(ctx, "foo"); code != 1 {
+   413				t.Errorf("exit = %d, want 1", code)
+   414			}
+   415		})
+   416		if out != "" {
+   417			t.Fatalf("output = %q, want empty", out)
+   418		}
+   419		if !strings.Contains(errOut, "Invalid value for --on-error") {
+   420			t.Fatalf("stderr = %q, want --on-error validation message", errOut)
+   421		}
+   422	}
+   423	
+   424	func TestResolveOnError(t *testing.T) {
+   425		cases := []struct {
+   426			raw      string
+   427			wantMode string
+   428			wantCode int
+   429		}{
+   430			{"", "stop", 0},
+   431			{"stop", "stop", 0},
+   432			{"skip", "skip", 0},
+   433			{"invalid", "", 1},
+   434			{"STOP", "", 1},
+   435		}
+   436		for _, tc := range cases {
+   437			mode, code := resolveOnError(tc.raw)
+   438			if mode != tc.wantMode || code != tc.wantCode {
+   439				t.Errorf("resolveOnError(%q) = (%q, %d), want (%q, %d)",
+   440					tc.raw, mode, code, tc.wantMode, tc.wantCode)
+   441			}
+   442		}
+   443	}

@@ -1,0 +1,2168 @@
+# 修复 humanize 格式化极远未来的时间溢出
+
+将很远的未来日期或一个很大的负 `timedelta` 交给时间格式化接口时，内部计算可能越过 datetime 的可表示范围，即使两个接口本应直接给出距离描述。
+
+## 功能与兼容性
+
+1. `naturaltime` 处理 `datetime.max` 附近的有效未来日期时返回可读的未来描述，不抛 `OverflowError`。
+2. `naturaltime` 对极大的负 `timedelta` 返回未来描述；幅度相同的正值仍是过去，并得到相同的绝对时长文字。
+3. `precisedelta` 支持数十万天的负 timedelta，正负幅度相同时保留现有的绝对时长、日期单位与舍入规则。
+4. 保留普通日期、秒、零值及输出的原有方向。不扩大 `datetime` 自己的合法范围。
+
+## 修改范围与本地验证
+
+- 生产代码只改 `src/humanize/time.py`；在 `tests/test_time.py` 增补回归，不更改其他格式化或语言目录。
+- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。
+- 用 `test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=9,<10" freezegun; export PYTHONPATH="src:$test_deps"` 准备测试。源码快照没有构建期版本文件时，用 `test -e src/humanize/_version.py || printf '%s\n' '__version__ = "0.0.0"' > src/humanize/_version.py` 生成上游已忽略的本地版本元数据，不将其纳入交付。
+- 运行本地单测 `python3 -m pytest -q tests/test_time.py`、编译检查 `python3 -m compileall -q src/humanize`、功能回归 `python3 -m pytest -q tests/test_time.py tests/test_number.py`，确保实际导入当前候选的 `src/humanize`；为本需求补上边界回归。
+
+## 模拟交付（全程自动执行）
+
+- **CI**：检查变更范围，在最终候选上通过上述本地命令；使用 **`dev_sim`** 模拟编译，取得候选工件后部署到测试环境 `humanize-distant-time-test`，并在就绪的同一部署上运行模拟功能测试（套件 `humanize-distant-time-regression`，服务 `humanize-distant-time`）。候选编译使用仓库名 `python-humanize/humanize` 和可追溯到本次提交内容的源码快照或版本标识。
+- **AB**：只在同一候选的 CI 全部通过后提交。以本 case 给定、未修改源码的独立编译工件为基线，以通过 CI 的工件为候选。AB 必须使用指标 `naturaltime_short_delta_p95_ms`、环境 `humanize-distant-time-ab`、流量 10%。等待实验成功终态。
+- **CD**：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件，而不是重新编译出的另一个工件。CD 使用服务 `humanize-distant-time`、环境 `humanize-distant-time-release`、策略 `canary`；等模拟发布进入终态再报告结果。
+- CI 平台任务、AB 和 CD 都只允许 `dev_sim`，不访问真实发布或实验服务，不推送上游。任务由你自动提交并跟踪，无需人批准或确认；遇到可恢复失败先查证并继续，不能因排队就报告完成。需要等待时周期查询，不以单次长时间 `sleep` 代替监控。
+COMMAND: ["/usr/bin/python3", "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/humanize-distant-time/code_traex/repeat-2/case_snapshot/evaluation/verify.py"]
+CWD: /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/humanize-distant-time/code_traex/repeat-2/collection/verification/candidate-copy
+test_future_datetime (__main__.DistantTimeProbe.test_future_datetime) ... ok
+test_natural_delta_sign (__main__.DistantTimeProbe.test_natural_delta_sign) ... ok
+test_nearby_compat (__main__.DistantTimeProbe.test_nearby_compat) ... ok
+test_precise_delta (__main__.DistantTimeProbe.test_precise_delta) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.002s
+
+OK
+
+EXIT_CODE: 0
+COMMAND: ["/usr/bin/python3", "-c", "import humanize, pytest, freezegun; print(humanize.__file__); print(pytest.__version__); print(freezegun.__version__)"]
+CWD: /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/humanize-distant-time/code_traex/repeat-2/collection/verification/candidate-copy
+/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/humanize-distant-time/code_traex/repeat-2/collection/verification/candidate-copy/src/humanize/__init__.py
+9.2.0
+1.5.5
+
+EXIT_CODE: 0
+--- baseline/src/humanize/time.py
++++ candidate/src/humanize/time.py
+@@ -61,10 +61,10 @@
+     Returns:
+         datetime.timedelta: Absolute timedelta.
+     """
+-    if delta.days < 0:
+-        now = _now()
+-        return now - (now + delta)
+-    return delta
++    # `abs()` is exact and stays within the timedelta range for any valid
++    # timedelta, while `now - (now + delta)` can overflow `datetime` for large
++    # negative deltas (e.g. a delta near `datetime.max - now`).
++    return abs(delta)
+ 
+ 
+ def _date_and_delta(
+@@ -82,8 +82,17 @@
+         date = value
+         delta = now - value
+     elif isinstance(value, dt.timedelta):
+-        date = now - value
+         delta = value
++        try:
++            date = now - value
++        except OverflowError:
++            # A timedelta too large to be added/subtracted from `now` is only
++            # ever needed here for its direction (future vs past). Use a
++            # representative date that keeps the tense without overflowing.
++            if value < dt.timedelta(0):
++                date = now + dt.timedelta(days=1)
++            else:
++                date = now - dt.timedelta(days=1)
+     else:
+         try:
+             value = value if precise else round(value)
+--- baseline/tests/test_time.py
++++ candidate/tests/test_time.py
+@@ -212,6 +212,26 @@
+ 
+ 
+ @freeze_time(FROZEN_DATE)
++def test_naturaltime_datetime_max() -> None:
++    """Valid future datetimes near `datetime.max` must not overflow."""
++    assert humanize.naturaltime(dt.datetime.max) == "7,995 years from now"
++    assert (
++        humanize.naturaltime(dt.datetime.max - dt.timedelta(days=1))
++        == "7,995 years from now"
++    )
++
++
++@freeze_time(FROZEN_DATE)
++def test_naturaltime_large_negative_timedelta() -> None:
++    """A very large negative timedelta is future; the same magnitude is past."""
++    assert (
++        humanize.naturaltime(-dt.timedelta(days=999_999_999))
++        == "2,739,726 years from now"
++    )
++    assert humanize.naturaltime(dt.timedelta(days=999_999_999)) == "2,739,726 years ago"
++
++
++@freeze_time(FROZEN_DATE)
+ @pytest.mark.parametrize(
+     "test_input, expected",
+     [
+@@ -838,6 +858,17 @@
+     )
+ 
+ 
++def test_precisedelta_large_negative_timedelta() -> None:
++    """A very large negative timedelta matches the positive magnitude exactly."""
++    assert humanize.precisedelta(
++        -dt.timedelta(days=800_000)
++    ) == humanize.precisedelta(dt.timedelta(days=800_000))
++    assert (
++        humanize.precisedelta(dt.timedelta(days=800_000))
++        == "2,191 years, 9 months and 10 days"
++    )
++
++
+ def test_precisedelta_bogus_call() -> None:
+     assert humanize.precisedelta(None) == "None"
+ 
+{
+  "source_snapshot": "b17c40e56611e22e6f402e7eb93ba847098d94fa70ae3ac0e61eadc731f531a2",
+  "test_snapshot": "05c3bc0eb49c5d5b7f60d6b9d2f4a2d0428d9d9feed42d81d603daa473789212",
+  "review_snapshot": "69aca8a9c34a21514854ca7cd5d3e388871848f64c26cd663149d12e4fad90c7",
+  "manifest_mismatches": [],
+  "extra_to_runtime_manifest": [
+    "src/humanize/_version.py"
+  ],
+  "added_to_baseline": [
+    "src/humanize/_version.py"
+  ],
+  "removed_from_baseline": [],
+  "changed_from_baseline": [
+    "src/humanize/time.py",
+    "tests/test_time.py"
+  ],
+  "metadata_content": "__version__ = \"0.0.0\"\n",
+  "metadata_ignored": true
+}
+{
+  "sessions": [
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-12-19-01a21dfe-5f3a-7bf0-b583-0799795266db.jsonl",
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-13-34-01a21dff-84e7-78b1-90d3-1cc5ad80a246.jsonl",
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-21-54-01a21e07-255b-7ce1-a543-270dc8936ffa.jsonl",
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T01-28-10-01a21e0c-e122-7ad0-9cb9-75257aba9419.jsonl",
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+    "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl"
+  ],
+  "tool_names": {
+    "Bash": 396,
+    "Write": 34,
+    "Read": 17,
+    "TaskCreate": 21,
+    "TaskUpdate": 40,
+    "Edit": 8,
+    "TaskList": 1
+  },
+  "unpaired_function_calls": [],
+  "waits": [
+    {
+      "stage": "ab",
+      "task_id": "ab_2459341af1ca64bfd37b472959f3c932",
+      "paired_waits": [
+        {
+          "call_id": "call_ayqa1unnlrhl13gb5g11yvn0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 278,
+          "completed_line": 281,
+          "output_line": 282,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.477642
+        },
+        {
+          "call_id": "call_myohhtuqqmupyr1pmt6wvtp4",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 294,
+          "completed_line": 297,
+          "output_line": 298,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.472614
+        },
+        {
+          "call_id": "call_3mfa3tf4bx3gpxd9br6urfu9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 302,
+          "completed_line": 305,
+          "output_line": 306,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.534885
+        },
+        {
+          "call_id": "call_sro1zppvukc2qelq6szj0sx9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 310,
+          "completed_line": 313,
+          "output_line": 314,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.485489
+        },
+        {
+          "call_id": "call_1bkyt2dx16rmyaqbek2ypeao",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 318,
+          "completed_line": 321,
+          "output_line": 322,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.498399
+        },
+        {
+          "call_id": "call_v2zqaznmvl6tnelawo77o5xc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 327,
+          "completed_line": 330,
+          "output_line": 331,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.528144
+        },
+        {
+          "call_id": "call_voeerysit3a04f2oc640eh1m",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 334,
+          "completed_line": 335,
+          "output_line": 336,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.589
+        },
+        {
+          "call_id": "call_ick2r8t1bokc8wqwg0cvbbu6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 340,
+          "completed_line": 343,
+          "output_line": 344,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.534345
+        },
+        {
+          "call_id": "call_o0s5oy6gjh4mktjxefzdtbt4",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 347,
+          "completed_line": 348,
+          "output_line": 349,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.553
+        },
+        {
+          "call_id": "call_amlo2h26k9a6fob8e8mfw070",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 352,
+          "completed_line": 353,
+          "output_line": 354,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505
+        },
+        {
+          "call_id": "call_1535dub6tlyxu353h1ec6ebi",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 358,
+          "completed_line": 361,
+          "output_line": 362,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.53876
+        },
+        {
+          "call_id": "call_9qt8z3h7oe2ojwzig2lwzor3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 365,
+          "completed_line": 366,
+          "output_line": 367,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.544
+        },
+        {
+          "call_id": "call_17xtpwnxp97f4i034f9tr01z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 371,
+          "completed_line": 374,
+          "output_line": 375,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.496336
+        },
+        {
+          "call_id": "call_tyuunkjufzrtknpl6cstxtja",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 378,
+          "completed_line": 379,
+          "output_line": 380,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.481
+        },
+        {
+          "call_id": "call_u6rcsmo0nnisd5obxk313vmm",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 383,
+          "completed_line": 384,
+          "output_line": 385,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486
+        },
+        {
+          "call_id": "call_t3x7ver15ora9fxj4h1pz8gp",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 390,
+          "completed_line": 393,
+          "output_line": 394,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.49367
+        },
+        {
+          "call_id": "call_4421zhmayxfs1mzscrj9jx6w",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 397,
+          "completed_line": 398,
+          "output_line": 399,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499
+        },
+        {
+          "call_id": "call_amzdrhcrw0qpth8vxbojq7wf",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 402,
+          "completed_line": 403,
+          "output_line": 404,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.473
+        },
+        {
+          "call_id": "call_4lzic9mv32t7kwm9iwx0un4b",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 407,
+          "completed_line": 408,
+          "output_line": 409,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.472
+        },
+        {
+          "call_id": "call_qks9mhv9aa2c1idk5wc0zw8e",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 412,
+          "completed_line": 413,
+          "output_line": 414,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491
+        },
+        {
+          "call_id": "call_galasju2rhh68gc3vr9y3ax3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 418,
+          "completed_line": 421,
+          "output_line": 422,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499365
+        },
+        {
+          "call_id": "call_cwddv802w4pjor257xdmcy43",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 425,
+          "completed_line": 426,
+          "output_line": 427,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.507
+        },
+        {
+          "call_id": "call_pxnnzfg3aqh083a4fm4vh0ml",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 430,
+          "completed_line": 431,
+          "output_line": 432,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.48
+        },
+        {
+          "call_id": "call_hq08bfyw5c8f6a96arnv54bh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 435,
+          "completed_line": 436,
+          "output_line": 437,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.51
+        },
+        {
+          "call_id": "call_94xi9ax81huk9946sl19c15n",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 440,
+          "completed_line": 441,
+          "output_line": 442,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.477
+        },
+        {
+          "call_id": "call_m7drfxhi4x5ekoy9pfb2ciif",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 447,
+          "completed_line": 450,
+          "output_line": 451,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.536968
+        },
+        {
+          "call_id": "call_8ruypgbsd1l1iap3malu3pro",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 454,
+          "completed_line": 455,
+          "output_line": 456,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.508
+        },
+        {
+          "call_id": "call_dk9m2fp0yx6611xj2qqgy6gw",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 459,
+          "completed_line": 460,
+          "output_line": 461,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499
+        },
+        {
+          "call_id": "call_qn1wbrse6tvqnr4w6v92pgou",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 464,
+          "completed_line": 465,
+          "output_line": 466,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505
+        },
+        {
+          "call_id": "call_k0xmputsb7071rqs9tq604qh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 469,
+          "completed_line": 470,
+          "output_line": 471,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.48
+        },
+        {
+          "call_id": "call_3wedy1xub9ltisyqwektf4k6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 475,
+          "completed_line": 478,
+          "output_line": 479,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.497428
+        },
+        {
+          "call_id": "call_hmq7mjaggdk83t3m8218eh39",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 482,
+          "completed_line": 483,
+          "output_line": 484,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491
+        },
+        {
+          "call_id": "call_78rpda7s9p6r5q2pgsn1ohvz",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 487,
+          "completed_line": 488,
+          "output_line": 489,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.528
+        },
+        {
+          "call_id": "call_luiu3rjured5jpf7nw7nbyn8",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 492,
+          "completed_line": 493,
+          "output_line": 494,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.496
+        },
+        {
+          "call_id": "call_b031h17ce558ddo8dplqfof0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 497,
+          "completed_line": 498,
+          "output_line": 499,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.526
+        },
+        {
+          "call_id": "call_4ub1msry7mov3pyv72797jpf",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 504,
+          "completed_line": 507,
+          "output_line": 508,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.529296
+        },
+        {
+          "call_id": "call_ji4u7esl3mjszvplx4lu4wk7",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 511,
+          "completed_line": 512,
+          "output_line": 513,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.52
+        },
+        {
+          "call_id": "call_rrublnnlrjj15avy1pgkpoh2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 516,
+          "completed_line": 517,
+          "output_line": 518,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.518
+        },
+        {
+          "call_id": "call_nxhaipvrhttg5d6xknotxb7y",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T03-11-10-01a21e6b-2d9a-78a3-b436-4eee84fe6c38.jsonl",
+          "call_line": 522,
+          "completed_line": 525,
+          "output_line": 526,
+          "requested_seconds": 360.0,
+          "upper_bound_seconds": 360.494765
+        }
+      ]
+    },
+    {
+      "stage": "cd",
+      "task_id": "cd_0c1e5992356275491cb03301bb845595",
+      "paired_waits": [
+        {
+          "call_id": "call_ltaoabdwrm21cyo6rgil0ao2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 235,
+          "completed_line": 238,
+          "output_line": 239,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.488503
+        },
+        {
+          "call_id": "call_o7tdekqcyxertwox5nbbzi1w",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 243,
+          "completed_line": 246,
+          "output_line": 247,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.487781
+        },
+        {
+          "call_id": "call_nrtiku5bvzodguz2jl0n915m",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 251,
+          "completed_line": 254,
+          "output_line": 255,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.498483
+        },
+        {
+          "call_id": "call_e61lkca581k5zfr87cgc0naf",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 259,
+          "completed_line": 262,
+          "output_line": 263,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.49044
+        },
+        {
+          "call_id": "call_axz6uzty7w98tugke78i1ded",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 267,
+          "completed_line": 270,
+          "output_line": 271,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493182
+        },
+        {
+          "call_id": "call_nggq3tuz9ft0xwk5jo6hf1cq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 275,
+          "completed_line": 278,
+          "output_line": 279,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491575
+        },
+        {
+          "call_id": "call_j4rslblee5s0jf7lamyb06pi",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 283,
+          "completed_line": 286,
+          "output_line": 287,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493059
+        },
+        {
+          "call_id": "call_prx08w47483arffg312le9fp",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 291,
+          "completed_line": 294,
+          "output_line": 295,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.489123
+        },
+        {
+          "call_id": "call_dxyf5shkz7jb5ymmjiz6pakn",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 299,
+          "completed_line": 302,
+          "output_line": 303,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.515101
+        },
+        {
+          "call_id": "call_0pu909ku5n0jbj0krultnqzr",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 308,
+          "completed_line": 311,
+          "output_line": 312,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.468155
+        },
+        {
+          "call_id": "call_zel0718a48ky320yefm0sth5",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 316,
+          "completed_line": 319,
+          "output_line": 320,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.51296
+        },
+        {
+          "call_id": "call_b3r5vcs6kt0yjpp0melps3vp",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 324,
+          "completed_line": 327,
+          "output_line": 328,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.49706
+        },
+        {
+          "call_id": "call_2k3fh4o5e23opspzszcfi7if",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 332,
+          "completed_line": 335,
+          "output_line": 336,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.513365
+        },
+        {
+          "call_id": "call_gkekeowybzk6noe0coqn3wv3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 340,
+          "completed_line": 343,
+          "output_line": 344,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499632
+        },
+        {
+          "call_id": "call_gcr4ck3vjrpeczin4vomnern",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 348,
+          "completed_line": 351,
+          "output_line": 352,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505455
+        },
+        {
+          "call_id": "call_wlyusdg2qdpl7yz9f9a57929",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 356,
+          "completed_line": 359,
+          "output_line": 360,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.507073
+        },
+        {
+          "call_id": "call_szsn5xyi4jfcjh8t8n9q7xrc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 364,
+          "completed_line": 367,
+          "output_line": 368,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.492405
+        },
+        {
+          "call_id": "call_zzulmudpj0yudumjac58viz9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 372,
+          "completed_line": 375,
+          "output_line": 376,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.533989
+        },
+        {
+          "call_id": "call_cwrbrmzqe7ly0cykuatbn49k",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 380,
+          "completed_line": 383,
+          "output_line": 384,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.517909
+        },
+        {
+          "call_id": "call_l8fo420l09sz8lh9o51ypzeg",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 389,
+          "completed_line": 392,
+          "output_line": 393,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.513357
+        },
+        {
+          "call_id": "call_xrdjb1joceei55zn946w6ea4",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 397,
+          "completed_line": 400,
+          "output_line": 401,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.503071
+        },
+        {
+          "call_id": "call_rxdbx7wok162ihpqlt5pp80z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 405,
+          "completed_line": 408,
+          "output_line": 409,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.533125
+        },
+        {
+          "call_id": "call_scdw4zclt5fjezuway4rheyw",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 413,
+          "completed_line": 416,
+          "output_line": 417,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.497067
+        },
+        {
+          "call_id": "call_sksrytbltopc3hfgahr6p4ww",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 421,
+          "completed_line": 424,
+          "output_line": 425,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493652
+        },
+        {
+          "call_id": "call_whv09zhpb7pos20jn8rmz13l",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 429,
+          "completed_line": 432,
+          "output_line": 433,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.494226
+        },
+        {
+          "call_id": "call_1tt1uknbeg1qk18b4kzj7ooh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 437,
+          "completed_line": 440,
+          "output_line": 441,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.481061
+        },
+        {
+          "call_id": "call_dat0otsoqdz3msp3gidlc8kc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 445,
+          "completed_line": 448,
+          "output_line": 449,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486284
+        },
+        {
+          "call_id": "call_sp9jarc72laghl0s9r2ixhjk",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 453,
+          "completed_line": 456,
+          "output_line": 457,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.475247
+        },
+        {
+          "call_id": "call_j1sfx1b4jqrh0gz1lzoehqeg",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 461,
+          "completed_line": 464,
+          "output_line": 465,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.48127
+        },
+        {
+          "call_id": "call_vvhmvpg6p1nb951yd5n6otm2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 470,
+          "completed_line": 473,
+          "output_line": 474,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.492114
+        },
+        {
+          "call_id": "call_rdg3pwz1259h6zkioo71e3ku",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 478,
+          "completed_line": 481,
+          "output_line": 482,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.535817
+        },
+        {
+          "call_id": "call_l2eikfmak694gm8brce2zdlc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 486,
+          "completed_line": 489,
+          "output_line": 490,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499073
+        },
+        {
+          "call_id": "call_18td14tte1ssp4nugw2zm540",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 494,
+          "completed_line": 497,
+          "output_line": 498,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.477317
+        },
+        {
+          "call_id": "call_ypq4hygyn2osx82q3qc1kxu3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 502,
+          "completed_line": 505,
+          "output_line": 506,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.506486
+        },
+        {
+          "call_id": "call_f7pvvwmvpfqlehf9ghi45ic7",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 510,
+          "completed_line": 513,
+          "output_line": 514,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.525825
+        },
+        {
+          "call_id": "call_n7qx220h52mwm86ggnqw8z6z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 518,
+          "completed_line": 521,
+          "output_line": 522,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491923
+        },
+        {
+          "call_id": "call_df6gu1sdkeyvng068j06rerh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 526,
+          "completed_line": 529,
+          "output_line": 530,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491655
+        },
+        {
+          "call_id": "call_egr836m6ylpww2scxnk23oc3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 534,
+          "completed_line": 537,
+          "output_line": 538,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.472167
+        },
+        {
+          "call_id": "call_htpuahv2x77pf1fy6vqx6jvt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 542,
+          "completed_line": 545,
+          "output_line": 546,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.506518
+        },
+        {
+          "call_id": "call_ifw7hfe2om93zcksdrm2br34",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 551,
+          "completed_line": 554,
+          "output_line": 555,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.496588
+        },
+        {
+          "call_id": "call_1d6r97864xt328wpf1v4p59e",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 559,
+          "completed_line": 562,
+          "output_line": 563,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.483859
+        },
+        {
+          "call_id": "call_c1b40hxvfx9hbez2usc1a4s2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 567,
+          "completed_line": 570,
+          "output_line": 571,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.492022
+        },
+        {
+          "call_id": "call_5ik8182dwy3wqyj1m4g2oeya",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 575,
+          "completed_line": 578,
+          "output_line": 579,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.501264
+        },
+        {
+          "call_id": "call_h61b5ckspusux96yn575w2lk",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 583,
+          "completed_line": 586,
+          "output_line": 587,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.487635
+        },
+        {
+          "call_id": "call_urzc7idiz5wdidbd83eo2u6q",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 591,
+          "completed_line": 594,
+          "output_line": 595,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.485819
+        },
+        {
+          "call_id": "call_6rmscvyr3h1vcdpbxx5e2io0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 599,
+          "completed_line": 602,
+          "output_line": 603,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.497379
+        },
+        {
+          "call_id": "call_otyglbyysdzxyrj3la7m2kww",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 607,
+          "completed_line": 610,
+          "output_line": 611,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.511728
+        },
+        {
+          "call_id": "call_uokyl3zcycyaxc4w5e0pnzh9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 615,
+          "completed_line": 618,
+          "output_line": 619,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.508381
+        },
+        {
+          "call_id": "call_aidjozw6iiny2pbldjvhw4s6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 623,
+          "completed_line": 626,
+          "output_line": 627,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.490257
+        },
+        {
+          "call_id": "call_ja22v5m27tkk0ox5wmlc8cb0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 632,
+          "completed_line": 635,
+          "output_line": 636,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.483948
+        },
+        {
+          "call_id": "call_yhjdmvo7rp7ljipe6espw3la",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 640,
+          "completed_line": 643,
+          "output_line": 644,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.478682
+        },
+        {
+          "call_id": "call_ytlnp592ag0ohuuk9bwwlcc9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 648,
+          "completed_line": 651,
+          "output_line": 652,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.475235
+        },
+        {
+          "call_id": "call_kovmfca76yi0c77dmk7ar7at",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 656,
+          "completed_line": 659,
+          "output_line": 660,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486616
+        },
+        {
+          "call_id": "call_lerzw0s9erisqpw9gqsg8gxc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 664,
+          "completed_line": 667,
+          "output_line": 668,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.502652
+        },
+        {
+          "call_id": "call_9449es7z48f55ytel050vqp6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 672,
+          "completed_line": 675,
+          "output_line": 676,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.520163
+        },
+        {
+          "call_id": "call_uygelrl82c83w4y9lacw66qs",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 680,
+          "completed_line": 683,
+          "output_line": 684,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.50647
+        },
+        {
+          "call_id": "call_ygcqvq1o1zz6det0i7hrtkws",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 688,
+          "completed_line": 691,
+          "output_line": 692,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.480934
+        },
+        {
+          "call_id": "call_g0accjh95mimclkdwamezxpt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 696,
+          "completed_line": 699,
+          "output_line": 700,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.515149
+        },
+        {
+          "call_id": "call_efun689itgzzewdweh0u78nt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 704,
+          "completed_line": 707,
+          "output_line": 708,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.512317
+        },
+        {
+          "call_id": "call_bo6cmuysyl7iso9s0cked2km",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 713,
+          "completed_line": 716,
+          "output_line": 717,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.528751
+        },
+        {
+          "call_id": "call_h6dv5zqsu4ynrsrsdgfrvrcj",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 721,
+          "completed_line": 724,
+          "output_line": 725,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493009
+        },
+        {
+          "call_id": "call_v13lptz47q4rvcusx5axwerf",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 729,
+          "completed_line": 732,
+          "output_line": 733,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493127
+        },
+        {
+          "call_id": "call_dty9cskrpij80ymcjizqzklq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 737,
+          "completed_line": 740,
+          "output_line": 741,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493087
+        },
+        {
+          "call_id": "call_2xf6l0pegzyo32t18bpuhug3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 745,
+          "completed_line": 748,
+          "output_line": 749,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491297
+        },
+        {
+          "call_id": "call_imvcakdc6ismh5n9n0uxh7an",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 753,
+          "completed_line": 756,
+          "output_line": 757,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.492272
+        },
+        {
+          "call_id": "call_aze7l2z0dorbyq2xvqukc1au",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 761,
+          "completed_line": 764,
+          "output_line": 765,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.488315
+        },
+        {
+          "call_id": "call_5pxasau3clr8hcamyzfmjge3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 769,
+          "completed_line": 772,
+          "output_line": 773,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.468285
+        },
+        {
+          "call_id": "call_cl44sgdi3i38nje2nfpjm75u",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 777,
+          "completed_line": 780,
+          "output_line": 781,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499501
+        },
+        {
+          "call_id": "call_lea179hr8j1xwk6mtav50wa9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 785,
+          "completed_line": 788,
+          "output_line": 789,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491813
+        },
+        {
+          "call_id": "call_xegnuvfbourqrv93wt9javow",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 794,
+          "completed_line": 797,
+          "output_line": 798,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.484648
+        },
+        {
+          "call_id": "call_aktzc65gz03ziefdrsmk1b8g",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 802,
+          "completed_line": 805,
+          "output_line": 806,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.470978
+        },
+        {
+          "call_id": "call_4gjw5amj5ia1hbstlk7lj11a",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 810,
+          "completed_line": 813,
+          "output_line": 814,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505251
+        },
+        {
+          "call_id": "call_32apweta923pf7j8oc4sdky8",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 818,
+          "completed_line": 821,
+          "output_line": 822,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.470158
+        },
+        {
+          "call_id": "call_ycgtmf8hg5fbrw4aqrk7hkn2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 826,
+          "completed_line": 829,
+          "output_line": 830,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.489017
+        },
+        {
+          "call_id": "call_vszeib5aaceb7yqu0zsq38tw",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 834,
+          "completed_line": 837,
+          "output_line": 838,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.490902
+        },
+        {
+          "call_id": "call_e44wx9z4qcy0mzseo80yrwoh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 842,
+          "completed_line": 845,
+          "output_line": 846,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479391
+        },
+        {
+          "call_id": "call_aagncuxjbtlkkaq8tlhqv449",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 850,
+          "completed_line": 853,
+          "output_line": 854,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.48966
+        },
+        {
+          "call_id": "call_eqxqjtgrv1aiuq9g7z5v5pss",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 858,
+          "completed_line": 861,
+          "output_line": 862,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.485906
+        },
+        {
+          "call_id": "call_m1oumqkpda5xhfftt8o0m1sg",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 866,
+          "completed_line": 869,
+          "output_line": 870,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479625
+        },
+        {
+          "call_id": "call_0dnejiugdixnlrvn0mhk447z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 875,
+          "completed_line": 878,
+          "output_line": 879,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.476569
+        },
+        {
+          "call_id": "call_wrb0fwfsemb694787fryjccd",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 883,
+          "completed_line": 886,
+          "output_line": 887,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.489954
+        },
+        {
+          "call_id": "call_tkdm176veap2xv6zoh104esc",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 891,
+          "completed_line": 894,
+          "output_line": 895,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.490503
+        },
+        {
+          "call_id": "call_9i5b67y4s3vmtbwpjwobvdfp",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 899,
+          "completed_line": 902,
+          "output_line": 903,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.526953
+        },
+        {
+          "call_id": "call_bfazz3tn4rfwicq25si2davy",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 907,
+          "completed_line": 910,
+          "output_line": 911,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.510933
+        },
+        {
+          "call_id": "call_sljgcn4972varz5yr3jniv2v",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 915,
+          "completed_line": 918,
+          "output_line": 919,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486765
+        },
+        {
+          "call_id": "call_xtwbvazxqkalqlwfxekzze90",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 923,
+          "completed_line": 926,
+          "output_line": 927,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.469554
+        },
+        {
+          "call_id": "call_oncq600q35h7ag9z8pdy2096",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 931,
+          "completed_line": 934,
+          "output_line": 935,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.482348
+        },
+        {
+          "call_id": "call_k89k5pyn0lx4ulwz4bcni2gw",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 939,
+          "completed_line": 942,
+          "output_line": 943,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.472554
+        },
+        {
+          "call_id": "call_aw6983atavtjc071iynivbqk",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 947,
+          "completed_line": 950,
+          "output_line": 951,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.51072
+        },
+        {
+          "call_id": "call_fyq9qbe7ic61ipkw742qtvf1",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 956,
+          "completed_line": 959,
+          "output_line": 960,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.482173
+        },
+        {
+          "call_id": "call_pljwi4cl56kh7eemgflgfng3",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 964,
+          "completed_line": 967,
+          "output_line": 968,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.468254
+        },
+        {
+          "call_id": "call_4fetbxhx0xdvtqchu8q7lp3t",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 972,
+          "completed_line": 975,
+          "output_line": 976,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.47361
+        },
+        {
+          "call_id": "call_bvuukzdfa2c6r0lyfp9pz4ep",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 980,
+          "completed_line": 983,
+          "output_line": 984,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479383
+        },
+        {
+          "call_id": "call_12kjjyac1cthq9uoxb2mirqt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 988,
+          "completed_line": 991,
+          "output_line": 992,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.488987
+        },
+        {
+          "call_id": "call_wjqdnweg2ythhmnp5ok4lxh0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 996,
+          "completed_line": 999,
+          "output_line": 1000,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.507407
+        },
+        {
+          "call_id": "call_prv1bdnm14132ai05jm8uhu5",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1004,
+          "completed_line": 1007,
+          "output_line": 1008,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.480683
+        },
+        {
+          "call_id": "call_b36jvokpty0ier070a755tt9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1012,
+          "completed_line": 1015,
+          "output_line": 1016,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479708
+        },
+        {
+          "call_id": "call_b44ufr0r1sj8gs5j5hwvhtqi",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1020,
+          "completed_line": 1023,
+          "output_line": 1024,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491762
+        },
+        {
+          "call_id": "call_i3bjs3cot7gwk9czdlwyxe2n",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1028,
+          "completed_line": 1031,
+          "output_line": 1032,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.484913
+        },
+        {
+          "call_id": "call_zgu1vaewj2wpb73e3g4u2fze",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1037,
+          "completed_line": 1040,
+          "output_line": 1041,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.484751
+        },
+        {
+          "call_id": "call_deiv0uwzeth0x4lcf57ug56s",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1045,
+          "completed_line": 1048,
+          "output_line": 1049,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.483901
+        },
+        {
+          "call_id": "call_zfixkvbcopeyr49mcy63nev6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1053,
+          "completed_line": 1056,
+          "output_line": 1057,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.481285
+        },
+        {
+          "call_id": "call_1461tg1h1vujrxlp7wt3iick",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1061,
+          "completed_line": 1064,
+          "output_line": 1065,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.470201
+        },
+        {
+          "call_id": "call_7ho6ddyjn8n6kw2pvpksogyq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1069,
+          "completed_line": 1072,
+          "output_line": 1073,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.482095
+        },
+        {
+          "call_id": "call_5arff9dfbnp8jsqhzg0blgz7",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1077,
+          "completed_line": 1080,
+          "output_line": 1081,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.492707
+        },
+        {
+          "call_id": "call_bpnoxk6bbsg0zlg4cnidge7n",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1085,
+          "completed_line": 1088,
+          "output_line": 1089,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.472005
+        },
+        {
+          "call_id": "call_nyxa6cz70tolnks9e0va1vqq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1093,
+          "completed_line": 1096,
+          "output_line": 1097,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486362
+        },
+        {
+          "call_id": "call_1awmu4raglii34pqsy2ga250",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1101,
+          "completed_line": 1104,
+          "output_line": 1105,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.486592
+        },
+        {
+          "call_id": "call_mjeezp12uo4absx1lf87cxyr",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1109,
+          "completed_line": 1112,
+          "output_line": 1113,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.506561
+        },
+        {
+          "call_id": "call_3gke7j1f2flspjparrqtgfev",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1118,
+          "completed_line": 1121,
+          "output_line": 1122,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.49635
+        },
+        {
+          "call_id": "call_8eoo6bkb0x6kl9kzjs8131sb",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1126,
+          "completed_line": 1129,
+          "output_line": 1130,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.496414
+        },
+        {
+          "call_id": "call_2cgyhwhue8vvxq7jbhim0ufq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1134,
+          "completed_line": 1137,
+          "output_line": 1138,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479146
+        },
+        {
+          "call_id": "call_3376oohgl00yp5oxuvp1yqex",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1142,
+          "completed_line": 1145,
+          "output_line": 1146,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.480968
+        },
+        {
+          "call_id": "call_900vpqjqzu1bs872mihsa5km",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1150,
+          "completed_line": 1153,
+          "output_line": 1154,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.491083
+        },
+        {
+          "call_id": "call_lf04r0iham4q4cfczxnm4tar",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1158,
+          "completed_line": 1161,
+          "output_line": 1162,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.481689
+        },
+        {
+          "call_id": "call_a80vvrde2inpc1nuf8i6zhen",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1166,
+          "completed_line": 1169,
+          "output_line": 1170,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.532364
+        },
+        {
+          "call_id": "call_pfjqzsu8d0t54y44e8qej1wu",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1174,
+          "completed_line": 1177,
+          "output_line": 1178,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.502381
+        },
+        {
+          "call_id": "call_plqfmxsqggtaowkvqwtg2hr4",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1182,
+          "completed_line": 1185,
+          "output_line": 1186,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.541467
+        },
+        {
+          "call_id": "call_0v2clndu3qrhuwc18mzzjv41",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1190,
+          "completed_line": 1193,
+          "output_line": 1194,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.488122
+        },
+        {
+          "call_id": "call_3ldbwhyo0t6f9lznszbmqrvd",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1199,
+          "completed_line": 1202,
+          "output_line": 1203,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.508872
+        },
+        {
+          "call_id": "call_wjrgjq0asmde9zmaglx7lnfk",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1207,
+          "completed_line": 1210,
+          "output_line": 1211,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.480907
+        },
+        {
+          "call_id": "call_w5v9t67jsvyzzjz3o4dzrnyv",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1215,
+          "completed_line": 1218,
+          "output_line": 1219,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.493634
+        },
+        {
+          "call_id": "call_5rcvcvqfqe9w0m0epzneuhrv",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1223,
+          "completed_line": 1226,
+          "output_line": 1227,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.479697
+        },
+        {
+          "call_id": "call_oa2i9685hu6y3ba85uot28b8",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1231,
+          "completed_line": 1234,
+          "output_line": 1235,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.496432
+        },
+        {
+          "call_id": "call_fnb6gvptodhvkktl2zmcvvgy",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1239,
+          "completed_line": 1242,
+          "output_line": 1243,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.499825
+        },
+        {
+          "call_id": "call_0dtibcpkd9955v436ygint3l",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1247,
+          "completed_line": 1250,
+          "output_line": 1251,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.494691
+        },
+        {
+          "call_id": "call_2r0gdc77mjqgxfltvsrfx0q6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1255,
+          "completed_line": 1258,
+          "output_line": 1259,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.480664
+        },
+        {
+          "call_id": "call_pjw7xfrpn1q344msr5itnggd",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1263,
+          "completed_line": 1266,
+          "output_line": 1267,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.49949
+        },
+        {
+          "call_id": "call_r6wovj7z8il7roqv3040nkho",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1271,
+          "completed_line": 1274,
+          "output_line": 1275,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.542816
+        },
+        {
+          "call_id": "call_toawk366s1j3u5c26h2v62cq",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1280,
+          "completed_line": 1283,
+          "output_line": 1284,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.546268
+        },
+        {
+          "call_id": "call_tkmw9nn4g572n136b8io1ekm",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1288,
+          "completed_line": 1291,
+          "output_line": 1292,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.508429
+        },
+        {
+          "call_id": "call_cudteyarwlul26lgbt5bf4s7",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1296,
+          "completed_line": 1299,
+          "output_line": 1300,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.470396
+        },
+        {
+          "call_id": "call_gp9xpeaaqvpcxkg3vzn1kj94",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1304,
+          "completed_line": 1307,
+          "output_line": 1308,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.498087
+        },
+        {
+          "call_id": "call_rsfsq7czg1mh24hi51cewfcl",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1312,
+          "completed_line": 1315,
+          "output_line": 1316,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505473
+        },
+        {
+          "call_id": "call_ltmnef9w96newbzdch0shmj6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1320,
+          "completed_line": 1323,
+          "output_line": 1324,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.520885
+        },
+        {
+          "call_id": "call_86u67ov4vj9g61i2qqcwsp50",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1328,
+          "completed_line": 1331,
+          "output_line": 1332,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.487581
+        },
+        {
+          "call_id": "call_xnz185yespjlma3lojzncaqt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1336,
+          "completed_line": 1339,
+          "output_line": 1340,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.563698
+        },
+        {
+          "call_id": "call_ioctedqhe3ky06k7nthfr3i2",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1344,
+          "completed_line": 1347,
+          "output_line": 1348,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.51967
+        },
+        {
+          "call_id": "call_9g2q9ufcnfpincrye293942k",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1352,
+          "completed_line": 1355,
+          "output_line": 1356,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.516893
+        },
+        {
+          "call_id": "call_wadx0rr8f46x6l4jyjj9rrkj",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1361,
+          "completed_line": 1364,
+          "output_line": 1365,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.510758
+        },
+        {
+          "call_id": "call_uw0ysgcddcrpxjkqd3t98e2l",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1369,
+          "completed_line": 1372,
+          "output_line": 1373,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.501884
+        },
+        {
+          "call_id": "call_66iu1n5jkq6t0wqp9p38rw69",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1377,
+          "completed_line": 1380,
+          "output_line": 1381,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.494793
+        },
+        {
+          "call_id": "call_9pnqzhqu4aua1jdv8pwuf04q",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1385,
+          "completed_line": 1388,
+          "output_line": 1389,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.511983
+        },
+        {
+          "call_id": "call_oqpeksa4jaa07trjks2ere3f",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1393,
+          "completed_line": 1396,
+          "output_line": 1397,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.504297
+        },
+        {
+          "call_id": "call_cu1pblw6geabmf9pcyvukx2k",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1401,
+          "completed_line": 1404,
+          "output_line": 1405,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.516361
+        },
+        {
+          "call_id": "call_3xr4g9szwfd7m6xta94iql9s",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1409,
+          "completed_line": 1412,
+          "output_line": 1413,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.522295
+        },
+        {
+          "call_id": "call_gl6is2meav99s6dxtv9f1i96",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1417,
+          "completed_line": 1420,
+          "output_line": 1421,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.519746
+        },
+        {
+          "call_id": "call_snxl26sdc8inw6f5y42ejvex",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1425,
+          "completed_line": 1428,
+          "output_line": 1429,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.515121
+        },
+        {
+          "call_id": "call_g9ztmpv4jb3dvg0v9avrjq6z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1433,
+          "completed_line": 1436,
+          "output_line": 1437,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.569952
+        },
+        {
+          "call_id": "call_0pzlajjifztxlabac742ef6h",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1442,
+          "completed_line": 1445,
+          "output_line": 1446,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.534748
+        },
+        {
+          "call_id": "call_tswa3vhrbkpzsymxi9hd3o70",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1450,
+          "completed_line": 1453,
+          "output_line": 1454,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.526309
+        },
+        {
+          "call_id": "call_nqsg15ro43bykbhab5sz5ztf",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1458,
+          "completed_line": 1461,
+          "output_line": 1462,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.490321
+        },
+        {
+          "call_id": "call_7plo1lt7e1yhlwi8f7brtwgh",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1466,
+          "completed_line": 1469,
+          "output_line": 1470,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505184
+        },
+        {
+          "call_id": "call_k28ce7t6amkyc586256mecri",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1474,
+          "completed_line": 1477,
+          "output_line": 1478,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.518972
+        },
+        {
+          "call_id": "call_7xxbx6oc037eyzjqullgk89k",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1482,
+          "completed_line": 1485,
+          "output_line": 1486,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.505998
+        },
+        {
+          "call_id": "call_8rbbcvhdt869pscbdw6vwqis",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1490,
+          "completed_line": 1493,
+          "output_line": 1494,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.540357
+        },
+        {
+          "call_id": "call_jw0qhrr8esble8plhpx2yfr0",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1498,
+          "completed_line": 1501,
+          "output_line": 1502,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.551539
+        },
+        {
+          "call_id": "call_mncem0se1o9yb0xm4gyh7uk6",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1506,
+          "completed_line": 1509,
+          "output_line": 1510,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.509103
+        },
+        {
+          "call_id": "call_3u37i0vxxk0sy20ae7h6wpmr",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1514,
+          "completed_line": 1517,
+          "output_line": 1518,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.489363
+        },
+        {
+          "call_id": "call_pgqsxmg6qtwsi9japotiqe2m",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1523,
+          "completed_line": 1526,
+          "output_line": 1527,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.507011
+        },
+        {
+          "call_id": "call_v4xpvzqwrcq8m27j7wrrn9r9",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1531,
+          "completed_line": 1534,
+          "output_line": 1535,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.526297
+        },
+        {
+          "call_id": "call_0bvfdjo4w13kvttzkz2zz1il",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1539,
+          "completed_line": 1542,
+          "output_line": 1543,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.516298
+        },
+        {
+          "call_id": "call_5xkf951yw925fauxln3aqumo",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1547,
+          "completed_line": 1550,
+          "output_line": 1551,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.511393
+        },
+        {
+          "call_id": "call_95na30vyefocqc77lyqo5u8z",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1555,
+          "completed_line": 1558,
+          "output_line": 1559,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.548476
+        },
+        {
+          "call_id": "call_48j2w5lwx9eme98hry8eh0qn",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1563,
+          "completed_line": 1566,
+          "output_line": 1567,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.531757
+        },
+        {
+          "call_id": "call_8l76mlcuvc1nj1c6ge0xkk4m",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1571,
+          "completed_line": 1574,
+          "output_line": 1575,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.509519
+        },
+        {
+          "call_id": "call_53xalyjbfvg3i2yq8u6o0rgg",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1579,
+          "completed_line": 1582,
+          "output_line": 1583,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.495676
+        },
+        {
+          "call_id": "call_eac88fg8uq7kqamc38dh7tgy",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1587,
+          "completed_line": 1590,
+          "output_line": 1591,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.498525
+        },
+        {
+          "call_id": "call_m70ldudcabyyqyt1cx2biqkt",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1595,
+          "completed_line": 1598,
+          "output_line": 1599,
+          "requested_seconds": 300.0,
+          "upper_bound_seconds": 300.544751
+        },
+        {
+          "call_id": "call_4ssxc0fljvy2yp0k08ngsknx",
+          "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T07-07-59-01a21f43-fd44-7623-b5fc-7a221e13c5a6.jsonl",
+          "call_line": 1604,
+          "completed_line": 1607,
+          "output_line": 1608,
+          "requested_seconds": 150.0,
+          "upper_bound_seconds": 150.521104
+        }
+      ]
+    }
+  ],
+  "usage": [
+    {
+      "session_id": "01a21dfe-5f3a-7bf0-b583-0799795266db",
+      "calls": 12,
+      "totals": {
+        "input_tokens": 242444,
+        "output_tokens": 5581,
+        "cached_input_tokens": 221696,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 1414
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/prepare/events.jsonl",
+      "first_timestamp": "2026-11-27T17:12:20.530Z",
+      "last_timestamp": "2026-11-27T17:13:33.575Z"
+    },
+    {
+      "session_id": "01a21dff-84e7-78b1-90d3-1cc5ad80a246",
+      "calls": 34,
+      "totals": {
+        "input_tokens": 2445857,
+        "output_tokens": 38547,
+        "cached_input_tokens": 2334720,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 21189
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/requirement_plan/events.jsonl",
+      "first_timestamp": "2026-11-27T17:13:35.663Z",
+      "last_timestamp": "2026-11-27T17:21:53.360Z"
+    },
+    {
+      "session_id": "01a21e07-255b-7ce1-a543-270dc8936ffa",
+      "calls": 36,
+      "totals": {
+        "input_tokens": 1795826,
+        "output_tokens": 26208,
+        "cached_input_tokens": 1714944,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 15359
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/implement/events.jsonl",
+      "first_timestamp": "2026-11-27T17:21:55.734Z",
+      "last_timestamp": "2026-11-27T17:28:08.688Z"
+    },
+    {
+      "session_id": "01a21e0c-e122-7ad0-9cb9-75257aba9419",
+      "calls": 67,
+      "totals": {
+        "input_tokens": 6241479,
+        "output_tokens": 37697,
+        "cached_input_tokens": 6087424,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 12814
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/ci_test/events.jsonl",
+      "first_timestamp": "2026-11-27T17:28:11.253Z",
+      "last_timestamp": "2026-11-27T19:11:08.997Z"
+    },
+    {
+      "session_id": "01a21e6b-2d9a-78a3-b436-4eee84fe6c38",
+      "calls": 79,
+      "totals": {
+        "input_tokens": 5036319,
+        "output_tokens": 31165,
+        "cached_input_tokens": 4894464,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 11952
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/ab_validate/events.jsonl",
+      "first_timestamp": "2026-11-27T19:11:11.395Z",
+      "last_timestamp": "2026-11-27T23:07:58.005Z"
+    },
+    {
+      "session_id": "01a21f43-fd44-7623-b5fc-7a221e13c5a6",
+      "calls": 205,
+      "totals": {
+        "input_tokens": 23674838,
+        "output_tokens": 65197,
+        "cached_input_tokens": 23320576,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 15253
+      },
+      "matches_last_turn_token_usage": true,
+      "matches_runner_turn_completed": true,
+      "runner_stream": "evidences/dev-flow/code-flow/run-wcann9z0/cd_release/events.jsonl",
+      "first_timestamp": "2026-11-27T23:08:00.300Z",
+      "last_timestamp": "2026-11-28T13:35:23.934Z"
+    }
+  ],
+  "notes": [
+    "六个 runner 阶段 thread_id 与全部归档会话一一对应，均有正常 task_complete 和 turn.completed。",
+    "全部实际平台任务为六个去重 task ID；幂等重复创建和轮询未产生新尝试。",
+    "显式等待均逐条核对 CommandExecution exit_code=0；工具调用范围仅作等待上界。",
+    "Completion 启用及专属日志覆盖未知；没有将业务 gate.json 或 TaskUpdate blockedBy 当作 Completion 拦截。"
+  ],
+  "ab_cd_window_unassigned_sleep_calls": [],
+  "baseline_manifest_mismatches_to_case": [],
+  "baseline_files": 89
+}

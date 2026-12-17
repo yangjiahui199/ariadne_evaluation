@@ -1,0 +1,209 @@
+changes.diff
+changes.jsonl
+gate.json
+implementation.json
+input.json
+logs
+result.json
+source.json
+---DIFF---
+diff --git a/README.md b/README.md
+index 0018dc7..e0edd7d 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,68 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to map
++
++When decoding a struct into a `map[string]interface{}`, only structs (values or
++pointers) whose type declares configuration tags are recursively expanded into
++a nested map. The outer key is decided by the field's tag (or the field name
++when no tag is present), and the inner keys are decided by the inner struct's
++tags.
++
++Leaf values are preserved as-is and are not dereferenced or expanded: time
++types (such as `time.Time`, whether used as a value or a pointer), scalar
++pointers (such as `*int` or `*string`), and structs that do not declare any
++configuration tags. A nil pointer is kept as-is and never dereferenced, so
++decoding a struct that contains nil pointer fields does not panic.
++
++This also applies inside embedded containers flattened with `,squash`: a
++non-nil tagged struct pointer inside a squashed embedded struct is still
++recursively expanded into a nested map, while the squash semantics for the
++container itself are preserved.
++
++The tag name read for this behavior is controlled by `DecoderConfig.TagName`
++(defaults to `mapstructure`), so the struct fields' tags are matched against
++that tag name rather than a hardcoded default.
++
++For example:
++
++```go
++type Inner struct {
++	Value string `mapstructure:"value"`
++}
++
++// Plain declares no mapstructure tags, so it is treated as a leaf value.
++type Plain struct {
++	A int
++	B string
++}
++
++type Outer struct {
++	Tagged *Inner    `mapstructure:"tagged"` // non-nil tagged pointer → nested map
++	Empty  *Inner    `mapstructure:"empty"`  // nil pointer → kept as-is
++	Leaf   Plain     `mapstructure:"leaf"`   // untagged struct → kept as-is
++	When   time.Time `mapstructure:"when"`   // time value → kept as-is
++}
++
++when := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
++
++var result map[string]interface{}
++Decode(Outer{
++	Tagged: &Inner{Value: "foo"},
++	Leaf:   Plain{A: 1, B: "x"},
++	When:   when,
++}, &result)
++
++// result is equivalent to:
++//
++//	map[string]interface{}{
++//	    "tagged": map[string]interface{}{"value": "foo"},
++//	    "empty":  (*Inner)(nil),
++//	    "leaf":   Plain{A: 1, B: "x"},
++//	    "when":   when,
++//	}
++```
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..e11dcce 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -86,6 +86,39 @@
+ // DecoderConfig has a field that changes the behavior of mapstructure
+ // to always squash embedded structs.
+ //
++// Struct to Map
++//
++// When decoding from a struct to a map, only structs (values or pointers)
++// whose type declares configuration tags are recursively expanded into a
++// nested map. The outer key is decided by the field's tag (or the field
++// name when no tag is present), and the inner keys are decided by the inner
++// struct's tags. For example:
++//
++//     type Inner struct {
++//         Value string `mapstructure:"value"`
++//     }
++//
++//     type Outer struct {
++//         Inner *Inner `mapstructure:"inner"`
++//     }
++//
++// Decoding Outer{Inner: &Inner{Value: "foo"}} into a map[string]interface{}
++// produces:
++//
++//     map[string]interface{}{
++//         "inner": map[string]interface{}{"value": "foo"},
++//     }
++//
++// Leaf values are preserved as-is and are not dereferenced or expanded:
++// time types (such as time.Time, whether used as a value or a pointer),
++// scalar pointers (such as *int or *string), and structs that do not
++// declare any configuration tags. A nil pointer is kept as-is and never
++// dereferenced, so decoding a struct that contains nil pointer fields does
++// not panic. This also applies inside embedded containers flattened with
++// ,squash: a non-nil tagged struct pointer inside a squashed embedded
++// struct is still recursively expanded into a nested map, while the squash
++// semantics for the container itself are preserved.
++//
+ // Remainder Values
+ //
+ // If there are any unmapped keys in the source value, mapstructure by
+@@ -923,8 +956,14 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			squash = !squash && strings.Index(tagValue[index+1:], "squash") != -1
+ 			if squash {
+ 				// When squashing, the embedded type can be a pointer to a struct.
+-				if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct {
+-					v = v.Elem()
++				if v.Kind() == reflect.Ptr {
++					if v.IsNil() {
++						// A nil pointer cannot be squashed; skip it safely.
++						continue
++					}
++					if v.Elem().Kind() == reflect.Struct {
++						v = v.Elem()
++					}
+ 				}
+ 
+ 				// The final type must be a struct
+@@ -943,6 +982,20 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
++			// Only structs whose type declares configuration tags are
++			// recursively expanded into a nested map. Untagged structs
++			// (for example time.Time) are leaf values and are kept as-is
++			// instead of being turned into a nested map. Squashed embedded
++			// structs keep their existing flattening behavior, and a
++			// configured decode hook may still want to transform untagged
++			// structs, so the previous expansion behavior is preserved when
++			// a hook is present.
++			if !squash && d.config.DecodeHook == nil &&
++				!d.structHasMapstructureTags(v.Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
++
+ 			x := reflect.New(v.Type())
+ 			x.Elem().Set(v)
+ 
+@@ -976,6 +1029,40 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 				valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
+ 			}
+ 
++		case reflect.Ptr:
++			// A pointer to a struct whose type declares mapstructure tags is
++			// recursively expanded into a nested map. This keeps the inner
++			// keys (decided by the inner struct's tags) instead of storing the
++			// raw pointer value. Nil pointers, scalar pointers (e.g. *int or
++			// *string) and pointers to untagged structs (e.g. *time.Time) are
++			// leaf values and are kept as-is without being dereferenced.
++			if v.IsNil() || v.Elem().Kind() != reflect.Struct ||
++				!d.structHasMapstructureTags(v.Elem().Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
++
++			x := reflect.New(v.Elem().Type())
++			x.Elem().Set(v.Elem())
++
++			vType := valMap.Type()
++			vKeyType := vType.Key()
++			vElemType := vType.Elem()
++			mType := reflect.MapOf(vKeyType, vElemType)
++			vMap := reflect.MakeMap(mType)
++
++			addrVal := reflect.New(vMap.Type())
++			reflect.Indirect(addrVal).Set(vMap)
++
++			err := d.decode(keyName, x.Interface(), reflect.Indirect(addrVal))
++			if err != nil {
++				return err
++			}
++
++			vMap = reflect.Indirect(addrVal)
++
++			valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
++
+ 		default:
+ 			valMap.SetMapIndex(reflect.ValueOf(keyName), v)
+ 		}
+@@ -988,6 +1075,21 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 

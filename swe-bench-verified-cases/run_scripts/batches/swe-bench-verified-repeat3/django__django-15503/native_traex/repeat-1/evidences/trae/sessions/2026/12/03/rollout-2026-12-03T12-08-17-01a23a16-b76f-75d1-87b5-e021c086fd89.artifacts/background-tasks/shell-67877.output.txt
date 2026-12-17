@@ -1,0 +1,87 @@
+diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py
+index fdca700..ea57176 100644
+--- a/django/db/models/fields/json.py
++++ b/django/db/models/fields/json.py
+@@ -172,7 +172,19 @@ class ContainedBy(PostgresOperatorLookup):
+ class HasKeyLookup(PostgresOperatorLookup):
+     logical_operator = None
+ 
+-    def as_sql(self, compiler, connection, template=None):
++    def compile_json_path_final_key(self, key_transform):
++        # Compile the final key without interpreting ints as array elements.
++        return ".%s" % json.dumps(key_transform)
++
++    def as_sql(
++        self,
++        compiler,
++        connection,
++        template=None,
++        final_key_compiler=None,
++    ):
++        if final_key_compiler is None:
++            final_key_compiler = self.compile_json_path_final_key
+         # Process JSON path from the left-hand side.
+         if isinstance(self.lhs, KeyTransform):
+             lhs, lhs_params, lhs_key_transforms = self.lhs.preprocess_lhs(
+@@ -193,11 +205,14 @@ class HasKeyLookup(PostgresOperatorLookup):
+                 *_, rhs_key_transforms = key.preprocess_lhs(compiler, connection)
+             else:
+                 rhs_key_transforms = [key]
++            *rhs_key_transforms, final_key = rhs_key_transforms
++            rhs_json_path = compile_json_path(rhs_key_transforms, include_root=False)
++            rhs_json_path += final_key_compiler(final_key)
+             rhs_params.append(
+                 "%s%s"
+                 % (
+                     lhs_json_path,
+-                    compile_json_path(rhs_key_transforms, include_root=False),
++                    rhs_json_path,
+                 )
+             )
+         # Add condition for each key.
+@@ -210,9 +225,12 @@ class HasKeyLookup(PostgresOperatorLookup):
+             compiler, connection, template="JSON_CONTAINS_PATH(%s, 'one', %%s)"
+         )
+ 
+-    def as_oracle(self, compiler, connection):
++    def as_oracle(self, compiler, connection, **kwargs):
+         sql, params = self.as_sql(
+-            compiler, connection, template="JSON_EXISTS(%s, '%%s')"
++            compiler,
++            connection,
++            template="JSON_EXISTS(%s, '%%s')",
++            **kwargs,
+         )
+         # Add paths directly into SQL because path expressions cannot be passed
+         # as bind variables on Oracle.
+@@ -386,11 +404,21 @@ class KeyTransformTextLookupMixin:
+ 
+ class KeyTransformIsNull(lookups.IsNull):
+     # key__isnull=False is the same as has_key='key'
++    @staticmethod
++    def _compile_json_path_final_key(key_transform):
++        # The key is a part of a JSON path, so numeric keys must be
++        # interpreted as array indexes.
++        return compile_json_path([key_transform], include_root=False)
++
+     def as_oracle(self, compiler, connection):
+         sql, params = HasKey(
+             self.lhs.lhs,
+             self.lhs.key_name,
+-        ).as_oracle(compiler, connection)
++        ).as_oracle(
++            compiler,
++            connection,
++            final_key_compiler=self._compile_json_path_final_key,
++        )
+         if not self.rhs:
+             return sql, params
+         # Column doesn't have a key or IS NULL.
+@@ -405,6 +433,7 @@ class KeyTransformIsNull(lookups.IsNull):
+             compiler,
+             connection,
+             template=template,
++            final_key_compiler=self._compile_json_path_final_key,
+         )
+ 
+ 

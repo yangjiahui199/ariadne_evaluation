@@ -1,0 +1,1 @@
+已收到。背景已记录：后续改动仅限 `cmp/cmpopts/sort.go`、`cmp/internal/function/func.go` 及相关 `cmp/cmpopts` 测试，保持依赖与不相关行为不变；本轮不改代码、不启动任务。

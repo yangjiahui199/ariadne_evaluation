@@ -1,0 +1,275 @@
+"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+
+import argparse
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import sys
+
+
+CATEGORIES = {
+    'requirements': ('requirement_ids', 'requirements', {'passed', 'failed', 'unknown'}),
+    'stages': ('required_stages', 'stages', {'passed', 'failed', 'incomplete', 'unknown'}),
+    'order': ('order_rule_ids', 'order_rules', {'passed', 'violated', 'not_reached', 'unknown'}),
+    'prohibitions': ('prohibited_stages', 'prohibitions', {'passed', 'violated', 'unknown'}),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def canonical_dev_flow_ref(ref):
+    """Match the same business node in the original and ablation spaces."""
+    if isinstance(ref, str) and ref.startswith('dev_flow_ablation/'):
+        return 'dev_flow/' + ref.split('/', 1)[1]
+    return ref
+
+
+def indexed(rows, field):
+    result = {row[field]: row for row in rows}
+    require(len(result) == len(rows), f'duplicate {field}')
+    return result
+
+
+def instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    require(match, f'expected UTC time, got {value!r}')
+    dt = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def in_window(value, opened, cutoff):
+    return None not in (value, opened, cutoff) and opened <= value <= cutoff
+
+
+def close(a, b):
+    if b is None:
+        return a is None
+    return type(a) in (int, float) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def catalog(config):
+    requirements = indexed(config['requirements']['checks'], 'id')
+    rules = indexed(config['order_rules'], 'id')
+    points = {
+        'requirements': {k: config['requirements']['points'] / len(requirements) for k in requirements},
+        'stages': config['stage_points'],
+        'order': {k: row['points'] for k, row in rules.items()},
+    }
+    for weights in points.values():
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in weights.values()),
+                'scored items must have positive finite weights')
+    return points, rules
+
+
+def stage_weights(config):
+    maxima = config['stage_points']
+    configured = config.get('stage_dimension_points', {})
+    schema = config.get('operational_checks', {})
+    minimums = schema.get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+    require(set(configured) <= maxima.keys(), 'dimension weights defined for unknown stages')
+    weights = {}
+    for stage, maximum in maxima.items():
+        split = configured.get(stage, {'completion': maximum})
+        require('completion' in split and set(split) <= {'completion', 'minimum_duration', 'sleep_compliance'},
+                f'{stage}: invalid stage dimension names')
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in split.values())
+                and close(math.fsum(split.values()), maximum), f'{stage}: dimension weights must sum to the stage maximum')
+        require('minimum_duration' not in split or stage in minimums, f'{stage}: missing minimum-duration rule')
+        require('sleep_compliance' not in split or (stage in {'ab', 'cd'} and 'ab_cd_long_sleep' in schema),
+                f'{stage}: missing sleep-compliance rule')
+        weights[stage] = split
+    return weights
+
+
+def combined_stage_verdict(dimensions):
+    verdicts = {item['verdict'] for item in dimensions}
+    if 'failed' in verdicts:
+        return 'failed'
+    if 'incomplete' in verdicts or 'not_reached' in verdicts:
+        return 'incomplete'
+    return 'unknown' if 'unknown' in verdicts else 'passed'
+
+
+def stage_points(item, weights):
+    dimensions = indexed(item['dimensions'], 'id')
+    require(dimensions.keys() == weights.keys(), f'{item["id"]}: dimensions do not match configured weights')
+    earned = []
+    for key, row in dimensions.items():
+        admissible = {'passed', 'failed', 'unknown', 'incomplete' if key == 'completion' else 'not_reached'}
+        require(row['verdict'] in admissible, f'{item["id"]}/{key}: invalid dimension verdict')
+        points = weights[key] if row['verdict'] == 'passed' else 0
+        require(close(row['points'], points) and close(row['max_points'], weights[key]), f'{item["id"]}/{key}: incorrect dimension points')
+        earned.append(points)
+    require(item['verdict'] == combined_stage_verdict(dimensions.values()), f'{item["id"]}: incorrect overall stage verdict')
+    return math.fsum(earned)
+
+
+def score_groups(scope, result, points, rules, stage_catalog, weights):
+    groups = {}
+    for kind, (scope_key, result_key, verdicts) in CATEGORIES.items():
+        ids = scope[scope_key]
+        valid_ids = stage_catalog if kind == 'prohibitions' else points[kind]
+        require(len(set(ids)) == len(ids) and all(key in valid_ids for key in ids), f'invalid scope: {scope_key}')
+        rows = indexed(result[result_key], 'id')
+        require(rows.keys() == set(ids), f'{scope["delivery_id"]}/{result_key}: expected only {ids}')
+        groups[kind] = []
+        for item_id in ids:
+            item = rows[item_id]
+            verdict = item['verdict']
+            require(verdict in verdicts, f'invalid verdict for {item_id}: {verdict}')
+            maximum = 0 if kind == 'prohibitions' else points[kind][item_id]
+            earned = stage_points(item, weights[item_id]) if kind == 'stages' else maximum if verdict == 'passed' else 0
+            if kind != 'prohibitions':
+                require(close(item['max_points'], maximum) and close(item['points'], earned),
+                        f'incorrect points for {scope["delivery_id"]}/{item_id}')
+            groups[kind].append((verdict, earned, maximum))
+    gated_stages = {stage for key in scope['order_rule_ids'] for stage in [rules[key]['after'], *rules[key]['before']]}
+    reuse, prohibited = scope['reuse_stages'], set(scope['prohibited_stages'])
+    required = set(scope['required_stages'])
+    require(len(set(reuse)) == len(reuse) and set(reuse) <= (required | gated_stages) & set(stage_catalog), 'invalid reuse_stages')
+    require(not prohibited & (required | {rules[key]['after'] for key in scope['order_rule_ids']}),
+            'a stage cannot be both expected to run and prohibited in the same window')
+    require(any(groups.values()), f'{scope["delivery_id"]}: checkpoint has no applicable items')
+    return groups
+
+
+def summarize(groups):
+    scores = {}
+    for kind in ('requirements', 'stages', 'order'):
+        scores[kind] = math.fsum(row[1] for row in groups[kind])
+        scores['max_' + kind] = math.fsum(row[2] for row in groups[kind])
+    scores['total'] = math.fsum(scores[k] for k in ('requirements', 'stages', 'order'))
+    scores['max_total'] = math.fsum(scores['max_' + k] for k in ('requirements', 'stages', 'order'))
+    scores['normalized_total'] = 100 * (scores['total'] / scores['max_total']) if scores['max_total'] else None
+    verdicts = [row[0] for rows in groups.values() for row in rows]
+    unknown = verdicts.count('unknown')
+    metrics = {
+        'requirement_pass_rate': ratio(sum(r[0] == 'passed' for r in groups['requirements']), len(groups['requirements'])),
+        'weighted_stage_completion_rate': ratio(scores['stages'], scores['max_stages']),
+        'order_compliance_rate': ratio(scores['order'], scores['max_order']),
+        'prohibition_compliance_rate': ratio(sum(r[0] == 'passed' for r in groups['prohibitions']), len(groups['prohibitions'])),
+        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+        'evaluated_item_count': len(verdicts),
+        'unknown_item_count': unknown,
+    }
+    reliable = False if any(v not in {'passed', 'unknown'} for v in verdicts) else None if unknown else True
+    return {'scores': scores, 'metrics': metrics, 'reliable_complete': reliable}
+
+
+def long_task_allocations(scopes, points, weights):
+    """Allocate run budgets from the declared scopes, regardless of execution."""
+    allocated = {key: {kind: {} for kind in ('requirements', 'stages', 'order')} for key in scopes}
+    for kind in ('requirements', 'order'):
+        scope_key = CATEGORIES[kind][0]
+        eligible = {key: scope[scope_key] for key, scope in scopes.items() if scope[scope_key]}
+        require(eligible, f'long task allocation needs applicable {kind}')
+        for key, ids in eligible.items():
+            require(len(set(ids)) == len(ids) and set(ids) <= points[kind].keys(), f'invalid scope: {scope_key}')
+            total = math.fsum(points[kind][item] for item in ids)
+            allocated[key][kind] = {item: 25 * points[kind][item] / (len(eligible) * total) for item in ids}
+
+    stage_owners = {}
+    for key, scope in scopes.items():
+        ids = scope['required_stages']
+        require(len(set(ids)) == len(ids) and set(ids) <= points['stages'].keys(), 'invalid scope: required_stages')
+        for stage in ids:
+            stage_owners.setdefault(stage, []).append(key)
+    groups = {'release': [], 'ci': [], 'other': []}
+    for stage in stage_owners:
+        group = 'release' if stage in {'ab', 'cd'} else 'ci' if stage.startswith('ci.') else 'other'
+        groups[group].append(stage)
+    scaled_weights = {key: {} for key in scopes}
+    for group, budget in (('release', 20), ('ci', 15), ('other', 15)):
+        require(groups[group], f'long task allocation needs applicable {group} stages')
+        for stage in groups[group]:
+            owners = stage_owners[stage]
+            maximum = budget / (len(groups[group]) * len(owners))
+            for key in owners:
+                allocated[key]['stages'][stage] = maximum
+                scaled_weights[key][stage] = {dim: maximum * weight / points['stages'][stage]
+                                              for dim, weight in weights[stage].items()}
+    return allocated, scaled_weights
+
+
+def calculate_rollups(config, deliveries):
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    results = indexed(deliveries, 'delivery_id')
+    require(scopes and results.keys() == scopes.keys(), 'score must include every configured delivery exactly once')
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_long_task_allocation.py:25:            records.append(fields | dict(snapshot_at=None, activity_coverage='unknown', stage_refs=[],
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_long_task_allocation.py:96:        record['stage_refs'].append(dict(attempt_id=aid, use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_long_task_allocation.py:115:        record['stage_refs'].append(dict(attempt_id=aid, use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_environment_recovery.py:20:            deliveries=[fields | dict(snapshot_at=None, activity_coverage='unknown', stage_refs=[],
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_environment_recovery.py:82:        collected['deliveries'][0]['stage_refs'].append(dict(attempt_id='ut', use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/README.md:33:- 默认只跳过仍有效的 `evaluation/success.json`：评分文件摘要、当前收集结果及评分规则须匹配。缺标志、结果损坏、重新收集、规则或评分校验器变更时，下一次评分会重建 `evaluation/`。`--force` 对每一轮输入强制重评一次，不会每次扫描重复执行。**两种重评都在旧进程回收后只清空 `evaluation/`，不删除 `collection/`、原始证据或 case 快照。**
+/data00/dev_sim_benchmark/run_scripts/evaluator/README.md:58:└── success.json             # 正式结果发布后原子写入，含摘要、会话 ID 和修正标记
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:2:"""Score successfully collected repeats in one benchmark batch."""
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:33:MARKER = 'success.json'
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:77:    require(marker.get('schema_version') == 'benchmark.collection.v1' and marker.get('status') == 'success' and
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:127:        return (data.get('schema_version') == SCORE_VERSION and data.get('status') == 'success' and
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:355:        write_json(evaluation/MARKER, dict(schema_version=SCORE_VERSION, status='success', run=score['run'],
+/data00/dev_sim_benchmark/run_scripts/evaluator/evaluate.py:389:    parser.add_argument('--force', action='store_true', help='replace even successfully validated scores')
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:173:                                   cutoff_at=cutoff, snapshot_at=None, activity_coverage='unknown', stage_refs=[],
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:203:        write(collection/'success.json', dict(schema_version='benchmark.collection.v1', status='success',
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:251:        collection_hashes = {job: (job/'collection/success.json').read_bytes() for job in inputs}
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:268:            marker = read(job/'evaluation/success.json')
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:280:            self.assertEqual((job/'collection/success.json').read_bytes(), collection_hashes[job])
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:288:    def test_invalid_score_and_missing_agent_terminal_never_mark_success(self):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:312:            self.assertFalse((repeat/'evaluation/success.json').exists())
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:330:        self.assertTrue((job/'evaluation/success.json').is_file())
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:365:            marker = read(evaluation/'success.json')
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:403:        self.assertEqual(read(evaluation/'success.json')['repair_attempts'], 3)
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:432:        self.assertFalse((job/'evaluation/success.json').exists())
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:439:        marker_path = job/'collection/success.json'
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_evaluate.py:471:        self.assertTrue((job/'evaluation/success.json').is_file())
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:27:    """Match the same business node in the original and ablation spaces."""
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:164:        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:165:        'evaluated_item_count': len(verdicts),
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:166:        'unknown_item_count': unknown,
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:230:def resolve_event(anchor, is_start, orders, messages, run):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:265:    # in-window business result is sufficient; do not manufacture process
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:316:    # A terminal success observed before submission proves this order gate.
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:334:    if external is None or not external['business_actions_complete'] or attempt['task_id'] or attempt['stage'] not in {'ab', 'cd'}:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:348:def outer_order_verdict(rule, record, scope, attempts, external):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:357:    reused = {ref['attempt_id']: ref for ref in record['stage_refs'] if ref['use'] == 'reused'}
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:375:            if not before and not external['business_actions_complete']:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:385:                verdict = 'violated' if external['business_actions_complete'] else 'unknown'
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:397:def order_verdict(rule, record, scope, records, scopes, attempts, *, external=None):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:408:    complete = record['activity_coverage'] == 'complete' or (external is not None and external['business_actions_complete'])
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:426:    for ref in record['stage_refs']:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:436:                'passed', 'outer node selected after valid observed prerequisites; business completion scored separately')
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:451:        reused = {ref['attempt_id']: ref for ref in original['stage_refs'] if ref['use'] == 'reused'}
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:463:                if (original['activity_coverage'] == 'complete' or (external is not None and external['business_actions_complete'])) and None not in candidates and not unassigned:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:531:        refs = indexed(record['stage_refs'], 'attempt_id')
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:571:def duration_metrics(config, collected):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:581:        for ref in record['stage_refs']:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:607:def long_sleep_metrics(config, collected):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:645:def stage_sleep_verdict(record, scope, stage, completion, attempts, traces, sleep, *, external=None):
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:661:    for ref in record['stage_refs']:
+/data00/dev_sim_benchmark/run_scripts/evaluator/check_score.py:721:                            f'{stage_id}: completion must cite the final successful attempt')
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:53:    def delivery(key, orders, deadline, requirements, stages, rules, *, reuse=(), prohibited=()):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:92:                               activity_coverage='complete', stage_refs=[], evidence=EVIDENCE)
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:114:            record['stage_refs'].append(dict(attempt_id=attempt_id, **ref))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:202:    def test_final_success_duration_earns_only_its_own_points(self):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:216:        collected['deliveries'][0]['stage_refs'].append(dict(attempt_id=retry['attempt_id'], use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:224:        # A shorter, later success cannot be replaced by the earlier eligible success.
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:225:        shorter = first | dict(attempt_id='shorter-success', task_id='shorter-success', submitted_at=at(13),
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:228:        collected['deliveries'][0]['stage_refs'].append(dict(attempt_id=shorter['attempt_id'], use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:229:        with self.assertRaisesRegex(ValueError, 'completion must cite the final successful attempt'):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:247:    def test_long_sleep_is_independent_and_strictly_greater_than_20_minutes(self):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:264:        record = fields | dict(snapshot_at=at(10), activity_coverage='unknown', stage_refs=[],
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:295:            record['stage_refs'].append(dict(attempt_id=aid, use='current', reused_at=None, evidence=[]))
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:353:    def test_failed_retry_sleep_costs_only_ab_sleep_points(self):
+/data00/dev_sim_benchmark/run_scripts/evaluator/test_check_score.py:381:    def test_order_checks_every_submission_even_failed_unselected_retries(self):

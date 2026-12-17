@@ -1,0 +1,167 @@
+On branch master
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.rst
+	modified:   src/packaging/_parser.py
+	modified:   tests/test_requirements.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	.ariadne/
+	.claude/
+	.codex/
+	.trae/
+	artifacts/
+
+no changes added to commit (use "git add" and/or "git commit -a")
+=====DIFF=====
+ CHANGELOG.rst              |  6 +++++
+ src/packaging/_parser.py   | 28 +++++++++++++++++++++
+ tests/test_requirements.py | 63 ++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 97 insertions(+)
+=====FULL DIFF=====
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index e9bb15a..c6ff914 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -8,6 +8,12 @@ Removals:
+ 
+ * Drop support for EOL Python 3.9. (:pull:`1263`)
+ 
++Fixes for requirements and markers:
++
++* Fix parsing of requirements that mix an arbitrary version (``===``) with a
++  space-separated specifier, such as ``example===custom,>= 1``, so the
++  operator and version after the arbitrary version are separated correctly.
++
+ 26.3 - 2026-08-03
+ ~~~~~~~~~~~~~~~~~
+ 
+diff --git a/src/packaging/_parser.py b/src/packaging/_parser.py
+index dc1b3b4..d227939 100644
+--- a/src/packaging/_parser.py
++++ b/src/packaging/_parser.py
+@@ -309,6 +309,21 @@ def _try_parse_specifier_set(tokenizer: Tokenizer) -> SpecifierSet | None:
+     return specifiers
+ 
+ 
++def _specifier_after_comma(tokenizer: Tokenizer, comma_position: int) -> bool:
++    """Return whether the comma at ``comma_position`` separates specifiers.
++
++    The arbitrary-version alternative of the ``SPECIFIER`` token accepts
++    commas, so ``===custom,>= 1`` tokenizes as a single token that swallows
++    the comma and the following operator. The comma is a separator when a
++    valid specifier follows it, allowing optional whitespace between them.
++    """
++    position = comma_position + 1
++    whitespace = tokenizer.rules["WS"].match(tokenizer.source, position)
++    if whitespace is not None:
++        position = whitespace.end()
++    return tokenizer.rules["SPECIFIER"].match(tokenizer.source, position) is not None
++
++
+ def _parse_version_many(tokenizer: Tokenizer) -> str | SpecifierSet:
+     """
+     version_many = (SPECIFIER (WS? COMMA WS? SPECIFIER)*)?
+@@ -323,6 +338,19 @@ def _parse_version_many(tokenizer: Tokenizer) -> str | SpecifierSet:
+     while tokenizer.check("SPECIFIER"):
+         span_start = tokenizer.position
+         specifier = tokenizer.read().text
++
++        # The arbitrary-version alternative of ``SPECIFIER`` accepts commas,
++        # so ``===custom,>= 1`` is tokenized as ``===custom,>=``, swallowing
++        # the comma and the following operator. Split it back into the
++        # arbitrary version and a specifier separator so the next specifier
++        # can be parsed from the source.
++        if specifier.startswith("===") and "," in specifier:
++            comma_offset = specifier.index(",")
++            comma_position = span_start + comma_offset
++            if _specifier_after_comma(tokenizer, comma_position):
++                specifier = specifier[:comma_offset]
++                tokenizer.position = comma_position
++
+         parsed_specifiers += specifier
+         if tokenizer.check("VERSION_PREFIX_TRAIL", peek=True):
+             message = ".* suffix can only be used with `==` or `!=` operators"
+diff --git a/tests/test_requirements.py b/tests/test_requirements.py
+index 03d97f9..c2c743d 100644
+--- a/tests/test_requirements.py
++++ b/tests/test_requirements.py
+@@ -349,6 +349,53 @@ class TestRequirementParsing:
+         req = Requirement(f"foo{specifier}")
+         assert req.specifier == specifier
+ 
++    @pytest.mark.parametrize(
++        ("requirement", "expected"),
++        [
++            # Arbitrary version first, followed by a space-separated specifier.
++            ("example===custom,>= 1", "===custom,>=1"),
++            ("example===custom, >= 1", "===custom,>=1"),
++            ("example===custom,>=1", "===custom,>=1"),
++            # Arbitrary version last and in the middle of the list.
++            ("example>= 1,===custom", ">=1,===custom"),
++            ("example>= 1,===custom,< 2", ">=1,===custom,<2"),
++            ("example===custom,>= 1,< 2", "===custom,>=1,<2"),
++            # Other operators with a space after the comma.
++            ("example===custom,~= 1.2", "===custom,~=1.2"),
++            ("example===custom,== 1", "===custom,==1"),
++        ],
++    )
++    def test_arbitrary_version_with_space_separated_specifier(
++        self, requirement: str, expected: str
++    ) -> None:
++        req = Requirement(requirement)
++        assert req.specifier == SpecifierSet(expected)
++
++    @pytest.mark.parametrize(
++        ("requirement", "specifier"),
++        [
++            (
++                'example[foo,bar]===custom,>= 1; python_version >= "3"',
++                "===custom,>=1",
++            ),
++            ("example (===custom,>= 1)", "===custom,>=1"),
++            (
++                'example (===custom,>= 1); python_version >= "3"',
++                "===custom,>=1",
++            ),
++        ],
++    )
++    def test_arbitrary_version_with_extras_marker_and_parens(
++        self, requirement: str, specifier: str
++    ) -> None:
++        req = Requirement(requirement)
++        assert req.specifier == SpecifierSet(specifier)
++        if "[" in requirement:
++            assert req.extras == {"foo", "bar"}
++        if ";" in requirement:
++            assert req.marker is not None
++            assert str(req.marker) == 'python_version >= "3"'
++
+     # ----------------------------------------------------------------------------------
+     # Everything below this (in this class) should be parsing failure modes
+     # ----------------------------------------------------------------------------------
+@@ -363,6 +410,22 @@ class TestRequirementParsing:
+         with pytest.raises(InvalidRequirement, match="Invalid specifier: 'y'"):
+             Requirement(to_parse)
+ 
++    @pytest.mark.parametrize(
++        "specifier",
++        [
++            "===custom,>=",
++            "===custom,>= ",
++            "===custom,>= bogus",
++            "===custom,!! 1",
++        ],
++    )
++    def test_error_arbitrary_version_with_invalid_trailing_specifier(
++        self, specifier: str
++    ) -> None:
++        # A specifier after an arbitrary version must still be a valid specifier.
++        with pytest.raises(InvalidRequirement):
++            Requirement(f"example{specifier}")
++
+     def test_error_when_empty_string(self) -> None:
+         # GIVEN
+         to_parse = ""

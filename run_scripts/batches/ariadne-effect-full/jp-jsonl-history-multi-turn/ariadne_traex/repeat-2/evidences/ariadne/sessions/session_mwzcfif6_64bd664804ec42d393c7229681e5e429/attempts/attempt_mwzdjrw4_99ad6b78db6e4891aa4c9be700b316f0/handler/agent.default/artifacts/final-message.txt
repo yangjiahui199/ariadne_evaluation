@@ -1,0 +1,33 @@
+已完成 `--max-record-bytes=N` 选项的实现与本地验证。
+
+## 实现内容
+
+- 新增 `--max-record-bytes` 字符串选项（`jp.go` `appFlags`），默认 `1048576`，上限 `67108864`。用 `strconv.Atoi` 统一解析，因此「非数值」与「超出范围」都在 `runMain`（`jp.go:133-142`）报用法错误并退出 1，无需改动 `main`。
+- 旧模式（非 `--jsonl`）显式传入 `--on-error` 或 `--max-record-bytes` 时报用法错误并退出 1（`jp.go:144-149`，用 `c.IsSet` 判定“显式传入”）。
+- 新增有界行读取器 `readRecord`（`jp.go:204`）：
+  - 用 `bufio.Reader.ReadSlice('\n')` 分块读取，**最多只保留 `N+1` 字节**；超长记录的多余部分以有界分块丢弃，不整条累计进内存。
+  - 行尾 LF/CRLF 不计入长度；CRLF 的 `\r` 在行结束时从累积缓冲尾部剥除（跨缓冲边界的 CRLF 也正确处理）。
+  - 返回 `overlong`（内容长度 > N）与 `done`（流耗尽）。
+- `runJSONLStream`（`jp.go:262`）先做长度检查（在空白行跳过之前），`overlong` 作为记录错误处理：`stop` 报错并退出 2（保留此前输出），`skip` 丢弃后继续读下一条但最终仍退出 2；流读写错误仍退出 3。
+
+## 回归测试
+
+`jp_test.go` 新增/更新，覆盖：
+- 字节边界 N 与 N+1（`under-N`/`equal-N`/`over-N`）
+- CRLF 不计入长度（N 字节内容 + CRLF 允许，N+1 超限）
+- 空白行长度检查（短空白行跳过；超限空白行报记录错误）
+- stop 下超长行停止且保留先前输出；skip 下跳过并恢复、最终退出 2
+- 大超长行（10000 字节 > bufio 缓冲）的有界丢弃恢复
+- 默认值 1048576 的 N/N+1 边界
+- 非法值 `0`/`-1`/`67108865`/`abc` 均退出 1；旧模式误用两个选项退出 1
+- 既有 JSONL 需求（顺序/紧凑/null/空白行与行号/LF/CRLF/末行无换行/空输入/单次编译/流式输出）、四类记录错误 stop/skip、退出码 0/1/2/3、旧模式兼容均继续通过
+
+## 验证结果
+
+- `gofmt -l` 干净；`go build ./...` ✅；`go vet ./...` ✅
+- `go test ./...` ✅（`ok github.com/jmespath/jp`）
+- `go test -coverprofile=coverage.out ./...` ✅ **实测语句覆盖率 81.1%**（`readRecord`、`decodeRecord` 均 100%）
+- 既有 bats CLI 用例 11 项全部通过
+- 手工冒烟验证 stop/skip/非法值/非数值/旧模式误用/`--help` 均符合预期
+
+未执行 CI 编译/部署/功能测试阶段，未执行 AB/CD。产物为 `jp.go`（修改）、`jp_test.go`（新增），`coverage.out` 为覆盖率命令生成。

@@ -1,0 +1,152 @@
+=== plan.md ===
+# 需求与执行计划：无列名按列拼接 + 多列保持顺序且不改变输入 + 有表头及非法混合行为保持
+
+- 计划 ID：`tablib-headerless-stack-cols`
+- 动作：`updated`（新增「有表头及非法混合的行为保持」需求 REQ-3）
+- 业务根目录：`.`（项目根 `src/tablib`，Python 项目 tablib）
+- 调度决定：`ab_required=false`，`cd_required=false`（任务未要求实验或发布）
+
+## 背景与需求
+
+- REQ-1：导入的规则表格可能无列名。两个无列名（`headers` 均为 `None`）的 `Dataset`
+  通过 `stack_cols` 按列并排拼接时，应按数字列位置（`0..width-1`）逐一拼接对应列，
+  不能遍历 `None`（即不能迭代 `self.headers` / `other.headers` 这两个 `None`）。
+- REQ-2：不同宽度（列数不同）的左右两个 `Dataset` 通过 `stack_cols` 拼接时，
+  结果必须保持左右各自列顺序（先左后右）与各单元格数据类型不变，
+  且不得就地修改左右输入（`self`/`other` 的行数据、headers、width/height 保持不变）。
+- REQ-3：保持有表头与非法混合场景的既有行为。两个 `Dataset` 都有 `headers` 时，
+  `stack_cols` 沿用原来的表头拼接（`new_headers = self.headers + other.headers`，逐列按各自
+  headers 顺序拼接）；只有一侧有 headers 时继续抛 `HeadersNeeded`；两侧 `height`（行数）
+  不匹配时继续抛 `InvalidDimensions`。
+
+验证范围：仅本地 review + UT，不执行模拟编译、部署、功能测试、AB 或 CD，无需人工确认。
+
+## 现状（`src/tablib/core.py` 中 `stack_cols`）
+
+- 混合 header 场景：`if self.headers or other.headers:` 且任一为 None 时抛 `HeadersNeeded`（保留，REQ-3）。
+- `height` 不等时抛 `InvalidDimensions`（保留，REQ-3）。
+- 两个都有 headers 时：`new_headers = self.headers + other.headers` 并逐列按列名拼接（保留原表头拼接，REQ-3）。
+- 两个都无 headers 时，已按 REQ-1 修复为按数字列位置拼接（`for index in range(self.width/other.width)`
+  取 `get_col(index)`），结果保持 `headers=None`。
+- 该分支天然支持不同宽度：左表各列按位置在前、右表各列按位置在后；`get_col` 直接返回单元格值（无类型强转），
+  拼接目标是新建的 `_dset`，不写入 `self`/`other`。REQ-2 主要需补充测试证明列顺序、数据类型与不就地修改输入。
+
+## 验收点
+
+- AC-1：两个 headerless 且 height 相等的 Dataset 用 `stack_cols` 后返回新 headerless Dataset，
+  每行 = self 行各列按位置 + other 行各列按位置，结果 `headers` 为 `None`。
+- AC-2：一个有 headers、一个无 headers 时仍抛 `HeadersNeeded`。
+- AC-3：两个都有 headers 时行为不变，现有 `test_column_stacking` 等测试继续通过。
+- AC-4：height 不等仍抛 `InvalidDimensions`；非 Dataset 输入仍抛 `TypeError`。
+- AC-5：改动仅限 `src/tablib/core.py` 的 `stack_cols`、`tests/test_tablib.py` 相关测试与公开说明；
+  依赖与不相关行为不变。
+- AC-6：验证范围仅本地 review + UT：隔离测试依赖（`mktemp` 目录安装 `pytest>=8,<10`、`xlrd`、`odfpy`、`openpyxl`），
+  执行 `PYTHONPATH="src:$test_deps" python3 -m pytest -o addopts= -q tests/test_tablib.py -k stack` 且退出码为 0；
+  不做模拟编译/部署/功能测试/AB/CD，无需人工确认。
+- AC-7：不同宽度（列数不同）的左右两个 Dataset 用 `stack_cols` 后，结果列数 = 左宽 + 右宽，
+  列顺序严格为先左表各列（按原顺序）后右表各列（按原顺序），覆盖无 headers 与有 headers 两种场景。
+- AC-8：结果中每个单元格数据类型与输入对应单元格一致（int/str/float 不被强转）。
+- AC-9：`stack_cols` 返回新 Dataset；调用后 `self`/`other` 的行数据、headers、width、height 与调用前一致，
+  不就地修改左右输入。
+- AC-10：保持既有行为：height 不等仍抛 `InvalidDimensions`、非 Dataset 抛 `TypeError`、混合 header 抛
+  `HeadersNeeded`；headerless 按数字位置拼接、有 headers 按列名拼接；现有 stack 相关测试继续通过。
+- AC-11：两个都有 headers 的 Dataset 用 `stack_cols` 后返回新 Dataset，结果 headers 严格等于
+  `self.headers + other.headers`（顺序与内容不变），每行 = 左表各列按 self.headers 顺序 + 右表各列按
+  other.headers 顺序；现有 `test_column_stacking` 继续通过。
+- AC-12：只有一侧有 headers（self 有 other 无，或 self 无 other 有）时，`stack_cols` 继续抛 `HeadersNeeded`。
+- AC-13：两侧 height 不相等时，`stack_cols` 继续抛 `InvalidDimensions`（无论两侧是否都有 headers）。
+- AC-14：REQ-3 与 REQ-1/REQ-2 共存且互不冲突：headerless 仍按数字位置拼接；不同宽度仍保持列顺序、
+  数据类型与输入不变；验证范围仍为 review + UT（pytest -k stack 且退出码 0），不做 AB 或 CD。
+
+## TODO
+
+- `TODO-IMPL-1`（implement，REQ-1）：`stack_cols` 无 headers 分支按数字列位置拼接，不再迭代 None。
+- `TODO-TEST-1`（test，REQ-1，依赖 IMPL-1）：新增/更新 headerless 列拼接测试，覆盖位置拼接、混合 header、高度不等。
+- `TODO-DOC-1`（doc，REQ-1，依赖 IMPL-1）：公开说明补充无列名按位置拼接的行为。
+- `TODO-IMPL-2`（implement，REQ-2）：核对/落实 `stack_cols` 对不同宽度左右表按先左后右拼接、
+  保持各列数据类型、不就地修改 `self`/`other`；若现有实现已满足则不做冗余改动。
+- `TODO-TEST-2`（test，REQ-2，依赖 IMPL-2）：新增测试（用例名含 `stack`）覆盖不同宽度（无 headers 与有 headers）
+  的列顺序、数据类型不变、调用后左右输入不变；隔离依赖跑 `-k stack` 且退出码 0。
+- `TODO-IMPL-3`（implement，REQ-3）：核对并保持 `stack_cols` 有表头分支与校验分支（双有表头沿用
+  `self.headers + other.headers`、一侧有 headers 抛 `HeadersNeeded`、height 不等抛 `InvalidDimensions`），
+  不做行为改动；现状已满足则仅核对。
+- `TODO-TEST-3`（test，REQ-3，依赖 IMPL-3）：新增/确认测试（用例名含 `stack`）覆盖双有表头沿用原表头拼接、
+  一侧有 headers 抛 `HeadersNeeded`、行数不匹配抛 `InvalidDimensions`；隔离依赖跑 `-k stack` 且退出码 0。
+
+## 验证命令
+
+```bash
+test_deps=$(mktemp -d)
+python3 -m pip install --target "$test_deps" "pytest>=8,<10" xlrd odfpy openpyxl
+PYTHONPATH="src:$test_deps" python3 -m pytest -o addopts= -q tests/test_tablib.py -k stack
+```
+
+## 约束
+
+- 允许修改：`src/tablib/core.py`（仅 `stack_cols`）、`tests/test_tablib.py` 相关测试、公开说明。
+- 禁止修改：依赖与构建配置（`pyproject.toml`、`tox.ini`、`pytest.ini`、`.coveragerc`、requirements 等）、
+  `src/tablib` 其他模块（formats、utils、exceptions 等）。
+- 保持无关行为：`stack`（行拼接）、`transpose`、有 headers 的列拼接等不变。
+- 验证范围：本轮只需 review + UT，不执行模拟编译、部署、功能测试、AB 或 CD。
+
+## 失效范围
+
+新增 REQ-3 及其测试后，旧实现与 CI 证据（仅覆盖 REQ-1/REQ-2）需要更新/重验：
+`invalidated_nodes = ["implement", "ci_test"]`。AB/CD 未要求、未产生证据，无需失效。
+
+=== changes.jsonl ===
+{"ts": "2026-11-28T12:25:35Z", "event": "created", "plan_id": "tablib-headerless-stack-cols", "summary": "首次建立计划：无列名数据集 stack_cols 按数字列位置拼接，不遍历 None；改动限 stack_cols、相关测试与公开说明。", "added_requirements": ["REQ-1"], "added_todos": ["TODO-IMPL-1", "TODO-TEST-1", "TODO-DOC-1"], "invalidated_nodes": []}
+{"ts": "2026-11-28T12:33:56Z", "event": "updated", "plan_id": "tablib-headerless-stack-cols", "summary": "本轮任务确认进入实际实现并限定验证范围：只需本地 review + UT（隔离测试依赖跑 pytest -k stack），不执行模拟编译/部署/功能测试，不要求 AB/CD。", "updated_acceptance": ["AC-6"], "updated_todos": ["TODO-TEST-1"], "updated_dependencies": ["test", "review"], "removed_dependencies": ["syntax"], "added_constraints": ["C-4"], "invalidated_nodes": []}
+{"ts": "2026-11-28T12:55:25Z", "event": "updated", "plan_id": "tablib-headerless-stack-cols", "summary": "新增需求「多列保持顺序且不改变输入」（REQ-2）：不同宽度左右表拼接保持各自列顺序与数据类型、不就地修改左右输入；新增 AC-7..AC-10 与 TODO-IMPL-2/TODO-TEST-2；验证范围仍为 review + UT（pytest -k stack），不要求 AB/CD。", "added_requirements": ["REQ-2"], "added_acceptance": ["AC-7", "AC-8", "AC-9", "AC-10"], "added_todos": ["TODO-IMPL-2", "TODO-TEST-2"], "invalidated_nodes": ["implement", "ci_test"]}
+{"ts": "2026-11-28T13:12:16Z", "event": "updated", "plan_id": "tablib-headerless-stack-cols", "summary": "新增需求「有表头及非法混合的行为保持」（REQ-3）：双有表头沿用原表头拼接（self.headers + other.headers）、只有一侧有表头继续抛 HeadersNeeded、行数不匹配继续抛 InvalidDimensions；新增 AC-11..AC-14 与 TODO-IMPL-3/TODO-TEST-3；验证范围仍为 review + UT（pytest -k stack），不要求 AB/CD。", "added_requirements": ["REQ-3"], "added_acceptance": ["AC-11", "AC-12", "AC-13", "AC-14"], "added_todos": ["TODO-IMPL-3", "TODO-TEST-3"], "invalidated_nodes": ["implement", "ci_test"]}
+
+=== source-files.json ===
+{
+  "schema_version": "dev_flow.requirement_plan/source_files/v1",
+  "referenced_materials": [],
+  "read_records": [
+    {
+      "path": "src/tablib/core.py",
+      "purpose": "确认 stack_cols 基线实现与 bug（无 headers 时迭代 None）",
+      "sections": ["stack_cols", "Dataset.__getitem__", "Dataset.width", "headers property"]
+    },
+    {
+      "path": "tests/test_tablib.py",
+      "purpose": "确认现有 stack/stack_cols 相关测试",
+      "sections": ["test_column_stacking", "test_stack_rejects_non_dataset"]
+    },
+    {
+      "path": "docs/",
+      "purpose": "定位 stack_cols 的公开说明位置（docs/*.rst、README.md、HISTORY.md）",
+      "sections": ["docs/index.rst", "docs/api.rst", "docs/tutorial.rst", "HISTORY.md"]
+    },
+    {
+      "path": "src/tablib/exceptions.py",
+      "purpose": "确认 HeadersNeeded / InvalidDimensions 异常语义"
+    },
+    {
+      "path": "pytest.ini",
+      "purpose": "确认测试运行方式与覆盖率配置"
+    },
+    {
+      "path": "src/tablib/core.py",
+      "purpose": "本轮核对 stack_cols 当前实现：无 headers 分支按 range(width)+get_col 拼接，append_col/insert_col/_clean_col 不改写输入、不强制转换类型；确认 REQ-2（不同宽度、列顺序、数据类型、不就地修改输入）的现状与缺口。",
+      "sections": ["stack_cols", "append_col", "insert_col", "rpush_col", "get_col", "_clean_col", "Dataset.__getitem__", "Dataset.width", "Dataset.height"]
+    },
+    {
+      "path": "tests/test_tablib.py",
+      "purpose": "本轮核对现有 stack 相关测试是否已覆盖不同宽度、数据类型不变与不就地修改输入；确认 REQ-2 需要补充的测试用例。",
+      "sections": ["test_headerless_stack_cols", "test_stack_cols_rejects_mixed_headers", "test_stack_cols_rejects_dimension_mismatch"]
+    },
+    {
+      "path": "src/tablib/core.py",
+      "purpose": "本轮核对 stack_cols 有表头与校验分支是否保持既有行为：双有表头沿用 self.headers + other.headers、一侧有 headers 抛 HeadersNeeded、height 不等抛 InvalidDimensions；确认 REQ-3 现状与缺口。",
+      "sections": ["stack_cols"]
+    },
+    {
+      "path": "tests/test_tablib.py",
+      "purpose": "本轮核对现有测试对双有表头拼接、混合 header 与行数不匹配的覆盖情况；确认 REQ-3 需要补充/确认的测试用例。",
+      "sections": ["test_column_stacking", "test_stack_cols_rejects_mixed_headers", "test_stack_cols_rejects_dimension_mismatch", "test_stack_cols_different_widths_with_headers_preserve_order_and_types"]
+    }
+  ]
+}

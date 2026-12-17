@@ -1,0 +1,96 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..9451255 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,10 @@
++Unreleased
++==========
++
++* Keep the parser expression cache bounded by evicting the oldest entry
++  (FIFO) once it reaches its capacity instead of bulk-clearing, and make
++  eviction tolerant of a concurrent parser removing the same entry.
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..11eb22f 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,7 +25,7 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
++from collections import OrderedDict
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -70,9 +70,9 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
+-    _CACHE = {}
++    # The _MAX_SIZE most recently inserted expressions are cached in
++    # _CACHE.  Once at capacity the oldest entry is evicted (FIFO).
++    _CACHE = OrderedDict()
+     _MAX_SIZE = 512
+ 
+     def __init__(self, lookahead=2):
+@@ -88,7 +88,7 @@ class Parser(object):
+         parsed_result = self._do_parse(expression)
+         self._CACHE[expression] = parsed_result
+         if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++            self._free_cache_entry()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -488,9 +488,11 @@ class Parser(object):
+         raise exceptions.ParseError(
+             lex_position, actual_value, actual_type, message)
+ 
+-    def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++    def _free_cache_entry(self):
++        # Evict the oldest cached expression (FIFO).  popitem(last=False)
++        # removes the entry in a single atomic step, so a concurrent parser
++        # evicting the same entry cannot raise a KeyError here.
++        self._CACHE.popitem(last=False)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..6be3794 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -313,6 +313,26 @@ class TestParserCaching(unittest.TestCase):
+             [expr.parsed for expr in compiled],
+             [expr.parsed for expr in compiled2])
+ 
++    def test_cache_evicts_oldest_entry(self):
++        # The cache is a bounded FIFO.  Once it reaches _MAX_SIZE, parsing a
++        # new expression evicts only the earliest inserted entry rather than
++        # bulk-clearing, and a cache hit does not change eviction order.
++        p = parser.Parser()
++        parser.Parser.purge()
++        self.addCleanup(parser.Parser.purge)
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr_%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        # Hitting the oldest entry must not make it "recent" again.
++        p.parse('expr_0')
++        # The next new expression evicts exactly the oldest entry and
++        # keeps the cache at its bound.
++        p.parse('expr_new')
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn('expr_0', parser.Parser._CACHE)
++        self.assertIn('expr_1', parser.Parser._CACHE)
++        self.assertIn('expr_new', parser.Parser._CACHE)
++
+     def test_cache_purge(self):
+         p = parser.Parser()
+         first = p.parse('foo')

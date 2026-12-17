@@ -1,0 +1,100 @@
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..aabf593 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -26,6 +26,7 @@ A few notes on the implementation.
+ 
+ """
+ import random
++from collections import OrderedDict
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -70,9 +71,10 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
+-    _CACHE = {}
++    # The _MAX_SIZE most recently added expressions are cached in
++    # _CACHE.  When the cache is full, the earliest added expression is
++    # evicted first (FIFO), one entry at a time.
++    _CACHE = OrderedDict()
+     _MAX_SIZE = 512
+ 
+     def __init__(self, lookahead=2):
+@@ -82,6 +84,45 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse a JMESPath expression, caching the parsed result.
++
++        Parsed expressions are memoized in the bounded, class-level
++        ``_CACHE`` (an ``OrderedDict``, default ``_MAX_SIZE`` = 512 entries).
++        Its behavior and boundaries:
++
++        * A cache hit returns the exact cached ``ParsedResult`` object
++          (identity, not a copy) and does **not** change the entry's eviction
++          order: the cache is FIFO, not LRU.  Repeatedly hitting an old
++          expression does not promote it or extend its lifetime.
++        * A cache miss appends the new result and, only once the cache grows
++          past ``_MAX_SIZE``, evicts the earliest-inserted entry one at a
++          time (FIFO).
++        * Eviction is a best-effort optimization.  If eviction fails because
++          the entry was already deleted (``KeyError``), the cache was already
++          empty (``KeyError``), or the cache was mutated while being iterated
++          (``RuntimeError``, "dictionary changed size during iteration"),
++          ``parse`` still returns the parsed result, does not re-insert it,
++          and never propagates the race to callers -- a failed eviction does
++          not grow the cache.
++
++        Compatible examples::
++
++            p = Parser()
++            # FIFO, not LRU: hitting an old entry does not promote it.
++            p.parse('oldest')
++            for i in range(Parser._MAX_SIZE - 1):
++                p.parse('expr%d' % i)
++            for _ in range(10):
++                p.parse('oldest')          # hit: keeps its FIFO position
++            p.parse('brand_new')
++            assert 'oldest' not in Parser._CACHE   # earliest entry evicted
++            assert 'brand_new' in Parser._CACHE
++
++            # Eviction failure still returns the parsed result and does not
++            # grow the cache: parse() swallows the KeyError/RuntimeError race
++            # (see ``_free_cache_entries``) and returns without re-inserting.
++            result = p.parse('a.b')
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+@@ -489,8 +530,25 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict the earliest inserted entry in a single atomic step.
++        # popitem(last=False) removes the first inserted (oldest) entry
++        # without a separate "read the key then delete it" step, so it cannot
++        # race with another thread and raise KeyError when the oldest key was
++        # already removed.  Only one entry is removed at a time, so the cache
++        # is not cleared wholesale.
++        #
++        # If the cache changed or was emptied by another thread between the
++        # over-capacity check in parse() and this call, the entry to evict
++        # may already be gone (KeyError), the cache may be mutated while it is
++        # being iterated (RuntimeError, "dictionary changed size during
++        # iteration"), or the cache may already be empty (KeyError).  The
++        # cache is only an optimization, so treat any of these races as a
++        # no-op: parse() still returns the parsed result, does not re-insert
++        # it, and the race is never propagated to callers.
++        try:
++            self._CACHE.popitem(last=False)
++        except (KeyError, RuntimeError):
++            pass
+ 
+     @classmethod
+     def purge(cls):

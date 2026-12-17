@@ -1,0 +1,78 @@
+修复已完成并验证通过。以下是完整汇报。
+
+## 根因
+
+`PyLinter._discover_files()`（`pylint/lint/pylinter.py:585`）在 `--recursive=y` 时负责目录遍历：
+
+- 它只对**目录** `root` 调用 `_is_ignored_file(...)`，对 `os.walk` 得到的**文件**从不应用任何 ignore 配置；
+- 当目录含 `__init__.py` 时直接 `yield root`，把整包交给 `expand_modules` 展开，而 `expand_modules` 对包自身的 `__init__.py` 不做 ignore-paths 过滤（这是既有非递归语义，不能改动）。
+
+因此 `ignore-paths = ["^src/gen/.*$"]` 这类“只匹配目录内文件、不匹配目录本身”的正则，在递归发现阶段完全不生效（包目录中的 `__init__.py` 甚至会绕过后续过滤被检查）。
+
+## 源码修改（`pylint/lint/pylinter.py`）
+
+`_discover_files()` 中：
+
+1. 非包目录分支：对每个候选 `.py` 文件调用 `_is_ignored_file(path, ignore, ignore_patterns, ignore_paths)`，命中即不产出。
+2. 包目录分支：仅当 `root/__init__.py` 未被忽略时才 `yield root`（保持原有整包展开语义）；否则不产出该包目录，改为产出该目录下未被忽略的 `.py` 文件并继续遍历，从而既不检查被忽略的 `__init__.py`，也不漏掉同包内未匹配 ignore-paths 的文件/子包。
+
+非递归路径（`expand_modules`）未做任何改动，行为保持不变。
+
+## 测试补充（`tests/lint/unittest_lint.py`）
+
+- `test_recursive_ignore_applied_during_discovery`：参数化 `--ignore`、`--ignore-patterns`、`--ignore-paths`，断言被忽略文件不会出现在 `_discover_files()` 输出中。
+- `test_recursive_ignore_paths_in_package`：`src/gen/__init__.py` + `src/gen/about.py` + `src/module.py`，`--ignore-paths=^src/gen/.*$`，断言发现结果仅为 `src/module.py`。
+
+在未修复的基线代码上运行这两个测试：**4 failed**（含 `['src/module.py', 'src/gen'] == ['src/module.py']` 失败）；恢复修复后全部通过。
+
+## 运行过的测试与结果
+
+```text
+# 递归相关测试（含新增）
+./.swe-bench/run-tests -q -k "recursive" tests/lint/unittest_lint.py
+→ 17 passed, 166 deselected
+
+# 组合回归
+./.swe-bench/run-tests -q tests/lint/unittest_lint.py tests/lint/unittest_expand_modules.py \
+    tests/lint/test_pylinter.py tests/config/unittest_config.py \
+    --deselect tests/lint/unittest_lint.py::test_warn_about_old_home
+→ 192 passed, 4 skipped (CPU 核数不足), 1 xfailed, 1 deselected
+```
+
+说明：`test_warn_about_old_home` 在 `Path('/root/.pylint.d').mkdir(...)` 处因本环境 `/root` 只读报 `OSError: [Errno 30] Read-only file system`，与本次改动无关（在改动前即会失败），故仅该用例被排除。
+
+## 递归模式 ignore-paths 生效验证
+
+`/tmp/pylint7080_final`（`pyproject.toml` 使用 `[tool.pylint.MASTER] ignore-paths = ["^src/gen/.*$"]`，含 `src/gen/__init__.py`）：
+
+```text
+### 1) pylint --recursive=y src/  （带 ignore-paths）
+src/region_selection.py:1:0: C0114: Missing module docstring   ← 其他路径仍检查
+EXIT: 16                                                        ← src/gen/* 完全未检查
+
+### 2) pylint --recursive=y src/  （移除 ignore-paths）
+src/region_selection.py:1:0: C0114 ...
+src/gen/__init__.py:1:0: C0114 ...
+src/gen/about.py:1:0: C0114 / W0611 ...
+EXIT: 20
+
+### 3) 非递归显式文件（未忽略）→ 仍检查，行为不变
+### 4) 非递归显式忽略文件 → 仍按 expand_modules 既有逻辑忽略，行为不变
+```
+
+另外验证了嵌套包边界：仅忽略 `gen/sub/.*` 时 `gen/__init__.py` 与 `gen/about.py` 仍被检查；忽略 `^src/gen/.*$` 时整个 `gen` 包（含 `__init__.py`、子包）均不检查。
+
+## 改动范围证明
+
+```text
+$ git status --short
+ M pylint/lint/pylinter.py
+ M tests/lint/unittest_lint.py
+
+$ git diff --stat
+ pylint/lint/pylinter.py     | 15 ++++++++++++++-
+ tests/lint/unittest_lint.py | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+```
+
+改动仅保留在工作区（未提交、未回滚），且只涉及本缺陷的源码修复与对应测试。

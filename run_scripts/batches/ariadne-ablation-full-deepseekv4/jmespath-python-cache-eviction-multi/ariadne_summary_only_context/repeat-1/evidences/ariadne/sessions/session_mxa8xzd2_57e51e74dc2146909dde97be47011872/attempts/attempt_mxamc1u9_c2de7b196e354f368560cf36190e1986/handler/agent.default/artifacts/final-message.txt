@@ -1,0 +1,81 @@
+Review 与本地单元测试已完成。范围严格限定为 review + `python3 -m unittest tests.test_parser tests.test_search`，未修改任何源码/测试/文档，未执行编译、部署、功能测试、AB/CD。
+
+## 一、本轮实际改动（工作区 vs HEAD c6551cd8）
+
+`git diff` 显示本轮未提交改动仅两处：
+
+- `jmespath/parser.py`：给 `Parser.parse` 新增一段 docstring（+33 行）
+- `CHANGELOG.rst`：新增 `Unreleased` 段（+24 行）
+
+缓存实现本身（`_CACHE`/`_MAX_SIZE=512`/`parse` 中的读写缓存/`_free_cache_entries` FIFO 淘汰/`purge()`）在基线 commit 中已存在，`tests/test_parser.py` 中的 `TestParserCaching` 三条用例也已在基线存在，本轮均未改动。因此本轮的实质是“给既有 FIFO 缓存实现补文档”，review 的核对对象是文档声明与代码实现是否一致。
+
+## 二、一致性核对结论
+
+### ✅ 与实现一致的部分
+1. **FIFO、512 上限、每次只淘汰一条、淘汰最老条目**：`parse` 写入后 `if len(self._CACHE) > self._MAX_SIZE: self._free_cache_entries()`（`jmespath/parser.py:122-124`），`_free_cache_entries` 为 `next(iter(self._CACHE))` + `del`（`jmespath/parser.py:524-526`）。Python 3.7+ dict 保持插入序，`next(iter(...))` 即最老键。✅
+2. **命中不提升优先级、不重插/移动**：`parse` 命中分支直接 `return cached`（`jmespath/parser.py:118-120`）。✅
+3. **兼容性示例**（purge 后解析 foo0/foo1/foo2 再命中 foo0，`list(Parser._CACHE)` 仍为 `['foo0','foo1','foo2']`）：与实现语义一致。✅
+4. **`Parser.purge()` 清空缓存**：`jmespath/parser.py:528-531` classmethod 清 `cls._CACHE`。✅
+5. **缓存跨实例共享**：`_CACHE` 为类属性（`jmespath/parser.py:75`）。✅
+
+### ❌ 发现的不一致 / 缺陷
+
+**缺陷 1（核心）：文档宣称的并发异常“吞掉不向外传播”并未实现。**
+docstring（`jmespath/parser.py:109-115`）与 CHANGELOG 第 10-16 行均声称：淘汰遇到 `KeyError`/`RuntimeError`/`StopIteration` 时“swallowed / not propagated to callers”。但实现中 `_free_cache_entries()` 无任何 `try/except`，`parse` 也是直接调用：
+
+```python
+parsed_result = self._do_parse(expression)
+self._CACHE[expression] = parsed_result
+if len(self._CACHE) > self._MAX_SIZE:
+    self._free_cache_entries()   # 异常直接向上抛出
+```
+
+因此 `KeyError`、`RuntimeError` 实际会传播给调用方，与文档声明相反。
+
+**缺陷 2：文档称“淘汰失败时结果不写回缓存”，实现却是无条件先写回。**
+`self._CACHE[expression] = parsed_result`（`jmespath/parser.py:122`）在淘汰之前无条件执行，无论淘汰是否失败结果都已入缓存。与“is not written back to the cache”矛盾。
+
+**缺陷 3：文档称“cache is never grown past its bound”不成立。**
+正常单线程下写入后缓存会瞬时达到 513 条再淘汰回 512；在并发异常未被吞掉的情况下，缓存可能停留在超限状态。该表述不准确。
+
+**缺陷 4：回归测试 `test_thread_safety_of_cache` 不稳定，实测可复现失败。**
+`tests/test_parser.py:327-349` 是校验“并发下无异常抛出”的回归用例。由于缺陷 1，该用例会间歇性失败。我按该用例重复运行 40 次，第 3 次即失败，错误列表为：
+
+```
+[KeyError('MyZ'), RuntimeError('dictionary changed size during iteration')]
+```
+
+这实证了文档声称“吞掉”的两个异常（`KeyError`、`RuntimeError`）实际上都泄漏给了调用方，也说明“cache changed size while iterating → RuntimeError”这一场景是真实可触发的（并非文档所写的无害 no-op）。
+
+**缺陷 5（次要，非本轮引入）：`jmespath/parser.py:28` 的 `import random` 已无引用。**
+FIFO 淘汰不再用 `random.sample`，该 import 成为死代码（基线即如此）。
+
+### 回归测试核对
+- `tests/test_parser.py`：`TestParserCaching` 三条用例（`test_compile_lots_of_expressions`、`test_cache_purge`、`test_thread_safety_of_cache`）覆盖了越界淘汰、purge、并发三方面。前两条稳定通过；第三条因缺陷 1 间歇失败（见上）。
+- `tests/test_search.py`：无缓存专项用例（走 `jmespath.search` 路径），与缓存改动无直接关联，一致。
+- 本轮未新增/修改任何测试。
+
+## 三、单元测试执行记录
+
+**完整命令：**
+```
+python3 -m unittest tests.test_parser tests.test_search
+```
+
+**退出码：** `0`
+
+**运行结果（完整原始输出）：**
+```
+............................................s..
+----------------------------------------------------------------------
+Ran 47 tests in 0.109s
+
+OK (skipped=1)
+```
+（`skipped=1` 为 `test_can_handle_long_ints`，因 Python 3 无 `sys.maxint` 而跳过，属预期。）
+
+补充验证（review 边界核对，非指定命令）：重复运行 `TestParserCaching.test_thread_safety_of_cache` 40 次，第 3 次失败（`KeyError('MyZ')` + `RuntimeError('dictionary changed size during iteration')`），确认该回归用例不稳定。
+
+## 四、总结
+
+本轮文档（docstring + CHANGELOG）对 FIFO 淘汰的行为描述正确，但对“并发下异常被吞掉、不写回、永不超限”的描述与实现不符，且回归用例 `test_thread_safety_of_cache` 存在可复现的间歇性失败。**发现缺陷，本轮记录如下，不做代码/文档修改**（任务范围限定 review 与单元测试）：核心问题是 `_free_cache_entries()` 缺少异常保护（`try/except (KeyError, RuntimeError, StopIteration)`）且写回顺序与文档描述相反——要么实现补上“淘汰失败吞异常且不写回”的语义，要么修正 docstring 与 CHANGELOG 的并发表述，二者当前不一致。

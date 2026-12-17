@@ -1,0 +1,132 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..18ac5a4 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,12 @@
++Unreleased
++==========
++
++* Parser cache now evicts the oldest cached expression (FIFO) once the
++  bounded cache (default 512 entries) is full.  When eviction races with
++  another parser, the parsed result is returned without being cached, so
++  cache eviction cannot affect parsed results.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..dd4bff9 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -70,8 +70,9 @@ class Parser(object):
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
++    # The _MAX_SIZE most recently inserted expressions are cached in
++    # _CACHE dict.  Once full, the oldest entry is evicted (FIFO) to
++    # make room for a new result; cache hits do not change the order.
+     _CACHE = {}
+     _MAX_SIZE = 512
+ 
+@@ -86,11 +87,21 @@ class Parser(object):
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++        self._cache_expression(expression, parsed_result)
+         return parsed_result
+ 
++    def _cache_expression(self, expression, parsed_result):
++        # Insert the parsed result into the bounded cache.  When the cache
++        # is full, evict the oldest entry (FIFO) first.  If eviction races
++        # with another parser (the oldest key was already removed, the cache
++        # changed size while iterating, or the cache is now empty), skip the
++        # insert: the parsed result is still returned to the caller and the
++        # race is not propagated.
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                return
++        self._CACHE[expression] = parsed_result
++
+     def _do_parse(self, expression):
+         try:
+             return self._parse(expression)
+@@ -489,8 +500,18 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict the oldest cached expression (FIFO).  Return True when the
++        # eviction completed, or False when it raced with another parser
++        # (the oldest key was already removed, the cache changed size while
++        # iterating, or the cache was already empty).  The caller skips
++        # inserting the new result on a race.
++        try:
++            oldest_key = next(iter(self._CACHE))
++        except (StopIteration, RuntimeError):
++            return False
++        if self._CACHE.pop(oldest_key, None) is None:
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..db16b83 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -324,6 +324,48 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_cache_eviction_is_fifo(self):
++        # Once the bounded cache is full, only the earliest inserted entry
++        # is evicted (FIFO) to make room for the new result; the rest of the
++        # cache is left untouched.
++        p = parser.Parser()
++        p.purge()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertIn('expr0', parser.Parser._CACHE)
++        # The next parse evicts only the earliest inserted expression.
++        p.parse('extra')
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn('expr0', parser.Parser._CACHE)
++        self.assertIn('expr1', parser.Parser._CACHE)
++        self.assertIn('extra', parser.Parser._CACHE)
++
++    def test_free_cache_entries_reports_race_on_empty_cache(self):
++        # When the cache is already empty (e.g. another parser evicted the
++        # last entry), eviction reports a race instead of raising.
++        p = parser.Parser()
++        p.purge()
++        self.assertFalse(p._free_cache_entries())
++        self.assertFalse(p._free_cache_entries())
++
++    def test_parse_skips_cache_write_on_eviction_race(self):
++        # When eviction races, the parsed result is still returned but is
++        # not written back into the cache, and the race is not propagated.
++        p = parser.Parser()
++        p.purge()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++
++        class RacingParser(parser.Parser):
++            def _free_cache_entries(self):
++                return False
++
++        racer = RacingParser()
++        result = racer.parse('raced')
++        self.assertEqual(result.expression, 'raced')
++        self.assertNotIn('raced', parser.Parser._CACHE)
++
+     def test_thread_safety_of_cache(self):
+         errors = []
+         expressions = [

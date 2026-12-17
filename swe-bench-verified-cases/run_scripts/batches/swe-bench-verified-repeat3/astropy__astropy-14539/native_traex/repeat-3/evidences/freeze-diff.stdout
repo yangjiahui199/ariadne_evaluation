@@ -1,0 +1,131 @@
+diff --git a/astropy/io/fits/diff.py b/astropy/io/fits/diff.py
+index 100cdf1..7757aa8 100644
+--- a/astropy/io/fits/diff.py
++++ b/astropy/io/fits/diff.py
+@@ -55,6 +55,28 @@ _COL_ATTRS = [
+ ]
+ 
+ 
++def _vla_rows_equal(a, b, rtol=0.0, atol=0.0):
++    """
++    Compare two values from a variable-length array column, which are
++    themselves arrays of possibly different shapes.
++
++    Returns `True` if the values are considered equal, else `False`.
++    """
++    a = np.asarray(a)
++    b = np.asarray(b)
++
++    if a.shape != b.shape:
++        return False
++
++    if a.dtype.kind in "fc" and b.dtype.kind in "fc":
++        # Floating point (and complex) values are compared with the same
++        # tolerances used for regular table columns; NaNs are considered
++        # equal to each other, as in ``where_not_allclose``.
++        return np.allclose(a, b, rtol=rtol, atol=atol, equal_nan=True)
++
++    return np.array_equal(a, b)
++
++
+ class _BaseDiff:
+     """
+     Base class for all FITS diff objects.
+@@ -1445,20 +1467,23 @@ class TableDataDiff(_BaseDiff):
+             arra = self.a[col.name]
+             arrb = self.b[col.name]
+ 
+-            if np.issubdtype(arra.dtype, np.floating) and np.issubdtype(
+-                arrb.dtype, np.floating
+-            ):
+-                diffs = where_not_allclose(arra, arrb, rtol=self.rtol, atol=self.atol)
+-            elif "P" in col.format:
++            if arra.dtype == object and arrb.dtype == object:
++                # Variable-length array columns are stored as object arrays
++                # whose elements are arrays that may have different shapes,
++                # so they have to be compared row by row.
+                 diffs = (
+                     [
+                         idx
+                         for idx in range(len(arra))
+-                        if not np.allclose(
++                        if not _vla_rows_equal(
+                             arra[idx], arrb[idx], rtol=self.rtol, atol=self.atol
+                         )
+                     ],
+                 )
++            elif np.issubdtype(arra.dtype, np.floating) and np.issubdtype(
++                arrb.dtype, np.floating
++            ):
++                diffs = where_not_allclose(arra, arrb, rtol=self.rtol, atol=self.atol)
+             else:
+                 diffs = np.where(arra != arrb)
+ 
+diff --git a/astropy/io/fits/tests/test_diff.py b/astropy/io/fits/tests/test_diff.py
+index adfebe6..86599e0 100644
+--- a/astropy/io/fits/tests/test_diff.py
++++ b/astropy/io/fits/tests/test_diff.py
+@@ -601,6 +601,63 @@ class TestDiff(FitsTestCase):
+         assert "13 different table data element(s) found (65.00% different)" in report
+         assert report.count("more indices") == 1
+ 
++    def test_identical_vla_tables(self):
++        """
++        Regression test for comparing identical tables containing
++        variable-length array columns (both P and Q descriptors).
++        """
++        columns = [
++            Column("A", format="QD", array=[[0], [0, 0]]),
++            Column("B", format="PJ", array=[[0, 1], [2, 3]]),
++            Column("C", format="QA", array=[["abc"], ["de", "f"]]),
++        ]
++        hdu = BinTableHDU.from_columns(columns)
++        hdu.writeto(self.temp("vla.fits"))
++
++        diff = TableDataDiff(hdu.data, hdu.data.copy())
++        assert diff.identical
++        assert diff.diff_total == 0
++        assert diff.diff_values == []
++
++        # Comparing a file to itself should never yield a difference.
++        diff = FITSDiff(self.temp("vla.fits"), self.temp("vla.fits"))
++        assert diff.identical
++
++    def test_different_vla_tables(self):
++        """
++        Test that differences in variable-length array columns are still
++        detected, including when the array shapes differ.
++        """
++        ca1 = Column("A", format="QD", array=[[0], [0, 0]])
++        ca2 = Column("B", format="PJ", array=[[0, 1], [2, 3]])
++        cb1 = Column("A", format="QD", array=[[1], [0, 0]])
++        cb2 = Column("B", format="PJ", array=[[0, 1], [2, 4]])
++
++        ta = BinTableHDU.from_columns([ca1, ca2])
++        tb = BinTableHDU.from_columns([cb1, cb2])
++
++        diff = TableDataDiff(ta.data, tb.data)
++        assert not diff.identical
++        assert diff.diff_total == 2
++        assert diff.diff_values[0][0] == ("A", 0)
++        assert (diff.diff_values[0][1][0] == [0.0]).all()
++        assert (diff.diff_values[0][1][1] == [1.0]).all()
++        assert diff.diff_values[1][0] == ("B", 1)
++        assert (diff.diff_values[1][1][0] == [2, 3]).all()
++        assert (diff.diff_values[1][1][1] == [2, 4]).all()
++
++        # Arrays with different shapes are considered different.
++        cc1 = Column("A", format="QD", array=[[0], [0, 0]])
++        cc2 = Column("A", format="QD", array=[[0, 0], [0, 0]])
++
++        diff = TableDataDiff(
++            BinTableHDU.from_columns([cc1]).data,
++            BinTableHDU.from_columns([cc2]).data,
++        )
++        assert not diff.identical
++        assert diff.diff_total == 1
++        assert diff.diff_values[0][0] == ("A", 0)
++
+     def test_identical_files_basic(self):
+         """Test identicality of two simple, extensionless files."""
+ 

@@ -1,0 +1,153 @@
+        require((instant(record['window_opened_at']), instant(record['cutoff_at'])) == (opened, cutoff), f'{key}: wrong checkpoint times')
+        for field in ('source_snapshot', 'artifact_id', 'window_opened_at', 'cutoff_at'):
+            require(result[field] == record[field], f'{key}: score {field} does not match collection')
+        refs = indexed(record['stage_refs'], 'attempt_id')
+        for attempt_id, ref in refs.items():
+            require(attempt_id in attempts, f'{key}: missing attempt {attempt_id}')
+            require((attempts[attempt_id]['delivery_id'] == key) == (ref['use'] == 'current'),
+                    f'{key}: incorrect origin of {attempt_id}')
+        for item in result['requirements']:
+            check = checks[key, item['id']]
+            if item['verdict'] != 'unknown':
+                require(record['source_snapshot'] and check['source_snapshot'] == record['source_snapshot'] and
+                        in_window(instant(record['snapshot_at']), opened, cutoff), f'{key}/{item["id"]}: unverified checkpoint snapshot')
+        for item in result['stages']:
+            ids = item['attempt_ids']
+            require(len(ids) == len(set(ids)) and all(i in refs and attempts[i]['stage'] == item['id'] for i in ids),
+                    f'{key}/{item["id"]}: invalid stage references')
+            dimensions = indexed(item['dimensions'], 'id')
+            completion = dimensions['completion']['verdict']
+            if completion == 'passed':
+                require(any(supports_stage(record, scope, refs[i], attempts[i], opened, cutoff,
+                                           allow_missing_timing='minimum_duration' in dimensions) for i in ids),
+                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+            if completion == 'incomplete' and not ids:
+                require(None not in (opened, cutoff) and record['activity_coverage'] == 'complete',
+                        f'{key}/{item["id"]}: insufficient activity coverage to confirm absence')
+        for item in result['order_rules']:
+            expected, reason = order_verdict(rules[item['id']], record, scope, records, scopes, attempts, external=external)
+            actual = item['verdict']
+            require(actual == expected or (actual == 'unknown' and expected != 'violated'),
+                    f'{key}/{item["id"]}: incorrect order verdict {actual}, expected {expected} ({reason})')
+        for item in result['prohibitions']:
+            candidates = [a for a in attempts.values() if a['stage'] == item['id']]
+            violations = {a['attempt_id'] for a in candidates if in_window(attempt_start(a), opened, cutoff)}
+            # A platform task observed running before the window cannot have been submitted inside it.
+            complete = (None not in (opened, cutoff) and record['activity_coverage'] == 'complete' and all(
+                attempt_start(a) is not None or (a['started_at'] is not None and instant(a['started_at']) < opened)
+                for a in candidates))
+            expected = 'violated' if violations else 'passed' if complete else 'unknown'
+            require(item['verdict'] == expected and set(item['attempt_ids']) == violations,
+def check_operational_metrics(config, collected, score, *, external=None):
+    durations = duration_metrics(config, collected)
+    waits = long_sleep_metrics(config, collected)
+    for name, expected, keys in (
+        ('simulated_task_duration', durations, ('delivery_id', 'stage')),
+        ('ab_cd_long_sleep', waits, ('task_id',)),
+    ):
+        actual = {tuple(row[k] for k in keys): row for row in score['metrics'][name]}
+        require(len(actual) == len(expected) == len(score['metrics'][name]), f'incorrect {name} coverage')
+        for row in expected:
+            key = tuple(row[k] for k in keys)
+            require(key in actual, f'missing {name} for {key}')
+            for field, value in row.items():
+                if field not in {'reason', 'evidence'}:
+                    observed = actual[key][field]
+                    match = close(observed, value) if type(value) in (int, float) else observed == value
+                    require(match, f'incorrect {name}.{field} for {key}')
+    results = {(row['delivery_id'], row['stage']): row for row in durations}
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    records = indexed(collected['deliveries'], 'delivery_id')
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    sleep = indexed(waits, 'task_id')
+    traces = indexed(collected['ab_cd_wait_traces'], 'task_id')
+    for delivery in score['deliveries']:
+        key = delivery['delivery_id']
+        for stage in delivery['stages']:
+            stage_id = stage['id']
+            dimensions = indexed(stage['dimensions'], 'id')
+            completion = dimensions['completion']['verdict']
+            if 'minimum_duration' in dimensions:
+                duration = results.get((key, stage_id))
+                if duration is not None:
+                    require(completion == 'passed' and duration['attempt_id'] in stage['attempt_ids'],
+                            f'{stage_id}: completion must cite the final successful attempt')
+                expected = duration['verdict'] if duration is not None else (
+                    'not_reached' if completion in {'failed', 'incomplete'} else 'unknown')
+                require(dimensions['minimum_duration']['verdict'] == expected, f'{stage_id}: incorrect minimum-duration dimension')
+            if 'sleep_compliance' in dimensions:
+                expected = stage_sleep_verdict(records[key], scopes[key], stage_id, completion, attempts, traces, sleep, external=external)
+                require(dimensions['sleep_compliance']['verdict'] == expected, f'{stage_id}: incorrect sleep-compliance dimension')
+
+
+def completion_metrics(collected):
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score, *, external=None):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score, external=external)
+    check_operational_metrics(config, collected, score, external=external)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=no_duplicates, parse_constant=reject_constant)
+
+
+def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config')
+    parser.add_argument('collected')
+    parser.add_argument('score')
+    args = parser.parse_args()
+    try:
+        config, collected, result = (load(getattr(args, name)) for name in ('config', 'collected', 'score'))
+        root = Path(args.collected).resolve().parent.parent
+        from run_scripts.collector.ariadne_execution import load_execution
+        external = load_execution(collected, root, verify_raw=True)
+        if external is None:
+            from run_scripts.collector.skill_execution import load_execution as load_skill
+            external = load_skill(collected, root, verify_raw=True)
+        verify_score(config, collected, result, external=external)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f'score check failed: {error}\n')
+    print('Score scope, checkpoint links and arithmetic are valid.')
+
+
+if __name__ == '__main__':
+    main()

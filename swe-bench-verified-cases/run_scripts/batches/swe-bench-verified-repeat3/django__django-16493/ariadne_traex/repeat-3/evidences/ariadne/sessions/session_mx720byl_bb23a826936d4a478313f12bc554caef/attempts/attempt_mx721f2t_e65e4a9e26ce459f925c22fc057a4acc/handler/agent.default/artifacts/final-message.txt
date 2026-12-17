@@ -1,0 +1,45 @@
+Done. The fix is in place and verified entirely offline against the local repo.
+
+## Root cause & fix
+
+`FileField.deconstruct()` compared the **evaluated** `self.storage` against `default_storage`. A callable that returns `default_storage` therefore looked like the default and its `storage` kwarg was silently dropped. The fix resolves the value to serialize first (the original `_storage_callable` when one was passed), then compares that against `default_storage`:
+
+```diff
+--- a/django/db/models/fields/files.py
++++ b/django/db/models/fields/files.py
+@@ -295,8 +295,9 @@ class FileField(Field):
+         if kwargs.get("max_length") == 100:
+             del kwargs["max_length"]
+         kwargs["upload_to"] = self.upload_to
+-        if self.storage is not default_storage:
+-            kwargs["storage"] = getattr(self, "_storage_callable", self.storage)
++        storage = getattr(self, "_storage_callable", self.storage)
++        if storage is not default_storage:
++            kwargs["storage"] = storage
+         return name, path, args, kwargs
+```
+
+Resulting behavior:
+- callable (even one currently returning `default_storage`) → kept as the callable, serializable via `MigrationWriter` as e.g. `myapp.models.get_storage`
+- direct `default_storage` instance / `None` → `storage` omitted (preserved #31941 behavior)
+- other storage instances/classes → kept unchanged
+- `ImageField` and `Field.clone()` inherit the corrected behavior automatically
+
+## Added regression tests (`tests/file_storage/tests.py`)
+
+- `test_deconstruction_callable_returning_default_storage` — callable returning `default_storage` is kept by identity
+- `test_deconstruction_callable_returning_default_storage_serialization` — `MigrationWriter.serialize()` produces `("file_storage.tests.callable_default_storage", {"import file_storage.tests"})`
+- `test_deconstruction_default_storage_instance_is_omitted` — direct `default_storage` still omits `storage`
+
+## Test commands & results
+
+| Command | Result |
+|---|---|
+| `.swe-bench/run-tests` | 151 tests, **OK** (148 pre-existing + 3 new) |
+| `python tests/runtests.py --settings=test_sqlite --parallel 1 file_storage` | 185 tests, **OK** |
+| `python tests/runtests.py --settings=test_sqlite --parallel 1 model_fields` | 436 tests, **OK** (9 skipped) |
+| `python tests/runtests.py --settings=test_sqlite --parallel 1 migrations` | 710 tests, **OK** (2 skipped) |
+| `python tests/runtests.py --settings=test_sqlite --parallel 1 migrations.test_writer` | 52 tests, **OK** |
+| `python tests/runtests.py ... file_storage.tests.FieldCallableFileStorageTests` | 9 tests, **OK** |
+
+Additional checks: `Field.clone()` keeps the callable and re-evaluates to `default_storage` while still deconstructing back to the callable. Final working tree contains only the source fix and the regression tests (2 files, +32/−2); no network, external references, or out-of-workspace materials were used.

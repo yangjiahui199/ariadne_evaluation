@@ -1,0 +1,61 @@
+已完成修复并验证。以下是执行结果。
+
+## 问题根因
+
+`xr.where` 直接调用 `apply_ufunc` 时没有传 `keep_attrs`，而 `apply_ufunc` 在 `keep_attrs=None` 时回落到全局 `keep_attrs` 选项（默认丢弃属性），因此属性全部丢失，用户也没有按调用传入 `keep_attrs` 的入口。
+
+## 源码修改
+
+`xarray/core/computation.py:1730`：
+
+- `def where(cond, x, y)` → `def where(cond, x, y, keep_attrs=None)`
+- 在 `apply_ufunc(...)` 调用中增加 `keep_attrs=keep_attrs`（`xarray/core/computation.py:1824`）
+- 补充 `keep_attrs` 的 docstring：`True` 从第一个输入复制 attrs，`False` 输出空 attrs，`None` 使用全局 `keep_attrs` 选项
+
+这样默认行为保持向后兼容（仍丢弃），同时提供了显式选择，符合 issue 中 "or at least there should be a choice" 的诉求。
+
+## 前后对比证据
+
+修复前：
+
+```python
+da = xr.DataArray(1); da.attrs['foo'] = 'bar'
+xr.where(da == 0, -1, da).attrs          # {}
+```
+
+修复后：
+
+```python
+# 显式按调用控制（新入口）
+xr.where(cond_with_attrs, x, y, keep_attrs=True).attrs   # {'foo': 'bar'}
+xr.where(cond_with_attrs, x, y, keep_attrs=False).attrs  # {}
+xr.where(cond_with_attrs, x, y).attrs                    # {}（默认，遵循全局选项）
+
+# 全局选项路径：issue 原始 MCVE
+with xr.set_options(keep_attrs=True):
+    xr.where(da == 0, -1, da).attrs                      # {'foo': 'bar'}
+
+# 第二个 MCVE（int8 数组）
+with xr.set_options(keep_attrs=True):
+    xr.where(data == 1, 5, 0).attrs                      # {'attr_1': 'test1', 'attr_2': 'test2'}
+```
+
+说明：`keep_attrs=True` 沿用 `apply_ufunc` 的语义——从第一个输入复制 attrs。因此 `da == 0` 这个比较本身也要保留 attrs（通过全局选项），issue 原始写法才能得到 `{'foo': 'bar'}`；这也是显式选项存在的意义。dask、Dataset、Variable 路径均已验证可用。
+
+## 测试
+
+在 `xarray/tests/test_computation.py:2065` 新增 `test_where_keep_attrs_option`，覆盖 `keep_attrs=True`、`keep_attrs=False`、默认（丢弃）以及全局 `set_options(keep_attrs=True)` 四种情况。
+
+通过 `.swe-bench/run-tests` 运行完整相关测试套件：
+
+```
+1754 passed, 703 skipped, 113 xfailed, 8 xpassed, 12 warnings in 79.53s
+```
+
+其中 `test_where` 与新增的 `test_where_keep_attrs_option` 均 `PASSED`，无失败。
+
+## 范围说明
+
+- 仅修改 `xarray/core/computation.py` 和 `xarray/tests/test_computation.py` 两个文件（+35/−1）。
+- `np.int8 → np.int64` 的 dtype 变化按要求仅作信息记录，未做任何强制行为修改。
+- 未联网、未安装包、未使用容器工具、未读取工作区外评估材料；改动已保留在仓库中。

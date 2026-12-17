@@ -1,0 +1,81 @@
+        if event['type'] == 'turn.received':
+            current_turn = event.get('turn_id')
+        if event['type'] == 'routing.decided':
+            decision = event['decision']
+            last_route = dict(event_seq=event['seq'], router_ref=event['router_ref'], turn_id=event['trigger'].get('turn_id'),
+                              message_order=turn_orders.get(event['trigger'].get('turn_id')),
+                              selected_at=event['created_at'], trigger=event['trigger'], action=decision['action'],
+                              selected_nodes=[i.get('node_ref') for i in decision.get('items', [])],
+                              reason=decision.get('reason'), kind=decision.get('kind'),
+                              evidence=[reference(relative, f'L{line}; seq={event["seq"]}', '实际外部路由决策及所选择节点')])
+            for call in event.get('ai_call_refs', []):
+                for key in ('prompt_path', 'response_path', 'call_path'):
+                    if call.get(key) and (session_root/call[key]).is_file():
+                        path = (session_root/call[key]).relative_to(root)
+                        last_route['evidence'].append(reference(path, '$' if path.suffix == '.json' else 'entire file',
+                                                                  '本次 router 实际输入、决策响应或调用记录；不作为业务通过证明'))
+            routes.append(last_route)
+        if event['type'] != 'node_execution.pending_created':
+            continue
+        sid = event['step_id']
+        step_path = session_root/'steps'/(sid+'.json')
+        if not step_path.is_file():
+            limitations.append(f'{relative}:L{line}: missing step {sid}')
+            continue
+        step = obj(step_path)
+        order = turn_orders.get(current_turn)
+        deliveries = [d['delivery_id'] for d in config['deliveries'] if order in d['message_orders']]
+        row = dict(step_id=sid, node_ref=event['node_ref'], router_ref=step.get('router_ref'),
+                   execution_state_id=event['execution_state_id'], batch_id=event.get('payload', {}).get('batch_id'),
+                   turn_id=current_turn, message_order=order, delivery_id=deliveries[0] if len(deliveries) == 1 else None,
+                   route_event_seq=last_route['event_seq'] if last_route else None,
+                   selected_at=last_route['selected_at'] if last_route else None,
+                   submitted_at=event['created_at'], started_at=None, runtime_finished_at=None,
+                   result_available_at=None, runtime_status=step['status'],
+                   reported_business_status=step.get('output', {}).get('conclusion'),
+                   reported_gate=step.get('output', {}).get('gate'),
+                   source_snapshot=step.get('output', {}).get('source_snapshot'),
+                   artifact_id=step.get('output', {}).get('artifact_ref'),
+                   task_ids=[step['output']['task_id']] if step.get('output', {}).get('task_id') else [],
+                   attempts=[], evidence=[reference(relative, f'L{line}; seq={event["seq"]}', '实际外部节点提交'),
+                       reference(step_path.relative_to(root), '$.output', '归档节点自报业务输出；须与原始业务事实交叉核验')])
+        if sid in completions:
+            i, end = completions[sid]
+            row['runtime_finished_at'] = end['created_at']
+            row['evidence'].append(reference(relative, f'L{i}; seq={end["seq"]}', 'Runtime 节点终态事件，独立于业务成功'))
+        if row['batch_id'] in batch_ends:
+            i, end = batch_ends[row['batch_id']]
+            row['result_available_at'] = end['created_at']
+            row['evidence'].append(reference(relative, f'L{i}; seq={end["seq"]}', '外部执行方汇聚到本节点结果'))
+        for aid in step['attempt_ids']:
+            path = session_root/'attempts'/aid/'handler/agent.default/artifacts/execution_manifest.json'
+            if path.is_file():
+                m = obj(path)
+                row['attempts'].append(dict(attempt_id=aid, session_id=m.get('session_id'), started_at=m.get('started_at'),
+                                            finished_at=m.get('ended_at'), runtime_status=m.get('status'),
+                                            evidence=[reference(path.relative_to(root), '$', '节点底层实际调用及会话关联')]))
+        starts = [a['started_at'] for a in row['attempts'] if a['started_at']]
+        row['started_at'] = min(starts) if starts else None
+        affected = step.get('output', {}).get('invalidated_nodes', [])
+        if affected:
+            invalidations.append(dict(step_id=sid, occurred_at=row['result_available_at'] or row['runtime_finished_at'],
+                                      node_refs=affected, stages=sorted({stage for node in affected for stage in NODE_STAGES.get(node, [])}),
+                                      evidence=[reference(step_path.relative_to(root), '$.output.invalidated_nodes', '实际归档的下游失效声明')]))
+        nodes.append(row)
+    background = []
+    for source in manifest['sessions']:
+        path = root/source['path']
+        if path.suffix != '.jsonl':
+            continue
+        for line, text in enumerate(path.open(), 1):
+            if 'run_in_background' not in text:
+                continue
+            event = json.loads(text)
+            payload = event.get('payload', {})
+            if payload.get('type') != 'function_call' or instant(event['timestamp']) > limit:
+                continue
+            try:
+                args = json.loads(payload['arguments'])
+            except (ValueError, KeyError):
+                continue
+            if args.get('run_in_background'):

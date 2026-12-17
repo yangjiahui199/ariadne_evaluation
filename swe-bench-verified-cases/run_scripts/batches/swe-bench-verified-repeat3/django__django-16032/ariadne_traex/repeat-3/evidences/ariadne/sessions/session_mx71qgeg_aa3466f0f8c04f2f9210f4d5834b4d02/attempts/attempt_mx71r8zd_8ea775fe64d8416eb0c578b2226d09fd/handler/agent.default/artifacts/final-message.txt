@@ -1,0 +1,30 @@
+已完成诊断与修复，最终改动保留在工作区。
+
+## 根因
+
+`QuerySet.alias()` 会调用 `Query.add_annotation(..., select=False)`，即使此前 `annotation_select_mask` 为 `None`（表示“默认选中全部 annotation”），也会把它实体化为 `set(annotation_select) - {alias}`。而 `Query.has_select_fields` 把任何非空 mask 都当作“用户显式选择了字段”。
+
+于是 `Book.objects.filter(...).annotate(...).alias(...)` 虽然仍在使用模型默认列（`default_cols=True`，未调用 `values()`），却被判定为有 select fields，导致 `In.get_prep_lookup` 跳过 `clear_select_clause()` + `add_fields(["pk"])`，子查询 SELECT 出全部 Book 列加 annotation，共 10 列，触发 `OperationalError: sub-select returns 10 columns - expected 1`。
+
+## 修复
+
+`django/db/models/sql/query.py:266` — `Query.has_select_fields` 现在只在查询已脱离默认列选择（`not self.default_cols`）时才把 annotation/extra mask 计为显式选择：
+
+```python
+return bool(
+    self.select
+    or (
+        not self.default_cols
+        and (self.annotation_select_mask or self.extra_select_mask)
+    )
+)
+```
+
+这样 `annotate()+alias()` 与仅 `annotate()` 行为一致（`__in` 子查询回退为选择 pk），而 `.values()`/`.values_list()`（包括仅选择 annotation 的情况，其 `default_cols` 为 `False`）仍保留显式选择。该属性同时被 `Exact`、`RelatedIn` 及关联模型兼容性检查使用，因此这些路径也保持一致。
+
+## 测试
+
+- 在 `tests/annotations/tests.py` 增加了 `test_annotation_and_alias_filter_in_subquery`（任务提供的用例）。
+- `.swe-bench/run-tests`：`annotations.tests` 全部 81 个测试通过（3 skipped），目标用例通过。
+- 回归验证（均通过）：`lookup`、`queries`、`aggregation`、`aggregation_regress`、`expressions`、`expressions_case`、`extra_regress`、`queryset_pickle`、`filtered_relation`、`known_related_objects`、`many_to_one`、`one_to_one`、`foreign_object`、`defer`、`select_related`、`ordering`、`db_functions`、`custom_lookups`、`model_inheritance`、`null_queries`、`m2m_through`、`generic_relations`。
+- 额外用临时 scratch 测试（已删除）验证了边界语义：`values("annotation")`/`values_list(annotation)` 作为 `__in` RHS 仍选择 annotation、`values("field")` 保持选择字段、切片后的 `Exact` 查询正常，且 `has_select_fields` 的取值符合预期。

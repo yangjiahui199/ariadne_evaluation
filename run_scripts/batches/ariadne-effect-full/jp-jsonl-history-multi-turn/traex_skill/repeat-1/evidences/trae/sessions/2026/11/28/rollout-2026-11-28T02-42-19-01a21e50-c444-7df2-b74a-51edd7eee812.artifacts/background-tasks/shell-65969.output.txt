@@ -1,0 +1,120 @@
+diff --git a/jp.go b/jp.go
+index c8e284b..e459e8e 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,17 +1,25 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++const (
++	defaultMaxRecordBytes = 1048576
++	maxRecordBytesLimit   = 67108864
++)
++
+ func main() {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+@@ -21,8 +29,22 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
++		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON (one JSON value per line) and print one compact JSON result per input line, in input order.",
++		},
++		cli.StringFlag{
++			Name:  "on-error",
++			Usage: "How to handle a record error in --jsonl mode: \"stop\" (default) stops at the first error, \"skip\" skips it and continues.",
++			Value: "stop",
++		},
++		cli.IntFlag{
++			Name:  "max-record-bytes",
++			Usage: "Maximum size in bytes of a single JSON record in --jsonl mode (1..67108864, default 1048576).",
++			Value: defaultMaxRecordBytes,
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -44,7 +66,9 @@ func main() {
+ 	}
+ 	app.Action = runMainAndExit
+ 
+-	app.Run(os.Args)
++	if err := app.Run(os.Args); err != nil {
++		os.Exit(1)
++	}
+ }
+ 
+ func runMainAndExit(c *cli.Context) {
+@@ -58,6 +82,9 @@ func errMsg(msg string, a ...interface{}) int {
+ }
+ 
+ func runMain(c *cli.Context) int {
++	if c.String("expr-file") != "" && len(c.Args()) > 0 {
++		return errMsg("Cannot provide both a positional expression and --expr-file.")
++	}
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+@@ -71,6 +98,23 @@ func runMain(c *cli.Context) int {
+ 		}
+ 		expression = c.Args()[0]
+ 	}
++	if !c.Bool("jsonl") {
++		if c.IsSet("on-error") {
++			return errMsg("--on-error can only be used with --jsonl")
++		}
++		if c.IsSet("max-record-bytes") {
++			return errMsg("--max-record-bytes can only be used with --jsonl")
++		}
++	}
++	if c.Bool("jsonl") {
++		if c.Bool("ast") {
++			return errMsg("--ast cannot be used with --jsonl")
++		}
++		if c.Bool("unquoted") {
++			return errMsg("--unquoted cannot be used with --jsonl")
++		}
++		return runJSONL(c, expression)
++	}
+ 	if c.Bool("ast") {
+ 		parser := jmespath.NewParser()
+ 		parsed, err := parser.Parse(expression)
+@@ -130,3 +174,250 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++// runJSONL implements the --jsonl mode: it compiles the JMESPath expression
++// once and applies it to each line of newline-delimited JSON input, printing
++// one compact JSON result per input line in input order.
++func runJSONL(c *cli.Context, expression string) int {
++	onError := c.String("on-error")
++	if !validOnError(onError) {
++		return errMsg("Invalid value for --on-error: %q (must be \"stop\" or \"skip\")", onError)
++	}
++
++	maxRecordBytes := c.Int("max-record-bytes")
++	if !validMaxRecordBytes(maxRecordBytes) {
++		return errMsg("Invalid value for --max-record-bytes: %d (must be between 1 and %d)", maxRecordBytes, maxRecordBytesLimit)
++	}
++

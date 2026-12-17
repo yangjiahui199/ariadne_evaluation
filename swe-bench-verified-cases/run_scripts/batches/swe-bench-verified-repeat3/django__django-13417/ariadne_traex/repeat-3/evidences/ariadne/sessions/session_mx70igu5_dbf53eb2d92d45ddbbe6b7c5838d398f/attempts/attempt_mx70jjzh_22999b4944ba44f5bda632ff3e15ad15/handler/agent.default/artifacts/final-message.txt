@@ -1,0 +1,74 @@
+修复已完成并保留在当前工作区。
+
+## 根因
+
+`django/db/models/sql/compiler.py:585-591` 中，当查询存在 GROUP BY 且排序来自 `Meta.ordering`（`_meta_ordering`）时，编译器会丢弃 ORDER BY：
+
+```python
+if grouping:
+    ...
+    if self._meta_ordering:
+        order_by = None
+```
+
+但 `QuerySet.ordered` 只检查 `default_ordering` 和 `Meta.ordering`，未考虑 GROUP BY，导致属性值与实际 SQL 不一致。
+
+## 源码修改
+
+`django/db/models/query.py:1218-1235`：
+
+```python
+        elif (
+            self.query.default_ordering and
+            self.query.get_meta().ordering and
+            # A default ordering doesn't affect GROUP BY queries.
+            not self.query.group_by
+        ):
+            return True
+```
+
+- 显式 `order_by()` / `extra_order_by` 分支不变，仍返回 True（编译器对显式排序不会丢弃 ORDER BY）。
+- 未改动编译器行为，GROUP BY 查询仍不应用默认排序，既有语义不变。
+- 普通查询、切片、非聚合 annotate 等 `group_by` 为 None 的路径不受影响。
+
+## 测试补充
+
+`tests/queries/tests.py:2087` 新增 `QuerysetOrderedTests.test_annotated_default_ordering`（`Tag` 的 `Meta.ordering = ['name']`），同时断言属性值与 SQL：
+
+- `Tag.objects.all().ordered is True`，SQL 含 `ORDER BY`
+- `Tag.objects.annotate(num_notes=Count('note')).ordered is False`，SQL 含 `GROUP BY` 且不含 `ORDER BY`
+- 同一聚合查询 `.order_by('num_notes').ordered is True`，SQL 含 `ORDER BY`
+
+## 对照验证证据（sqlite）
+
+修复前：
+
+| 查询 | ordered | SQL 含 GROUP BY | SQL 含 ORDER BY |
+|---|---|---|---|
+| `Tag.objects.all()` | True | False | True |
+| `Tag.objects.annotate(Count('note'))` | **True（错误）** | True | False |
+| `...order_by('num_notes')` | True | True | True |
+
+修复后：
+
+| 查询 | ordered | SQL 含 GROUP BY | SQL 含 ORDER BY |
+|---|---|---|---|
+| `Tag.objects.all()` | True | False | True |
+| `Tag.objects.all()[:1]` | True | False | True |
+| `Tag.objects.annotate(Count('note'))` | **False** | True | False |
+| `Tag.objects.values().annotate(Count('note'))` | False | True | False |
+| `Tag.objects.values('name').annotate(Count('note'))` | False | True | False |
+| `Tag.objects.annotate(Count('note')).order_by('num_notes')` | True | True | True |
+| `Tag.objects.annotate(Count('note')).order_by('name')` | True | True | True |
+| `Tag.objects.annotate(Count('note')).extra(order_by=['name'])` | True | True | True |
+| `Tag.objects.annotate(lower=Lower('name'))`（非聚合） | True | False | True |
+
+## 测试运行结果（`.swe-bench/run-tests`）
+
+- 全量 `queries.tests`（含新增用例）：`Ran 287 tests ... OK (skipped=3, expected failures=2)`
+- `queries` 整个包：`Ran 391 tests ... OK`
+- `ordering aggregation`：`Ran 393 tests ... OK`
+- `queries annotations`：`Ran 456 tests ... OK`
+- `generic_relations`（使用 `qs.ordered` 的 formset 逻辑）：`Ran 354 tests ... OK`
+
+最终变更仅两个文件（`django/db/models/query.py`、`tests/queries/tests.py`），未提交、未 push。

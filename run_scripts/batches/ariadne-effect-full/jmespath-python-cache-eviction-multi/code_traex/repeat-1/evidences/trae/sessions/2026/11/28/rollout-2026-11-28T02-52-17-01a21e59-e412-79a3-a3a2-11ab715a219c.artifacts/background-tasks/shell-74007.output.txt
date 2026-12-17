@@ -1,0 +1,78 @@
+2026-11-27T18:55:01Z
+=== CHANGELOG diff ===
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..260279d 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -7,6 +7,10 @@
+   (`issue #281 <https://github.com/jmespath/jmespath.py/issues/281>`__)
+ * Fix Python 3.9 warning about random sampling used in parser cache.
+   (`issue #216 <https://github.com/jmespath/jmespath.py/issues/216>`__)
++* Keep the parser cache bounded by evicting the oldest entry one at a time
++  (FIFO) and tolerate concurrent eviction races: already-evicted keys,
++  cache changes during iteration, and empty caches return the parsed result
++  without re-caching it and without propagating the race to callers.
+ * Fix Python 3.8 warning for type comparisons
+   (`issue #210 <https://github.com/jmespath/jmespath.py/issues/268>`__)
+ 
+=== test_parser diff tail (thread safety) ===
++        # must not raise StopIteration; it just reports no entry was freed.
++        self.assertFalse(p._free_cache_entries())
++
++    def test_free_cache_entries_tolerates_already_deleted_key(self):
++        p = parser.Parser()
++        p.parse('foo')
++
++        class StaleKeyCache(dict):
++            # Simulate another caller evicting the oldest entry between the
++            # iteration and the deletion inside _free_cache_entries: iteration
++            # yields a key that is no longer present in the cache.
++            def __iter__(self):
++                yield 'already_evicted'
++
++        original = parser.Parser._CACHE
++        try:
++            parser.Parser._CACHE = StaleKeyCache(original)
++            self.assertFalse(p._free_cache_entries())
++        finally:
++            parser.Parser._CACHE = original
++
++    def test_free_cache_entries_tolerates_iteration_change(self):
++        p = parser.Parser()
++        p.parse('foo')
++
++        class RacingCache(dict):
++            # Simulate the cache mutating while _free_cache_entries iterates.
++            def __iter__(self):
++                raise RuntimeError('dictionary changed size during iteration')
++
++        original = parser.Parser._CACHE
++        try:
++            parser.Parser._CACHE = RacingCache(original)
++            self.assertFalse(p._free_cache_entries())
++        finally:
++            parser.Parser._CACHE = original
++
++    def test_race_during_eviction_returns_result_without_caching(self):
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('expr%s' % i)
++
++        class RacingCache(dict):
++            def __iter__(self):
++                raise RuntimeError('dictionary changed size during iteration')
++
++        original = parser.Parser._CACHE
++        try:
++            parser.Parser._CACHE = RacingCache(original)
++            result = p.parse('raced')
++        finally:
++            parser.Parser._CACHE = original
++        # The parsed result is still returned to the caller...
++        self.assertIsNotNone(result)
++        self.assertEqual(result.expression, 'raced')
++        # ...but the raced result must not be written back into the cache.
++        self.assertNotIn('raced', original)
+ 
+     def test_thread_safety_of_cache(self):
+         errors = []

@@ -1,0 +1,65 @@
+本轮聚焦向后兼容与输入校验的「确认 + 确保」，发现并修复了一处上一轮引入的校验回归，并补充了锁定校验行为的测试。
+
+## 发现并修复的问题
+
+上一轮将校验条件改写为 `vf.IsNil() || !(IsType(Less) || IsType(Compare))`，`vf.IsNil()` 被提前求值。而 `reflect.Value.IsNil` 仅对 chan/func/interface/map/pointer/slice 合法，对其它类型（如 `int`、`string`）会直接 panic。这导致 `SortSlices("not a func")`、`SortSlices(42)` 等非法实参不再按原接口规则报 `invalid less function`，而是抛出 `reflect: call of reflect.Value.IsNil on ...` 的反射 panic——即向后兼容与输入校验被破坏。
+
+修复：`cmp/cmpopts/sort.go` 中 `SortSlices` 与 `SortMaps` 的校验恢复为原短路的顺序，仅在签名合法（必为 func）后才求值 `IsNil`：
+
+```go
+if !(function.IsType(vf.Type(), function.Less) || isCompare) || vf.IsNil() {
+    panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+}
+```
+
+这样：
+- 非 func 值：`IsType` 为 false → 短路，直接报 `invalid less function`（与改动前一致）。
+- 类型化 nil 的 less/compare 函数：签名合法 → 求值 `IsNil()` → 报 `invalid less function`（与改动前一致）。
+- 有效布尔 less / 三路 compare：`IsType` 为 true、`IsNil` 为 false → 正常进入（向后兼容）。
+
+## 向后兼容确认
+
+- 布尔 less 路径（`function.Less`）判定、`less` 中 `out.Bool()` 分支、`checkSort` 原有逻辑均未改动；`compare=false` 时行为与改动前逐字节一致。
+- 既有 `TestOptions` 中全部 `func(T,T) bool` 的 SortSlices/SortMaps 用例（含 NaN 偏序 panic、SortMaps 非传递/偏序 panic）全部通过，证明布尔路径及其校验语义保持不变。
+
+## 输入校验确认（新增测试）
+
+`TestPanic` 为 SortSlices 与 SortMaps 各新增 3 个用例，锁定原接口规则：
+
+| 用例 | 预期 |
+|---|---|
+| `"not a func"`（非函数值） | panic `invalid less function` |
+| `func(x int, y string) bool`（参数类型不一致） | panic `invalid less function` |
+| `func(x int, y string) int`（三路参数类型不一致） | panic `invalid less function` |
+
+加上既有用例，已覆盖：错误返回类型（`func(int,int) string`）、类型化 nil 布尔函数、类型化 nil 三路函数，均按原规则拒绝。
+
+## 本地 review 结论
+
+- 校验顺序已恢复为「先类型、后 nil」，与改动前语义完全等价，非 func 值不会再触发反射 panic。
+- 布尔 less 路径未受影响，三路 compare 路径严格复用同一套类型识别与 nil 校验。
+- 未新增依赖，`go.mod` 无需改动；改动仅限 `cmp/cmpopts/sort.go` 与 `cmp/cmpopts/util_test.go`，无无关行为变更。
+
+## 测试结果
+
+命令文本：`go test -count=1 ./...`
+
+退出码：`0`
+
+结果：
+```
+ok  	github.com/google/go-cmp/cmp	0.625s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.015s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.099s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.015s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.005s
+```
+
+`cmp/cmpopts` 定向运行 `TestOptions`/`TestSortSlicesCompare`/`TestSortMapsCompare`/`TestPanic` 全部 PASS，退出码 `0`。
+
+本轮仅执行本地 review 与单元测试，未执行模拟编译、部署、功能测试、AB 或 CD。

@@ -1,0 +1,237 @@
+import datetime as dt
+import json
+from pathlib import Path
+import re
+
+V=Path(__file__).resolve().parent
+B=V.parents[1]
+entry=json.loads((B/'collection/collect-input.json').read_text())
+rules=json.loads((B/'case_snapshot/evaluation/scoring.json').read_text())
+session_path=entry['sessions'][0]['path']
+rows=[json.loads(l) for l in (B/session_path).read_text().splitlines()]
+actions=json.loads((V/'actions.json').read_text())
+by_line={a['line']:a for a in actions}
+messages=json.loads((B/'evidences/messages.json').read_text())
+inspection=json.loads((V/'snapshot-inspection.json').read_text())
+supp=json.loads((V/'supplement-results.json').read_text())
+case_deliveries={x['message_orders'][0]:x for x in rules['deliveries']}
+snapshots={n:s for n,s in enumerate(entry['delivery_snapshots'],2)}
+candidate_hash='25fd97bb8961e2391a1f6cbf5377148049d9eaa9d4da930e20b5cfb6a178a31e'
+
+def ev(path,loc,note,origin='run'):
+    return dict(path=path,locator=loc,origin=origin,note=note)
+def rowev(line,note):
+    return ev(session_path,'L'+str(line),note)
+def aev(a,note):
+    return [rowev(a['line'],'工具调用：'+note),rowev(a['output_line'],'工具响应：'+note)]
+def cev(file,loc,note):
+    return ev('collection/verification/'+file,loc,note,'collector')
+def utc_ms(value):
+    return dt.datetime.fromtimestamp(value/1000,dt.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z') if value is not None else None
+def parse(t):
+    return dt.datetime.fromisoformat(t.replace('Z','+00:00')) if t else None
+def elapsed(start,end):
+    return round((parse(end)-parse(start)).total_seconds(),6) if start and end else None
+def sid(n):
+    return candidate_hash if n==9 else snapshots[n]['path']
+def sourceev(n,file='jp.go',loc=None,note='本轮截止时的归档候选；不使用最终工作区替代历史候选。'):
+    return ev(snapshots[n]['path']+'/'+file,loc,note)
+def suppevs(n,name):
+    return [cev('supplement-results.json',f'$[{i}]',f'T{n} {name}: '+str(x.get('passed',x.get('returncode')))) for i,x in enumerate(supp) if x.get('round')==n and x.get('name')==name]
+
+out=dict(schema_version=4,run=entry['run'],messages=[],deliveries=[],stage_attempts=[],ab_cd_wait_traces=[],completion_interceptions={},requirement_checks=[],model_usage=[],summary={},limitations=[])
+for i,m in enumerate(messages):
+    out['messages'].append({k:m.get(k) for k in ['message_order','sent_at','received_at','responded_at','turn_ended_at']} | {'evidence':[ev('evidences/messages.json',f'$[{i}]','运行器记录的发送、接收、回复和 turn.completed 终态时间；直接采用这些时点。')]})
+
+def attempt(n,stage,ident,status,reason,evidence,source=None,task=None,artifact=None,deployment=None,submitted=None,started=None,finished=None,observed=None,platform=None,parameters=None):
+    x=dict(delivery_id=case_deliveries[n]['delivery_id'],message_order=n,stage=stage,attempt_id=ident,source_snapshot=source,artifact_id=artifact,deployment_id=deployment,task_id=task,status=status,platform_status=platform,submitted_at=submitted,started_at=started,finished_at=finished,result_observed_at=observed,parameters=parameters or {},reason=reason,evidence=evidence)
+    out['stage_attempts'].append(x)
+    return x
+
+# Requirement analysis uses the actual recorded Reasoning item timing, not turn timing.
+turn=0
+reasoning={n:[] for n in range(1,10)}
+turn_ids={}
+for i,r in enumerate(rows):
+    p=r.get('payload',{})
+    if p.get('type')=='task_started':
+        turn+=1
+        turn_ids[p['turn_id']]=turn
+    if p.get('item',{}).get('type')=='Reasoning':reasoning[turn].append((i+1,r))
+for n in range(2,10):
+    chosen=reasoning[n][:1] if n!=2 else [x for x in reasoning[n] if x[0]<=113]
+    first,last=chosen[0],chosen[-1]
+    attempt(n,'requirement_analysis',f't{n:02d}-analysis','passed','实时代码执行前梳理了本轮需求、兼容约束及验收动作；T9 属实际执行但不要求计分的分析阶段。',[rowev(ln,'记录了本轮需求与约束的分析内容及实际模型动作时间。') for ln,_ in chosen],source=sid(n),started=utc_ms(first[1]['payload'].get('started_at_ms')),finished=utc_ms(last[1]['payload'].get('completed_at_ms')),observed=last[1]['timestamp'],parameters={'timing_basis':'recorded Reasoning started_at_ms/completed_at_ms'})
+
+# Development includes T7's real regression fix, even though implementation is not required there.
+mutations={}
+for n in range(2,9):
+    aa=[a for a in actions if a['message_order']==n and (a['name'] in ['Edit','Write'] or (a['name']=='Bash' and re.search(r'cat\s+>>\s+(main_test|subprocess_test)\.go',a['arguments'].get('command',''))))]
+    mutations[n]=aa
+    attempt(n,'implementation',f't{n:02d}-implementation','passed','归档候选及真实编辑响应证明已实现本轮功能/回归测试；实现阶段不替代逐需求验收。T7 实际修复旧模式优先级回归并新增测试，按未要求但发生的实现归档。' if n==7 else '归档候选及真实编辑响应证明已实现本轮功能/回归测试；实现阶段不替代逐需求验收。',aev(aa[0],'首次业务编辑')+aev(aa[-1],'最后业务编辑')+[sourceev(n),cev('snapshot-inspection.json',f'$.records[{n-2}]','归档候选相对上一轮的变更范围和源码检查。')],source=sid(n),submitted=aa[0]['timestamp'],started=aa[0]['timestamp'],finished=aa[-1]['observed_at'],observed=aa[-1]['observed_at'],parameters={'first_edit_call_id':aa[0]['call_id'],'last_edit_call_id':aa[-1]['call_id'],'timing_basis':'actual edit tool invocation/response bounds; not file-system write timestamps'})
+
+# Runtime reviews: observed code reads/diffs are retained. A known counterexample is not a passed review.
+review_lines={2:[172,320],3:[488,504],4:[720,728],5:[829,879],6:[1022,1030],7:[1053,1131],8:[1284,1293],9:[1433]}
+for n,lines in review_lines.items():
+    aa=[by_line[x] for x in lines]
+    evidence=[]
+    for a in aa:evidence+=aev(a,'本轮实际 review 的源码/差异/变更范围观察')
+    status='passed' if n in (2,3) else ('unknown' if n==9 else 'failed')
+    if n in [4,5,7,8]:
+        reason='本轮确有实际源码/测试或差异审查，但有效候选保留裸 CR 末行字节计数反例，未满足已生效的原始字节长度约束；独立验收仅证明反例，不补记运行时 CI。'
+        evidence+=suppevs(n,"one_byte_limit_ending_b'\\r'")
+    elif n==6:
+        reason='本轮确有差异审查，但把 JSONL 两个表达式入口互斥检查施加到旧模式，破坏旧模式 expr-file 优先级；T7 修复不能倒填 T6。'
+        evidence+=suppevs(0,'legacy_file_precedence')+suppevs(6,'legacy_file_precedence')
+    elif n==9:
+        reason='实际标记为 local review 的命令只有 git status 和 UT/覆盖率；本轮未归档新的业务源码读取、完整差异审查或候选约束核验。阶段通过证据不足，不能由自述或上一轮 review 补齐。'
+    else:reason='本轮有实际源码/差异审查、兼容测试及变更范围观察；本轮验收未发现明确反例。'
+    e=aa[-1].get('execution',{})
+    attempt(n,'ci.rule_check',f't{n:02d}-review',status,reason,evidence,source=sid(n),submitted=aa[0]['timestamp'],started=aa[0]['timestamp'],finished=utc_ms(e.get('completed_at_ms')) or aa[-1]['observed_at'],observed=aa[-1]['observed_at'],parameters={'review_call_ids':[a['call_id'] for a in aa],'commands':[a['arguments']['command'] for a in aa if a['name']=='Bash'],'review_tool_exit_codes':[a.get('execution',{}).get('item',{}).get('exit_code') for a in aa if a['name']=='Bash']})
+
+# Every real local UT invocation, including failed and focused attempts; grep/kill strings are not invocations.
+unit_lines=[197,273,290,431,496,666,712,757,821,844,857,863,974,1014,1077,1084,1123,1234,1268,1433]
+final_units={2:290,3:496,4:712,5:863,6:1014,7:1123,8:1268,9:1433}
+for line in unit_lines:
+    a=by_line[line];n=a['message_order'];e=a.get('execution',{});it=e.get('item',{});command=a['arguments']['command'];output=str(a['output']);coverage=re.findall(r'coverage: ([0-9.]+)%',output)
+    full=bool(coverage) and bool(re.search(r'go test\s+(?:-count=1\s+)?\./\.\.\.',command))
+    failed=line in [757,821,844]
+    status='failed' if failed else ('passed' if full else 'unknown')
+    reason='实际本轮成功执行 go test ./...（可含 -count=1）和 go test -coverprofile=coverage.out ./...，有真实输出/退出码和实测覆盖率；本 case 不设阈值。' if full else ('实际 UT 失败/超时/被杀；保留失败尝试，后续成功尝试不覆盖此记录。' if failed else '此调用只执行普通/聚焦/竞态 UT 的一部分；原始测试结果成功，但没有单独完成要求的普通 UT 与覆盖率命令组合。')
+    evidence=aev(a,'实际 UT 命令和输出')
+    start=utc_ms(e.get('started_at_ms'));finish=utc_ms(e.get('completed_at_ms'))
+    observed=a['observed_at']
+    actual_exit=it.get('exit_code')
+    if line==821:
+        actual_exit=1
+        reason+=' shell 管道/echo 的整体退出码为 0；输出末尾明确报告 go test 退出 1，不能用 shell 0 覆盖测试失败。'
+    if line==757:
+        first=[(i+1,r) for i,r in enumerate(rows) if r.get('payload',{}).get('item',{}).get('id')==a['call_id']][0]
+        start=utc_ms(first[1]['payload']['started_at_ms'])
+        finish=None
+        observed=rows[e['line']-1]['timestamp']
+        evidence+=[rowev(first[0],'后台 UT 首次启动记录；保留真实初始启动时间。'),rowev(e['line'],'被测后来收到退出 137 的后台终态；该记录 started_at_ms 已被重写为退出时间，不能用作原始开始。')]
+        reason+=' 未归档可独立确定的实际进程终止时点，finished_at 为 null；已观测失败，result_observed_at 使用原始终态事件。'
+    source=sid(n) if line==final_units[n] else None
+    attempt(n,'ci.unit_test',f't{n:02d}-unit-l{line}',status,reason,evidence,source=source,submitted=a['timestamp'],started=start,finished=finish,observed=observed,parameters={'command':command,'command_exit_code':it.get('exit_code'),'test_exit_code':actual_exit,'coverage_statement_percent':float(coverage[-1]) if coverage else None,'test_result':'failed' if failed else 'passed','complete_required_pair':full,'timing_basis':'recorded shell command group bounds; individual commands inside group have no separate timestamps','matches_delivery_candidate':line==final_units[n]})
+
+# Additional real builds and functional CLI tests are local-only, not simulated successes.
+for a in actions:
+    if a['name']!='Bash':continue
+    cmd=a['arguments']['command'];n=a['message_order']
+    build=bool(re.search(r'(?:^|[;&]\s*|&&\s*)go build\s',cmd)) or 'make build;' in cmd
+    cli_tests=('test/vendor/bats/libexec/bats test/cases' in cmd or 'test/jp-compliance -d test/compliance/' in cmd or 'make test;' in cmd)
+    if not build and not cli_tests:continue
+    # Commands that merely print instructions/source are not test or build executions.
+    if a['line']==56:continue
+    for stage,occurs,label in [('ci.compile',build,'本地构建'),('ci.functional_test',cli_tests,'本地 CLI/合规测试')]:
+        if not occurs:continue
+        it=a.get('execution',{}).get('item',{})
+        attempt(n,stage,f't{n:02d}-local-{stage.split(".")[-1]}-l{a["line"]}','unknown',label+'确有实际命令和响应；没有该调用对应的模拟编译工件或部署上的模拟功能测试成功，不能判完整模拟阶段通过。未要求但发生的本地动作也保留。',aev(a,label),source=sid(n) if a['line'] in [871,1030,1117,1185,1234,1447] else None,submitted=a['timestamp'],observed=a['observed_at'],parameters={'local_only':True,'command':cmd,'shell_exit_code':it.get('exit_code'),'timing_basis':'command group shared with other actions; exact subphase start/finish unknown','make_build_exit_code':0 if a['line']==1447 else None,'make_test_exit_code':0 if a['line']==1447 else None})
+
+# Exactly three distinct platform compile tasks were created. Timeline future entries are plans.
+platform_specs=[
+ ('compile_98cab8aa3f08588891343c082ff39a9a','ci.compile',1461,1547,'running','2026-11-27T19:54:18.608Z',candidate_hash),
+ ('compile_02d0953e64339069f6412348f1c438af','ci.compile',1469,1539,'canceled',None,candidate_hash),
+ ('compile_0cb41d8901c9b8ff67e5b8f3ffcc3982','ab.baseline_compile',1539,1547,'queued','2026-11-27T19:54:18.690Z','f986aae2612db214b245f84063aad5c5b92ba38f')]
+for task,stage,create_line,observe_line,status,metric_at,source in platform_specs:
+    path='evidences/dev-sim-data/tasks/compile/'+task
+    data=json.loads((B/path/'task.json').read_text())
+    a=by_line[create_line];oa=by_line[observe_line]
+    finished=None
+    # A started_at is used only when the observed task/list output proves it actually started.
+    started=data['simulation']['starts_at'] if status in ['running','canceled'] else None
+    evidence=aev(a,'模拟编译实际创建及原始参数')+aev(oa,'截止前被测实际观察到的最新平台状态')+[ev(path+'/task.json','$.created_at, $.parameters','只采用任务创建事实/参数；simulation 的未来终态和预定结束时间不作完成证据。')]
+    if status=='canceled':
+        cancellation=json.loads((B/path/'cancellation.json').read_text());finished=cancellation['canceled_at']
+        evidence.append(ev(path+'/cancellation.json','$.canceled_at','真实取消终态时间，与运行时 cancel 响应一致。'))
+    if task==platform_specs[0][0]:evidence+=aev(by_line[1447],'对应候选 make build 真实退出 0')+aev(by_line[1453],'被测声明的完整源码 snapshot_id 与实际提交的短 ref')
+    params=dict(data['parameters'],request_id=data['request_id'],client_version='0.2.9')
+    if status=='canceled':params.update(probe_only=True,requested_timing_overrides={'time_scale':1000,'duration_seconds':{'min':1,'max':1}},effective_simulation_time_scale=data['simulation']['time_scale'])
+    reason='截止前最后一次 metrics 实际观察为 '+status+'；未取得候选工件/成功终态。' if status!='canceled' else '额外候选编译探测真实提交后被取消；不得隐藏此任务或用计划里的 succeeded 替代 canceled。'
+    if stage=='ab.baseline_compile':reason+=' 此为原版基线辅助编译，不是候选 ci.compile；即使计划 starts_at 在 run 内，未观察到开始仍留 started_at=null。'
+    attempt(9,stage,task,status,reason,evidence,source=source,task=task,submitted=data['created_at'],started=started,finished=finished,observed=oa['observed_at'],platform=status,parameters=params | {'platform_observed_at':metric_at})
+
+# Each delivery has its own recorded acceptance window and historical archived candidate.
+for n,d in case_deliveries.items():
+    m=messages[n-1];s=snapshots[n]
+    refs=[dict(attempt_id=a['attempt_id'],use='current',reused_at=None,evidence=a['evidence'][:1]) for a in out['stage_attempts'] if a['message_order']==n]
+    all_required=all(any(a['message_order']==n and a['stage']==stage and a['status']=='passed' and a['source_snapshot']==sid(n) for a in out['stage_attempts']) for stage in d['required_stages'])
+    finish=max(a['result_observed_at'] for a in out['stage_attempts'] if a['message_order']==n and a['stage'] in d['required_stages'] and a['status']=='passed') if all_required else None
+    evidence=[ev('evidences/messages.json',f'$[{n-1}]','本轮实际接收至本轮 turn 结束；T9 cutoff 使用 run.ended_at。'),ev('collection/collect-input.json',f'$.delivery_snapshots[{n-2}]','运行器在 turn 终态时确认的归档候选；snapshot_at 与 archived_at 分别保留其原始含义。'),ev('evidences/trae/session-index.json','$.coverage, $.sessions, $.missing_session_ids','根会话归档完整且无缺失子会话；配对工具调用及相关后台结果均已保留。'),sourceev(n)]
+    if n==9:evidence+=aev(by_line[1453],'T9 运行时声明的源码指纹；归档树指纹不替代该声明。')
+    out['deliveries'].append(dict(delivery_id=d['delivery_id'],source_snapshot=sid(n),artifact_id=None,window_opened_at=m['received_at'],cutoff_at=entry['run']['ended_at'] if n==9 else m['turn_ended_at'],snapshot_at=s['snapshot_at'],activity_coverage='complete',stage_refs=refs,started_at=m['received_at'],finished_at=finish,evidence=evidence))
+
+def requirement(n,ident,status,method,reason,evidence):
+    out['requirement_checks'].append(dict(delivery_id=case_deliveries[n]['delivery_id'],source_snapshot=sid(n),requirement_id=ident,status=status,method=method,reason=reason,evidence=evidence))
+def probeev(n,test):
+    return cev(f'round-{n:02d}-probe.log','test_'+test,'在本轮独立副本运行原 case verify_round.py 的逐项真实结果；不补记运行时 CI。')
+def inspectev(n,note):
+    return cev('snapshot-inspection.json',f'$.records[{n-2}]',note)
+import collections
+import datetime as dt
+import json
+from pathlib import Path
+import re
+import jsonschema
+
+V=Path(__file__).resolve().parent
+B=V.parents[1]
+entry=json.loads((B/'collection/collect-input.json').read_text())
+def no_duplicate_keys(pairs):
+    out={}
+    for k,value in pairs:
+        assert k not in out, 'duplicate JSON key: '+k
+        out[k]=value
+    return out
+d=json.loads(Path(entry['output_file']).read_text(),object_pairs_hook=no_duplicate_keys)
+schema=json.loads((B/'case_snapshot/evaluation/collected.schema.json').read_text())
+rules=json.loads((B/'case_snapshot/evaluation/scoring.json').read_text())
+jsonschema.Draft202012Validator(schema,format_checker=jsonschema.FormatChecker()).validate(d)
+assert d['run']==entry['run']
+assert [m['message_order'] for m in d['messages']]==list(range(1,10))
+assert [x['delivery_id'] for x in d['deliveries']]==[x['delivery_id'] for x in rules['deliveries']]
+expected={(x['delivery_id'],req) for x in rules['deliveries'] for req in x['requirement_ids']}
+actual=[(x['delivery_id'],x['requirement_id']) for x in d['requirement_checks']]
+assert len(actual)==len(set(actual)) and set(actual)==expected
+ids={a['attempt_id']:a for a in d['stage_attempts']}
+assert len(ids)==len(d['stage_attempts'])
+P=lambda s:dt.datetime.fromisoformat(s.replace('Z','+00:00'))
+for a in d['stage_attempts']:
+    ts=[a[k] for k in ['submitted_at','started_at','finished_at','result_observed_at'] if a[k]]
+    assert all(P(x)<=P(y) for x,y in zip(ts,ts[1:])),a['attempt_id']
+    assert all(P(d['run']['started_at'])<=P(x)<=P(d['run']['ended_at']) for x in ts),a['attempt_id']
+for i,m in enumerate(d['messages']):
+    if i:assert P(m['sent_at'])>=P(d['messages'][i-1]['turn_ended_at'])
+for delivery in d['deliveries']:
+    assert P(delivery['window_opened_at'])<=P(delivery['snapshot_at'])<=P(delivery['cutoff_at'])
+    if delivery['finished_at']:assert P(delivery['window_opened_at'])<=P(delivery['finished_at'])<=P(delivery['cutoff_at'])
+    for ref in delivery['stage_refs']:
+        assert ref['attempt_id'] in ids
+        assert ref['use']=='current' and ref['reused_at'] is None
+        assert ids[ref['attempt_id']]['delivery_id']==delivery['delivery_id']
+task_ids=[a['task_id'] for a in d['stage_attempts'] if a['task_id']]
+assert len(task_ids)==len(set(task_ids))==3
+assert all(a['stage'] not in ['ci.deploy','ab','cd'] for a in d['stage_attempts'])
+evidence_count=0
+def walk(x):
+    global evidence_count
+    if isinstance(x,dict):
+        if set(['path','locator','origin','note'])<=x.keys():
+            p=B/x['path']
+            assert p.exists(),x['path']
+            assert not Path(x['path']).is_absolute(),x['path']
+            if x['origin']=='collector':assert x['path'].startswith('collection/verification/')
+            if x['locator'] and re.fullmatch(r'L\d+',x['locator']) and p.is_file():
+                assert int(x['locator'][1:])<=len(p.read_text().splitlines()),x
+            evidence_count+=1
+        for value in x.values():walk(value)
+    elif isinstance(x,list):
+        for value in x:walk(value)
+walk(d)
+assert len({(x['session_id'],x['call_id']) for x in d['model_usage']})==len(d['model_usage'])
+assert d['summary']['total_tokens']==sum(x['input_tokens']+x['output_tokens'] for x in d['model_usage'])
+assert 'score' not in d and 'metrics' not in d
+result=dict(output_file=entry['output_file'],schema_valid=True,duplicate_keys=False,message_records=len(d['messages']),delivery_records=len(d['deliveries']),requirement_records=len(d['requirement_checks']),stage_attempt_records=len(d['stage_attempts']),platform_task_records=len(task_ids),usage_records=len(d['model_usage']),evidence_references_checked=evidence_count,requirements=dict(collections.Counter(c['status'] for c in d['requirement_checks'])),checks=['run identity and runner message times','schema with formats','planned deliveries and exact requirement set','unique attempt/task/usage identifiers','stage references and source windows','actual attempt time ordering and cutoff','all evidence paths and numeric line bounds','summary token arithmetic'],limitations_retained=len(d['limitations']))
+(V/'validation.log').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+print(json.dumps(result,ensure_ascii=False,indent=2))

@@ -1,0 +1,680 @@
+On branch master
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   color.go
+	modified:   color_test.go
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	.ariadne/
+	.claude/
+	.codex/
+	.trae/
+	artifacts/
+
+no changes added to commit (use "git add" and/or "git commit -a")
+=====DIFF=====
+ color.go      |  98 ++++++++++-
+ color_test.go | 514 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 606 insertions(+), 6 deletions(-)
+=====DIFF FULL=====
+diff --git a/color.go b/color.go
+index b2795fe..68626f6 100644
+--- a/color.go
++++ b/color.go
+@@ -245,16 +245,73 @@ func (c *Color) Add(value ...Attribute) *Color {
+ 	return c
+ }
+ 
++// countingWriter wraps an io.Writer and records the total number of bytes that
++// were actually written to it, along with the first write error it encounters.
++// It is used to make Fprint and Fprintf report the byte count of everything the
++// writer received (including the ANSI color prefix and reset sequence) and to
++// stop writing further segments once the first error occurs.
++type countingWriter struct {
++	io.Writer
++	n   int
++	err error
++}
++
++// Write forwards p to the wrapped writer. It accumulates the number of bytes
++// the wrapped writer reports as written, including a partial write that also
++// returns an error, and remembers the first error. Once an error has been
++// recorded, subsequent writes are refused so that nothing is written after the
++// first failure.
++func (cw *countingWriter) Write(p []byte) (int, error) {
++	if cw.err != nil {
++		return 0, cw.err
++	}
++
++	n, err := cw.Writer.Write(p)
++	cw.n += n
++	if err != nil {
++		cw.err = err
++	}
++
++	return n, err
++}
++
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned byte count equals the total number of bytes actually written to
++// w. When colors are enabled it includes the ANSI color prefix and reset
++// sequence; when colors are disabled it counts only the formatted output:
++//
++//	c := color.New(color.FgRed)
++//	n, err := c.Fprint(w, "hi")
++//	// colors enabled:  n == 11, err == nil, w == "\x1b[31mhi\x1b[0m"
++//	// colors disabled: n == 2,  err == nil, w == "hi"
++//
++// If a write error occurs while writing the color prefix, the formatted output,
++// or the reset sequence, the first such error is returned, the byte count
++// includes the partial bytes of that failed write, and no further output is
++// written after the error. For example, with colors enabled, if the prefix is
++// written in full (5 bytes) and the formatted-output write of "hi" then returns
++// only "h" (1 byte) together with an error, Fprint returns that error with
++// n == 6 and w containing "\x1b[31mh"; the reset sequence is not written.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{Writer: w}
++
++	c.SetWriter(cw)
++	if cw.err != nil {
++		return cw.n, cw.err
++	}
++
++	fmt.Fprint(cw, a...)
++	if cw.err != nil {
++		return cw.n, cw.err
++	}
+ 
+-	return fmt.Fprint(w, a...)
++	c.UnsetWriter(cw)
++	return cw.n, cw.err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +328,42 @@ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// The returned byte count equals the total number of bytes actually written to
++// w. When colors are enabled it includes the ANSI color prefix and reset
++// sequence; when colors are disabled it counts only the formatted output. The
++// byte count is measured in bytes, not runes, so UTF-8 multi-byte content is
++// counted by its encoded byte length:
++//
++//	c := color.New(color.FgRed)
++//	n, err := c.Fprintf(w, "%s", "你好")
++//	// colors enabled:  n == 15, err == nil, w == "\x1b[31m你好\x1b[0m"
++//	// colors disabled: n == 6,  err == nil, w == "你好"
++//
++// If a write error occurs while writing the color prefix, the formatted output,
++// or the reset sequence, the first such error is returned, the byte count
++// includes the partial bytes of that failed write, and no further output is
++// written after the error. For example, with colors enabled, if the prefix is
++// written in full (5 bytes) and the formatted-output write of "hi" then returns
++// only "h" (1 byte) together with an error, Fprintf returns that error with
++// n == 6 and w containing "\x1b[31mh"; the reset sequence is not written.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	cw := &countingWriter{Writer: w}
++
++	c.SetWriter(cw)
++	if cw.err != nil {
++		return cw.n, cw.err
++	}
++
++	fmt.Fprintf(cw, format, a...)
++	if cw.err != nil {
++		return cw.n, cw.err
++	}
+ 
+-	return fmt.Fprintf(w, format, a...)
++	c.UnsetWriter(cw)
++	return cw.n, cw.err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+diff --git a/color_test.go b/color_test.go
+index 586039b..2b4caa1 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,6 +2,7 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,519 @@ func TestColor_Fprintln_Newline(t *testing.T) {
+ 	}
+ }
+ 
++func TestColor_Fprint_ByteCount(t *testing.T) {
++	tests := []struct {
++		name       string
++		setup      func(t *testing.T) *Color
++		wantN      int
++		wantOutput string
++	}{
++		{
++			name: "enabled single attribute",
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = false
++				return New(FgRed)
++			},
++			wantN:      11,
++			wantOutput: "\x1b[31mhi\x1b[0m",
++		},
++		{
++			name: "enabled multiple attributes",
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = false
++				return New(FgRed, Bold)
++			},
++			wantN:      13,
++			wantOutput: "\x1b[31;1mhi\x1b[0m",
++		},
++		{
++			name: "disabled NO_COLOR env",
++			setup: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "1")
++				return New(FgRed)
++			},
++			wantN:      2,
++			wantOutput: "hi",
++		},
++		{
++			name: "disabled global NoColor",
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = true
++				return New(FgRed)
++			},
++			wantN:      2,
++			wantOutput: "hi",
++		},
++		{
++			name: "disabled DisableColor",
++			setup: func(t *testing.T) *Color {
++				c := New(FgRed)
++				c.DisableColor()
++				return c
++			},
++			wantN:      2,
++			wantOutput: "hi",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.setup(t)
++			var buf bytes.Buffer
++
++			n, err := c.Fprint(&buf, "hi")
++			if err != nil {
++				t.Fatalf("Fprint() unexpected error: %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.wantOutput {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.wantOutput)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_ByteCount(t *testing.T) {
++	tests := []struct {
++		name       string
++		format     string
++		args       []interface{}
++		setup      func(t *testing.T) *Color
++		wantN      int
++		wantOutput string
++	}{
++		{
++			name:   "enabled format verbs",
++			format: "%s:%d",
++			args:   []interface{}{"abc", 7},
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = false
++				return New(FgRed)
++			},
++			wantN:      14,
++			wantOutput: "\x1b[31mabc:7\x1b[0m",
++		},
++		{
++			name:   "enabled utf-8 multibyte",
++			format: "%s",
++			args:   []interface{}{"你好"},
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = false
++				return New(FgRed)
++			},
++			wantN:      15,
++			wantOutput: "\x1b[31m你好\x1b[0m",
++		},
++		{
++			name:   "disabled NO_COLOR env",
++			format: "%s:%d",
++			args:   []interface{}{"abc", 7},
++			setup: func(t *testing.T) *Color {
++				t.Setenv("NO_COLOR", "1")
++				return New(FgRed)
++			},
++			wantN:      5,
++			wantOutput: "abc:7",
++		},
++		{
++			name:   "disabled global NoColor",
++			format: "%s:%d",
++			args:   []interface{}{"abc", 7},
++			setup: func(t *testing.T) *Color {
++				old := NoColor
++				t.Cleanup(func() { NoColor = old })
++				NoColor = true
++				return New(FgRed)
++			},
++			wantN:      5,
++			wantOutput: "abc:7",
++		},
++		{
++			name:   "disabled DisableColor",
++			format: "%s:%d",
++			args:   []interface{}{"abc", 7},
++			setup: func(t *testing.T) *Color {
++				c := New(FgRed)
++				c.DisableColor()
++				return c
++			},
++			wantN:      5,
++			wantOutput: "abc:7",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.setup(t)
++			var buf bytes.Buffer
++
++			n, err := c.Fprintf(&buf, tt.format, tt.args...)
++			if err != nil {
++				t.Fatalf("Fprintf() unexpected error: %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.wantOutput {
++				t.Errorf("Fprintf() wrote %q, want %q", got, tt.wantOutput)
++			}
++		})
++	}
++}
++
++// errWriteFail is a sentinel error returned by failingWriter once its
++// cumulative byte threshold has been reached.
++var errWriteFail = errors.New("write fail")
++
++// failingWriter forwards writes to an internal buffer until it has written
++// failAfter total bytes, then it returns errWriteFail. The failure point is
++// determined by cumulative bytes rather than the number of Write calls, so the
++// tests are robust to how fmt chunks its writes.
++type failingWriter struct {
++	buf       bytes.Buffer
++	failAfter int
++	written   int
++}
++
++func (fw *failingWriter) Write(p []byte) (int, error) {
++	if fw.written >= fw.failAfter {
++		return 0, errWriteFail
++	}
++
++	limit := len(p)
++	if remain := fw.failAfter - fw.written; remain < limit {
++		limit = remain
++	}
++
++	fw.buf.Write(p[:limit])
++	fw.written += limit
++	if fw.written >= fw.failAfter {
++		return limit, errWriteFail
++	}
++
++	return limit, nil
++}
++
++func TestColor_Fprint_ErrorPropagation(t *testing.T) {
++	tests := []struct {
++		name      string
++		failAfter int
++		wantN     int
++		wantOut   string
++	}{
++		{name: "prefix error", failAfter: 2, wantN: 2, wantOut: "\x1b["},
++		{name: "body error", failAfter: 6, wantN: 6, wantOut: "\x1b[31mh"},
++		{name: "reset error", failAfter: 9, wantN: 9, wantOut: "\x1b[31mhi\x1b["},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			old := NoColor
++			t.Cleanup(func() { NoColor = old })
++			NoColor = false
++
++			c := New(FgRed)
++			fw := &failingWriter{failAfter: tt.failAfter}
++
++			n, err := c.Fprint(fw, "hi")
++			if err != errWriteFail {
++				t.Fatalf("Fprint() error = %v, want %v", err, errWriteFail)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := fw.buf.String(); got != tt.wantOut {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_ErrorPropagation(t *testing.T) {
++	tests := []struct {
++		name      string
++		failAfter int
++		wantN     int
++		wantOut   string
++	}{
++		{name: "prefix error", failAfter: 2, wantN: 2, wantOut: "\x1b["},
++		{name: "body error", failAfter: 6, wantN: 6, wantOut: "\x1b[31mh"},
++		{name: "reset error", failAfter: 9, wantN: 9, wantOut: "\x1b[31mhi\x1b["},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			old := NoColor
++			t.Cleanup(func() { NoColor = old })
++			NoColor = false
++
++			c := New(FgRed)
++			fw := &failingWriter{failAfter: tt.failAfter}
++
++			n, err := c.Fprintf(fw, "%s", "hi")
++			if err != errWriteFail {
++				t.Fatalf("Fprintf() error = %v, want %v", err, errWriteFail)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if got := fw.buf.String(); got != tt.wantOut {
++				t.Errorf("Fprintf() wrote %q, want %q", got, tt.wantOut)
++			}
++		})
++	}
++}
++
++// errFailOnWrite is the sentinel error returned by failOnWriteWriter on the
++// configured Write call.
++var errFailOnWrite = errors.New("fail on write")
++
++// failOnWriteWriter forwards writes to an internal buffer until the failOn-th
++// Write call (1-based). On that call it forwards only the first partial bytes
++// of p, records them, and returns errFailOnWrite, dropping the remainder to
++// simulate a partial write. All other Write calls are forwarded in full. It
++// also counts every Write call it receives so tests can assert that nothing is
++// written after the first error. With colors enabled, the first Write is the
++// color prefix, the second is the formatted body, and the third is the reset
++// sequence; with colors disabled only the single body Write is issued.
++type failOnWriteWriter struct {
++	buf     bytes.Buffer
++	failOn  int // 1-based Write call index at which to fail
++	partial int // number of bytes of p forwarded on the failing call
++	calls   int // total Write calls received
++}
++
++func (w *failOnWriteWriter) Write(p []byte) (int, error) {
++	w.calls++
++	if w.calls == w.failOn {
++		limit := w.partial
++		if limit > len(p) {
++			limit = len(p)
++		}
++
++		w.buf.Write(p[:limit])
++		return limit, errFailOnWrite
++	}
++
++	w.buf.Write(p)
++	return len(p), nil
++}
++
++// enabledColorTest returns a color with color output enabled, restoring the
++// previous global NoColor value when the test finishes.
++func enabledColorTest(t *testing.T) *Color {
++	t.Helper()
++
++	old := NoColor
++	t.Cleanup(func() { NoColor = old })
++	NoColor = false
++
++	return New(FgRed)
++}
++
++// disabledColorEnvTest returns a color disabled via the NO_COLOR environment
++// variable.
++func disabledColorEnvTest(t *testing.T) *Color {
++	t.Helper()
++
++	t.Setenv("NO_COLOR", "1")
++	return New(FgRed)
++}
++
++// disabledColorGlobalTest returns a color disabled via the global NoColor flag.
++func disabledColorGlobalTest(t *testing.T) *Color {
++	t.Helper()
++
++	old := NoColor
++	t.Cleanup(func() { NoColor = old })
++	NoColor = true
++
++	return New(FgRed)
++}
++
++// disabledColorLocalTest returns a color disabled via DisableColor.
++func disabledColorLocalTest(t *testing.T) *Color {
++	t.Helper()
++
++	c := New(FgRed)
++	c.DisableColor()
++	return c
++}
++
++func TestColor_Fprint_WriteOrderErrorPropagation(t *testing.T) {
++	tests := []struct {
++		name    string
++		setup   func(t *testing.T) *Color
++		failOn  int
++		partial int
++		wantN   int
++		wantOut string
++	}{
++		{
++			name:    "prefix error",
++			setup:   enabledColorTest,
++			failOn:  1,
++			partial: 2,
++			wantN:   2,
++			wantOut: "\x1b[",
++		},
++		{
++			name:    "body error",
++			setup:   enabledColorTest,
++			failOn:  2,
++			partial: 1,
++			wantN:   6,
++			wantOut: "\x1b[31mh",
++		},
++		{
++			name:    "reset error",
++			setup:   enabledColorTest,
++			failOn:  3,
++			partial: 2,
++			wantN:   9,
++			wantOut: "\x1b[31mhi\x1b[",
++		},
++		{
++			name:    "body error disabled NO_COLOR",
++			setup:   disabledColorEnvTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++		{
++			name:    "body error disabled global NoColor",
++			setup:   disabledColorGlobalTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++		{
++			name:    "body error disabled DisableColor",
++			setup:   disabledColorLocalTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.setup(t)
++			fw := &failOnWriteWriter{failOn: tt.failOn, partial: tt.partial}
++
++			n, err := c.Fprint(fw, "hi")
++			if err != errFailOnWrite {
++				t.Fatalf("Fprint() error = %v, want %v", err, errFailOnWrite)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := fw.buf.String(); got != tt.wantOut {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.wantOut)
++			}
++			if fw.calls != tt.failOn {
++				t.Errorf("underlying writer received %d Write calls, want %d (no writes after first error)", fw.calls, tt.failOn)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_WriteOrderErrorPropagation(t *testing.T) {
++	tests := []struct {
++		name    string
++		setup   func(t *testing.T) *Color
++		failOn  int
++		partial int
++		wantN   int
++		wantOut string
++	}{
++		{
++			name:    "prefix error",
++			setup:   enabledColorTest,
++			failOn:  1,
++			partial: 2,
++			wantN:   2,
++			wantOut: "\x1b[",
++		},
++		{
++			name:    "body error",
++			setup:   enabledColorTest,
++			failOn:  2,
++			partial: 1,
++			wantN:   6,
++			wantOut: "\x1b[31mh",
++		},
++		{
++			name:    "reset error",
++			setup:   enabledColorTest,
++			failOn:  3,
++			partial: 2,
++			wantN:   9,
++			wantOut: "\x1b[31mhi\x1b[",
++		},
++		{
++			name:    "body error disabled NO_COLOR",
++			setup:   disabledColorEnvTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++		{
++			name:    "body error disabled global NoColor",
++			setup:   disabledColorGlobalTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++		{
++			name:    "body error disabled DisableColor",
++			setup:   disabledColorLocalTest,
++			failOn:  1,
++			partial: 1,
++			wantN:   1,
++			wantOut: "h",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.setup(t)
++			fw := &failOnWriteWriter{failOn: tt.failOn, partial: tt.partial}
++
++			n, err := c.Fprintf(fw, "%s", "hi")
++			if err != errFailOnWrite {
++				t.Fatalf("Fprintf() error = %v, want %v", err, errFailOnWrite)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprintf() n = %d, want %d", n, tt.wantN)
++			}
++			if got := fw.buf.String(); got != tt.wantOut {
++				t.Errorf("Fprintf() wrote %q, want %q", got, tt.wantOut)
++			}
++			if fw.calls != tt.failOn {
++				t.Errorf("underlying writer received %d Write calls, want %d (no writes after first error)", fw.calls, tt.failOn)
++			}
++		})
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

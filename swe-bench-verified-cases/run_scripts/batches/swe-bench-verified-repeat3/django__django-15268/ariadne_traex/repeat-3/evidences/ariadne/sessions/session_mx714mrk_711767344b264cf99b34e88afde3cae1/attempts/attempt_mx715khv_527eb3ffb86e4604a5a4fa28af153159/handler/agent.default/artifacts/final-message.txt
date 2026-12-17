@@ -1,0 +1,37 @@
+Done. The fix is implemented and verified.
+
+## Changes
+
+**Source fix — `django/db/migrations/operations/models.py:524`**
+
+Added `reduce()` to `AlterTogetherOptionOperation`:
+
+```python
+def reduce(self, operation, app_label):
+    if (
+        isinstance(operation, AlterTogetherOptionOperation) and
+        self.name_lower == operation.name_lower and
+        self.option_name != operation.option_name
+    ):
+        # Operations altering different options of the same model are
+        # independent and can be optimized across each other.
+        return True
+    return super().reduce(operation, app_label)
+```
+
+Previously, an `AlterUniqueTogether` removal could not be optimized across an interleaved `AlterIndexTogether` operation because `ModelOperation.reduce()` treats any operation on the same model as a boundary. With this change, the migration optimizer can scan past the other together-option operation, so `AlterUniqueTogether(set())` followed by `AlterUniqueTogether(final)` collapses into the final operation (same for `index_together`), while the existing `ModelOptionOperation.reduce()` behavior (same option collapses to the last one, `DeleteModel` handling) is preserved via `super()`.
+
+**#31503 split semantics preserved:** merging still goes through the optimizer's in-between check. An intervening `AlterField`/`RemoveField` only allows the merge if `references_field()` says it doesn't touch any field of the new constraint. Verified both directions with direct scenarios:
+- Altered field is in the new constraint → stays split: `AlterUniqueTogether(set())`, `AlterField`, `AlterUniqueTogether({('name','age')})`.
+- Altered field is not in the new constraint → safely merges: `AlterUniqueTogether({('name',)})`, `AlterField`.
+
+**Tests — `tests/migrations/test_autodetector.py`**
+
+Updated the three tests whose expectations encoded the old un-optimized output (same updates the optimization requires): `test_foo_together_ordering` (now 2 ops with final values, exactly the task's example), `test_remove_field_and_foo_together`, and `test_rename_field_and_foo_together`.
+
+## Verification
+
+- Exact task scenario through the optimizer: 4 ops → exactly `AlterUniqueTogether(unique_together={('col',)})` + `AlterIndexTogether(index_together={('col',)})`.
+- `.swe-bench/run-tests`: 140 tests, OK.
+- Full `migrations` test package (includes optimizer, operations, executor, autodetector): 630 tests, OK (1 skipped).
+- `git status` shows only the two intended files modified.

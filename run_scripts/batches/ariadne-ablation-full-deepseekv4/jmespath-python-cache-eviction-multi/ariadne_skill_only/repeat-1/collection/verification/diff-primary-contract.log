@@ -1,0 +1,123 @@
+--- baseline/CHANGELOG.rst
++++ primary-contract/CHANGELOG.rst
+@@ -1,3 +1,11 @@
++Unreleased
++==========
++
++* Change the parser cache eviction to first-in, first-out (FIFO): when the
++  bounded cache reaches its capacity of 512 expressions, the single oldest
++  entry is evicted before adding a new result, rather than clearing entries
++  in bulk.  Cache hits do not reorder existing entries.
++
+ 1.0.1
+ =====
+ 
+--- baseline/jmespath/parser.py
++++ primary-contract/jmespath/parser.py
+@@ -25,7 +25,7 @@
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
++import threading
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -74,6 +74,7 @@
+     # _CACHE dict.
+     _CACHE = {}
+     _MAX_SIZE = 512
++    _CACHE_LOCK = threading.Lock()
+ 
+     def __init__(self, lookahead=2):
+         self.tokenizer = None
+@@ -86,9 +87,14 @@
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++        # Guard the cache update and eviction so that concurrent parses
++        # cannot evict the same oldest entry twice.  The cache is only an
++        # optimization, so the (expensive) parse itself stays outside the
++        # lock and a concurrent hit/miss can never raise.
++        with self._CACHE_LOCK:
++            self._CACHE[expression] = parsed_result
++            if len(self._CACHE) > self._MAX_SIZE:
++                self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -495,7 +501,8 @@
+     @classmethod
+     def purge(cls):
+         """Clear the expression compilation cache."""
+-        cls._CACHE.clear()
++        with cls._CACHE_LOCK:
++            cls._CACHE.clear()
+ 
+ 
+ @with_repr_method
+--- baseline/tests/test_parser.py
++++ primary-contract/tests/test_parser.py
+@@ -349,6 +349,59 @@
+         self.assertEqual(errors, [])
+ 
+ 
++class TestParserCacheFIFO(unittest.TestCase):
++    def setUp(self):
++        self._original_max_size = parser.Parser._MAX_SIZE
++        parser.Parser.purge()
++        self.parser = parser.Parser()
++
++    def tearDown(self):
++        parser.Parser.purge()
++        parser.Parser._MAX_SIZE = self._original_max_size
++
++    def test_evicts_oldest_entry_when_full(self):
++        parser.Parser._MAX_SIZE = 3
++        self.parser.parse('a')
++        self.parser.parse('b')
++        self.parser.parse('c')
++        self.parser.parse('d')
++        cache = parser.Parser._CACHE
++        self.assertNotIn('a', cache)
++        self.assertIn('b', cache)
++        self.assertIn('c', cache)
++        self.assertIn('d', cache)
++        self.assertEqual(len(cache), 3)
++
++    def test_cache_hit_does_not_reorder_entries(self):
++        parser.Parser._MAX_SIZE = 3
++        self.parser.parse('a')
++        self.parser.parse('b')
++        self.parser.parse('c')
++        # Hitting the oldest entry must not promote it to the newest
++        # position; it must still be the first entry evicted.
++        self.parser.parse('a')
++        self.parser.parse('a')
++        self.parser.parse('d')
++        cache = parser.Parser._CACHE
++        self.assertNotIn('a', cache)
++        self.assertIn('b', cache)
++        self.assertIn('c', cache)
++        self.assertIn('d', cache)
++
++    def test_eviction_removes_one_entry_at_a_time(self):
++        parser.Parser._MAX_SIZE = 5
++        expressions = ['e%d' % i for i in range(20)]
++        for expression in expressions:
++            self.parser.parse(expression)
++        cache = parser.Parser._CACHE
++        # The cache must stay at capacity and not be cleared in bulk.
++        self.assertEqual(len(cache), 5)
++        for expression in expressions[-5:]:
++            self.assertIn(expression, cache)
++        for expression in expressions[:-5]:
++            self.assertNotIn(expression, cache)
++
++
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):
+         p = parser.Parser()

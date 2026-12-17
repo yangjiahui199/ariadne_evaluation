@@ -1,0 +1,54 @@
+{
+  "step_id": "step_mx708n6y_8ea34b8e885a41bf886f516ca4e5c365",
+  "session_id": "session_mx707y2q_b3fd42705dad4d0689b51968cab5988d",
+  "execution_state_id": "exec_mx707y2v_4fb66997b6b243f2bd0ffbecc1e7c64a",
+  "node_ref": "task/agent",
+  "node_hash": "9ed1903d2e03bef7675e9c1f5bb57150bde8542788997f53273940267d713cf5",
+  "router_ref": "task/default",
+  "resolved_input": {
+    "task": "Work in the local django/django repository at base commit 7af8f4127397279d19ef7c7899e93018274e2f9b. Fix the bug where calling QuerySet.none() on combined queries (e.g. qs1.union(qs2)) returns all results instead of an empty result set, matching the semantics of none() on ordinary querysets (including the reported ModelMultipleChoiceField-with-union() empty-form-submission scenario). Locate the relevant query/sql compiler code in the repository, implement a real source change (not a test-only workaround), and preserve unrelated behavior and existing none() semantics for non-combined queries. Verify with relevant local tests using .swe-bench/run-tests and record the commands and results. Keep the final changes in the workspace repository; do not publish, push, install system packages, use container tools, or read evaluation materials outside the workspace. The entire task must be done independently and offline: use only the task text and repository files under the current working directory (existing source, tests, local docs); no web search, network access, or reference to external MRs/PRs, issue discussions, fix commits, diffs/patches, other branches, or historical/future implementations."
+  },
+  "input_sources": {
+    "task": {
+      "source": "selected_work_assignment",
+      "confidence": "high"
+    }
+  },
+  "handler_ref": "agent.default",
+  "attempt_ids": [
+    "attempt_mx708na8_740c373d1ac148fc94e9a424d973175d"
+  ],
+  "status": "completed",
+  "created_at": "2026-12-03T03:38:13.855Z",
+  "updated_at": "2026-12-03T03:41:31.483Z",
+  "artifact_refs": [
+    {
+      "id": "artifact_mx70cvoi_20c3a77bf8154f39948dc6a5198baec8",
+      "name": "execution_manifest",
+      "kind": "value",
+      "value": "attempts/attempt_mx708na8_740c373d1ac148fc94e9a424d973175d/handler/agent.default/artifacts/execution_manifest.json"
+    },
+    {
+      "id": "artifact_mx70cvoj_b8b9b2e60f054dd7b8266152607f1f36",
+      "name": "final_message",
+      "kind": "file",
+      "value": "attempts/attempt_mx708na8_740c373d1ac148fc94e9a424d973175d/handler/agent.default/artifacts/final-message.txt"
+    },
+    {
+      "id": "artifact_mx70cvol_053dc56432744d0a8135a2631bb152e3",
+      "name": "stdout",
+      "kind": "file",
+      "value": "attempts/attempt_mx708na8_740c373d1ac148fc94e9a424d973175d/handler/agent.default/artifacts/stdout.jsonl"
+    },
+    {
+      "id": "artifact_mx70cvom_436f398282564670af4036cb54e4a773",
+      "name": "raw_result",
+      "kind": "file",
+      "value": "attempts/attempt_mx708na8_740c373d1ac148fc94e9a424d973175d/handler/agent.default/artifacts/raw-result.json"
+    }
+  ],
+  "output": {
+    "agent_result": "## 修复完成\n\n### 根因\n`QuerySet.none()` 通过 `Query.set_empty()` 在查询的 `where` 子句中添加 `NothingNode`（`django/db/models/sql/query.py:1778`）。普通查询编译时 `WHERE` 子句会触发 `EmptyResultSet`，从而返回空结果。但组合查询（`union()`/`intersection()`/`difference()`）在编译时走 `SQLCompiler.get_combinator_sql()`（`django/db/models/sql/compiler.py:433`），该路径只编译 `combined_queries` 中的子查询，完全忽略外层查询的 `where`，因此 `none()` 标记被丢弃，返回了全部结果。\n\n### 修改\n`django/db/models/sql/compiler.py` — 在 `get_combinator_sql()` 开头检查外层查询是否为空，为空则抛出 `EmptyResultSet`，交由既有的 `execute_sql()` 异常处理返回空结果集：\n\n```python\ndef get_combinator_sql(self, combinator, all):\n    if self.query.is_empty():\n        raise EmptyResultSet\n    features = self.connection.features\n    ...\n```\n\n该检查位于 `as_sql()` 的后端特性检查之后，因此不影响不支持相应组合操作的后端原有的 `NotSupportedError` 行为；非组合查询路径完全不变。`combined_queries` 中子查询的空集处理（`if not query.is_empty()`）也保持不变。\n\n### 验证\n- 复现脚本（修复前 `qs1.union(qs2).none()` 返回 4 条，修复后 0 条），并验证：\n  - `union/intersection/difference` + `none()` 的 `list()`、`count()`、`exists()`、切片、`values()/values_list()`、作为子查询均为空；\n  - 普通 `none()`、空子查询 union/intersection/difference、`none().union(qs)` 等既有语义不变；\n  - 报告中的 `ModelMultipleChoiceField(union(...), required=False)` 空表单提交：`cleaned_data` 为空且 m2m 计数为 0。\n- 规定测试命令及结果：\n  - `.swe-bench/run-tests` → **Ran 31 tests, OK (skipped=2)**\n  - `.swe-bench/run-tests queries` → **Ran 388 tests, OK (skipped=13, expected failures=2)**\n  - `.swe-bench/run-tests aggregation model_forms` → **Ran 286 tests, OK (skipped=2)**\n  - `.swe-bench/run-tests queries.test_explain filtered_relation forms_tests.field_tests.test_multiplechoicefield model_forms.test_modelchoicefield` → **Ran 100 tests, OK (skipped=7)**\n\n### 最终改动\n仅一个源文件：`django/db/models/sql/compiler.py`（+2 行），工作区 `git status` 仅显示该修改，未改动测试文件。"
+  },
+  "completed_at": "2026-12-03T03:41:31.483Z"
+}

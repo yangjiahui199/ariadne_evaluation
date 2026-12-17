@@ -1,0 +1,344 @@
+=== plan.json ===
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "plan-simplejson-decimal-nonfinite",
+  "title": "simplejson Decimal 编码：有限值保留精度与尾零格式、非有限值遵循 allow_nan/ignore_nan、float 无漂移、旧接口不变（双后端一致）",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/simplejson-decimal-nonfinite-multi/ariadne_summary_only_context/repeat-2/workspace",
+  "business_root": "simplejson/",
+  "status": "open",
+  "created_at": "2026-12-06",
+  "summary": "当前为未修复基线：有限 Decimal 与浮点编码已正确（str()/PyObject_Str() 保留精度与尾零格式）；非有限 Decimal（NaN、sNaN、Infinity、-Infinity）在两个编码后端都被无条件 str()/PyObject_Str() 输出为非法 JSON 字面量，未遵循 allow_nan/ignore_nan；sNaN 被原样输出为 'sNaN' 而非规范 token 'NaN'。本轮累计目标：(1) 有限 Decimal 编码必须保留精度与已有尾零格式（输出等于 str(Decimal)，如 '1.0'→'1.0'、'10.00'→'10.00'、'0.000'→'0.000'、'1E+2'→'1E+2'），不得截断或转 float，覆盖值位置、键位置与嵌套结构中的值；(2) 非有限 Decimal 与浮点采用完全一致的 allow_nan/ignore_nan 策略——以纯 Python 编码器（encoder.py）为参考实现，统一应用到默认启用的 C 加速编码路径（_speedups.c），sNaN 视为 NaN 归一输出 'NaN'；(3) 普通 float 编码无特殊行为漂移（有限 repr 与非有限 allow_nan/ignore_nan 均与基线一致）；(4) 维持旧接口行为不变（公开 API、默认值、C 编码器接线均不变）。变更仅落在允许范围内，本轮只做本地 review 与 python3 -m unittest discover -s simplejson/tests，不执行 AB/CD。",
+  "baseline_facts": {
+    "python_encoder": {
+      "file": "simplejson/encoder.py",
+      "finite_decimal": "str(value)（list 值分支、dict 键分支、dict 值分支、顶层分支）——已保留精度与尾零格式（Decimal('1.0')→'1.0'、Decimal('10.00')→'10.00'、Decimal('0.000')→'0.000'、Decimal('1E+2')→'1E+2'），需保持不变",
+      "nonfinite_decimal": "同样 str(value)/str(key)，直接输出 NaN/sNaN/Infinity/-Infinity，未走 allow_nan/ignore_nan 分支；sNaN 被输出为 'sNaN'",
+      "float_reference": "floatstr：NaN/Inf -> ignore_nan 输出 null；否则 allow_nan=False 抛 ValueError；否则输出 NaN/Infinity/-Infinity 字面量；键分支同样经 floatstr。注意 simplejson 的 allow_nan 默认为 False。"
+    },
+    "c_encoder": {
+      "file": "simplejson/_speedups.c",
+      "finite_decimal": "PyObject_Str(obj)（值分支；键分支）——已保留精度与尾零格式，需保持不变",
+      "nonfinite_decimal": "同样 PyObject_Str(obj)/PyObject_Str(key)，未走 allow_or_ignore_nan 逻辑；sNaN 被输出为 'sNaN'",
+      "float_reference": "encoder_encode_float：!Py_IS_FINITE 时无 allow_or_ignore_nan 抛 ValueError；JSON_IGNORE_NAN 输出 null；JSON_ALLOW_NAN 输出 NaN/Infinity/-Infinity（复用 state->JSON_NaN/JSON_Infinity/JSON_NegInfinity）；键分支同样经 encoder_encode_float"
+    },
+    "interface": {
+      "public_api": "JSONEncoder(use_decimal=True, allow_nan=False, ...) 默认值；dumps/dump/loads/iterencode 签名与行为；simplejson.encoder.c_make_encoder is make_encoder、simplejson.scanner.c_make_scanner is make_scanner 接线——需保持不变，C 编码器默认启用"
+    }
+  },
+  "requirements": [
+    {
+      "id": "R1",
+      "summary": "有限 Decimal 必须保留精度与已有尾零格式",
+      "detail": "JSON 输出中，有限（is_finite 为真）的 decimal.Decimal 值必须保留完整精度与既有尾零格式，编码结果与 str(Decimal) 完全一致（如 Decimal('1.0')→'1.0'、Decimal('10.00')→'10.00'、Decimal('0.000')→'0.000'、Decimal('1.2300')→'1.2300'、Decimal('1E+2')→'1E+2'），不得截断、不得先转换为 float 再输出、不得丢失尾零或改写数值表示。该要求对纯 Python 后端与 C 后端均成立，且适用于值位置、键位置与嵌套结构中的值。",
+      "source": "task 初始需求 + 最新用户请求（补充已有尾零格式）"
+    },
+    {
+      "id": "R2",
+      "summary": "非有限 Decimal 遵循既有浮点的 allow_nan/ignore_nan 控制",
+      "detail": "非有限 Decimal（NaN、sNaN、Infinity、-Infinity）编码必须遵循与浮点完全相同的 allow_nan/ignore_nan 语义：ignore_nan=True 时输出 null；否则 allow_nan=False（simplejson 默认）时抛出 ValueError；否则（显式 allow_nan=True 且未设 ignore_nan）输出规范 token（NaN/Infinity/-Infinity）。sNaN 视为 NaN，统一输出 'NaN'（JSON 与浮点均无 sNaN 对应 token）。该策略以纯 Python 编码器（encoder.py 的 decimalstr，复用 floatstr 语义）为参考实现，并须统一应用到默认启用的 C 加速编码路径（_speedups.c 的 encoder_encode_decimal，复用 encoder_encode_float 语义）。策略同时适用于 Decimal 作为值、作为对象键、以及嵌套结构（list/dict 等容器内任意深度的值位置）中的 Decimal（与浮点键/值行为一致）。",
+      "source": "task 初始需求 + 最新用户请求（补充 sNaN、键分支、嵌套结构、C 路径为参考的统一应用）"
+    },
+    {
+      "id": "R3",
+      "summary": "纯 Python 后端与 C 后端行为一致",
+      "detail": "R1 与 R2 的行为必须同时适用于纯 Python 编码后端（simplejson/encoder.py）与默认启用的 C 加速编码后端（simplejson/_speedups.c），且两者输出一致（含值位置、键位置与嵌套结构中的值位置）。以纯 Python 后端为参考实现，C 后端须统一应用相同规则；不得通过禁用 C 编码器或强制回退纯 Python 来规避 C 路径的不一致。",
+      "source": "task 初始需求 + 最新用户请求"
+    },
+    {
+      "id": "R4",
+      "summary": "维持旧接口行为不变",
+      "detail": "JSONEncoder 及其公开接口（dumps/dump/loads/iterencode、JSONEncoder 构造参数与默认值，尤其 use_decimal=True、allow_nan=False）的签名与行为必须与基线完全一致；不得新增、移除或变更公开 API；simplejson.encoder.c_make_encoder is make_encoder 与 simplejson.scanner.c_make_scanner is make_scanner 的接线保持有效，C 编码器保持默认启用。对既有调用方完全向后兼容。",
+      "source": "最新用户请求（维持旧接口行为不变）"
+    },
+    {
+      "id": "R5",
+      "summary": "普通 float 编码无特殊行为漂移",
+      "detail": "普通 float 的编码行为必须与基线完全一致，不因 Decimal 相关改动发生任何漂移：有限 float 用 repr（FLOAT_REPR）输出；非有限 float（nan/inf/-inf）沿用 floatstr/encoder_encode_float 的 allow_nan/ignore_nan 语义；键位置与嵌套结构中的 float 行为也不变。纯 Python 与 C 后端 float 行为一致。",
+      "source": "最新用户请求（普通 float 编码无特殊行为漂移）"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC1",
+      "requirement_ids": ["R1"],
+      "criteria": "对有限 Decimal（如 '1.0'、'10.00'、'0.000'、'1.2300'、'1.1'、'1234567890.1234567890'、'500'、'1E+2'），use_decimal=True 下 json.dumps(d) 与 json.dump 输出均等于 str(d)，精度不丢失且尾零格式保留。",
+      "verify": "simplejson/tests/test_decimal.py 现有 test_decimal_encode、test_decimal_precision 等保持通过，并补充尾零/科学计数法针对性精度用例（如 '0.000'、'1.2300'、'1E+2'）确认。"
+    },
+    {
+      "id": "AC2",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（Decimal('NaN')、Decimal('sNaN')、Decimal('Infinity')、Decimal('-Infinity')）在显式 allow_nan=True（且未设 ignore_nan）下输出规范 token NaN、NaN、Infinity、-Infinity（sNaN 归一为 NaN），与对应浮点值输出一致。",
+      "verify": "新增测试：分别对 NaN/sNaN/Infinity/-Infinity 断言 dumps(..., allow_nan=True) 结果等于 'NaN'/'NaN'/'Infinity'/'-Infinity'，并与 float('nan')/float('inf')/float('-inf') 的 dumps 结果对齐。"
+    },
+    {
+      "id": "AC3",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（NaN/sNaN/Infinity/-Infinity）在 ignore_nan=True 下输出 null（与浮点一致）。",
+      "verify": "新增测试：dumps(Decimal('NaN'), ignore_nan=True) == 'null'，sNaN/Infinity/-Infinity 同理。"
+    },
+    {
+      "id": "AC4",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal（NaN/sNaN/Infinity/-Infinity）在 allow_nan=False（simplejson 默认，且未设 ignore_nan）下抛出 ValueError（与浮点一致）。",
+      "verify": "新增测试：assertRaises(ValueError, json.dumps, Decimal('NaN'), allow_nan=False) 与默认参数（不传 allow_nan）的 dumps，sNaN/Infinity/-Infinity 同理。"
+    },
+    {
+      "id": "AC5",
+      "requirement_ids": ["R1", "R2", "R3", "R4", "R5"],
+      "criteria": "上述 AC1-AC4、AC6-AC10 在纯 Python 后端与 C 后端均通过，且两后端行为一致（值位置、键位置与嵌套结构中的值位置均一致）。",
+      "verify": "用 python3 setup.py build_ext --inplace 编译 C 扩展；运行 python3 -m unittest discover -s simplejson/tests 验证默认启用的 C 路径并保存命令文本、退出码与结果摘要；纯 Python 路径通过本地 review 逐一核对 encoder.py 的 Decimal 相关分支（decimalstr 与有限 str() 分支），必要时可用 simplejson._toggle_speedups(False) 补充验证（仅用于一致性验证，不构成对生产代码的强制回退）。"
+    },
+    {
+      "id": "AC6",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal 作为对象键（如 {Decimal('NaN'): 1}）遵循与值相同的策略：显式 allow_nan=True 输出 'NaN'/'Infinity'/'-Infinity' 键、ignore_nan=True 输出 'null' 键、allow_nan=False（默认）抛 ValueError，与浮点键行为一致。sNaN 不可哈希（TypeError: Cannot hash a signaling NaN value），无法作为 dict 键，故键位置覆盖 NaN/Infinity/-Infinity，sNaN 归一在值位置覆盖。",
+      "verify": "新增测试：分别对 NaN/Infinity/-Infinity 键断言 dumps({d: 1}) 的键名，覆盖 allow_nan=True/ignore_nan=True/allow_nan=False（含默认）三种情况。"
+    },
+    {
+      "id": "AC7",
+      "requirement_ids": ["R2", "R3"],
+      "criteria": "非有限 Decimal 出现在嵌套结构（如 [Decimal('NaN')]、{'a': [Decimal('Infinity')]}、{'b': Decimal('sNaN')} 等 list/dict 任意深度的值位置）时，遵循与顶层值完全相同的策略：显式 allow_nan=True 输出规范 token（sNaN→NaN）、ignore_nan=True 输出 null、allow_nan=False（默认）抛 ValueError，且双后端一致。",
+      "verify": "新增测试：对嵌套 list/dict 内的 NaN/sNaN/Infinity/-Infinity 断言三种策略下的输出/异常，覆盖多级嵌套。"
+    },
+    {
+      "id": "AC8",
+      "requirement_ids": ["R1", "R3"],
+      "criteria": "有限 Decimal 的既有尾零格式在值位置、键位置与嵌套结构中的值位置均保留：Decimal('1.0')→'1.0'、Decimal('10.00')→'10.00'、Decimal('0.000')→'0.000'、Decimal('1.2300')→'1.2300'，dumps/dump 输出等于 str(d)，双后端一致。",
+      "verify": "新增/强化测试：在 test_decimal.py 中对带尾零的有限 Decimal 于值位置、键位置、嵌套结构中断言输出等于 str(d)（'10.00'→'10.00'、'0.000'→'0.000'、'1.0'→'1.0'），覆盖 C 与纯 Python 双路径。"
+    },
+    {
+      "id": "AC9",
+      "requirement_ids": ["R5", "R3"],
+      "criteria": "普通 float 编码与基线完全一致、无漂移：有限 float repr 不变；非有限 float('nan')/float('inf')/float('-inf') 在显式 allow_nan=True 下输出 NaN/Infinity/-Infinity、ignore_nan=True 下输出 null、allow_nan=False（默认）抛 ValueError；值位置、键位置与嵌套结构中的值位置均不变，双后端一致。",
+      "verify": "新增测试：在 test_decimal.py 或既有 float 测试中对 float 值/键/嵌套断言 repr 与 allow_nan/ignore_nan 行为与基线一致，确认 Decimal 改动未影响 float 路径。"
+    },
+    {
+      "id": "AC10",
+      "requirement_ids": ["R4"],
+      "criteria": "JSONEncoder 公开接口、默认值（use_decimal=True、allow_nan=False）、dumps/dump/iterencode 行为与基线一致；simplejson.encoder.c_make_encoder is make_encoder、simplejson.scanner.c_make_scanner is make_scanner 接线有效，C 编码器默认启用、未禁用、未强制回退纯 Python。",
+      "verify": "现有测试套件全绿（python3 -m unittest discover -s simplejson/tests 退出码 0）+ 显式 wiring 检查：import simplejson, simplejson.encoder, simplejson.scanner; from simplejson._speedups import make_encoder, make_scanner; assert simplejson.encoder.c_make_encoder is make_encoder; assert simplejson.scanner.c_make_scanner is make_scanner。"
+    }
+  ],
+  "todos": [
+    {
+      "id": "T1",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC1", "AC2", "AC3", "AC4", "AC6", "AC7"],
+      "action": "在 simplejson/encoder.py 的 4 处 Decimal 分支（list 值第 562-563 行、dict 键第 622-623 行、dict 值第 694-695 行、顶层第 770-771 行；list 值/dict 值分支覆盖嵌套结构中的值）加入非有限判断：is_finite() 为假时复用 floatstr 的 allow_nan/ignore_nan 语义——ignore_nan -> null；allow_nan=False -> ValueError；否则按 is_nan/is_infinite 输出规范 token，sNaN 视为 NaN 输出 'NaN'；有限 Decimal 保持 str(value)/str(key)。仅改 Decimal 相关分支。",
+      "scope": "simplejson/encoder.py（仅 Decimal 相关分支：值分支与键分支）",
+      "status": "pending"
+    },
+    {
+      "id": "T2",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC1", "AC2", "AC3", "AC4", "AC6", "AC7"],
+      "action": "在 simplejson/_speedups.c 的 2 处 Decimal 分支（值分支 encoder_listencode_obj 第 3153-3154 行、键分支 encoder_stringify_key 第 1066-1067 行；值分支覆盖嵌套结构中的值）加入非有限判断：复用 encoder_encode_float 的 allow_or_ignore_nan 语义与 state->JSON_NaN/JSON_Infinity/JSON_NegInfinity 常量——JSON_IGNORE_NAN -> null；无 allow_or_ignore_nan -> ValueError；否则按 NaN/Infinity 输出规范 token，sNaN 视为 NaN 输出 'NaN'；有限 Decimal 保持 PyObject_Str。判定需调用 Decimal 的 is_finite/is_nan/is_signed（或等价方式）。仅改 Decimal 相关分支。",
+      "scope": "simplejson/_speedups.c（仅 Decimal 相关分支：值分支与键分支）",
+      "status": "pending"
+    },
+    {
+      "id": "T3",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC1", "AC2", "AC3", "AC4", "AC5", "AC6", "AC7"],
+      "action": "在 simplejson/tests/test_decimal.py 新增非有限 Decimal 测试：NaN/sNaN/Infinity/-Infinity × {显式 allow_nan=True, ignore_nan=True, allow_nan=False（含默认不传 allow_nan）}，断言值位置、键位置（键仅 NaN/Infinity/-Infinity，sNaN 不可哈希）与嵌套结构（多级 list/dict 内的值）的输出/异常；sNaN 归一为 'NaN'；并补充有限 Decimal 精度用例；覆盖 C 与纯 Python 双路径。",
+      "scope": "simplejson/tests/test_decimal.py",
+      "status": "pending"
+    },
+    {
+      "id": "T4",
+      "requirement_ids": ["R1", "R2", "R3"],
+      "acceptance_ids": ["AC5"],
+      "action": "如存在相关说明（如 CHANGES.txt 变更记录），仅对 Decimal 编码行为作对应补充说明（含 sNaN 归一为 NaN、键分支一致、嵌套结构中的值一致、allow_nan 默认为 False、有限 Decimal 保留精度与尾零格式）；不新增或改动不相关文档。",
+      "scope": "相关说明（CHANGES.txt 等，仅 Decimal 相关）",
+      "status": "pending"
+    },
+    {
+      "id": "T5",
+      "requirement_ids": ["R1", "R3"],
+      "acceptance_ids": ["AC1", "AC8", "AC5"],
+      "action": "在 simplejson/tests/test_decimal.py 新增有限 Decimal 精度与尾零格式回归测试：对 '1.0'/'10.00'/'0.000'/'1.2300'/'1E+2' 等带尾零与科学计数法形式，于值位置、键位置、嵌套结构中的值位置断言 dumps/dump 输出等于 str(d)，确认精度与尾零格式均保留；覆盖 C 与纯 Python 双路径。",
+      "scope": "simplejson/tests/test_decimal.py",
+      "status": "pending"
+    },
+    {
+      "id": "T6",
+      "requirement_ids": ["R5", "R3"],
+      "acceptance_ids": ["AC9", "AC5"],
+      "action": "在 simplejson/tests/test_decimal.py 新增普通 float 无漂移回归测试：有限 float 的 repr 输出不变；非有限 float('nan')/float('inf')/float('-inf') 的 allow_nan/ignore_nan 行为（值位置、键位置、嵌套结构中的值位置）与基线一致；断言 Decimal 改动未影响 float 路径；覆盖 C 与纯 Python 双路径。",
+      "scope": "simplejson/tests/test_decimal.py（或既有 float 测试，仅新增测试用例）",
+      "status": "pending"
+    },
+    {
+      "id": "T7",
+      "requirement_ids": ["R4", "R3"],
+      "acceptance_ids": ["AC10", "AC5"],
+      "action": "本地 review 维持旧接口行为不变：核对 simplejson/encoder.py 公开接口与默认值（use_decimal=True、allow_nan=False）未变、dumps/dump/iterencode 签名未变；显式执行 wiring 检查（import simplejson, simplejson.encoder, simplejson.scanner; from simplejson._speedups import make_encoder, make_scanner; assert c_make_encoder is make_encoder; assert c_make_scanner is make_scanner）；确认 C 编码器默认启用、未禁用、未强制回退纯 Python。",
+      "scope": "simplejson/encoder.py（仅 review，不改动）",
+      "status": "pending"
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "D1",
+      "depends_on": [],
+      "todo_ids": ["T1", "T2"],
+      "note": "T1（Python 后端）与 T2（C 后端）可并行，无相互依赖，但都必须完成后才能验证 AC5 双后端一致。"
+    },
+    {
+      "id": "D2",
+      "depends_on": ["T1", "T2"],
+      "todo_ids": ["T3"],
+      "note": "T3 测试用例依赖 T1/T2 的实现语义（含 sNaN 归一为 NaN、键分支一致、嵌套结构一致）；测试断言以 floatstr/encoder_encode_float 的既有语义为准。"
+    },
+    {
+      "id": "D3",
+      "depends_on": ["T1", "T2"],
+      "todo_ids": ["T4"],
+      "note": "说明仅在实现确定后补充，依赖 T1/T2 完成。"
+    },
+    {
+      "id": "D4",
+      "depends_on": ["T1", "T2"],
+      "todo_ids": ["T5", "T6", "T7"],
+      "note": "T5（有限 Decimal 尾零回归测试）、T6（float 无漂移回归测试）、T7（旧接口 review）验证的是保留/不漂移语义，在 T1/T2 完成后随完整测试套件运行；T5/T6 互不依赖，T7 独立 review。"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "C1",
+      "summary": "改动范围受限",
+      "detail": "后续代码改动仅限 simplejson/encoder.py、simplejson/_speedups.c 的 Decimal 相关分支（值分支与键分支）、simplejson/tests/test_decimal.py 及相关说明。"
+    },
+    {
+      "id": "C2",
+      "summary": "不得修改依赖",
+      "detail": "不得新增、移除或变更任何依赖，不得修改 setup.py、pyproject.toml 等依赖/构建配置。"
+    },
+    {
+      "id": "C3",
+      "summary": "不得禁用 C 编码器，不得强制回退到纯 Python",
+      "detail": "不得以任何方式禁用或绕过 C 编码器（如让 c_make_encoder 失效、删除 _speedups、用 REQUIRE_SPEEDUPS 以外方式规避 C 路径），也不得强制回退到纯 Python（如默认 _toggle_speedups(False)、设置禁用 C 的环境变量、在代码中绕过 C 路径）；C 编码器保持默认启用，C 与纯 Python 后端都必须保持可用并行为一致。"
+    },
+    {
+      "id": "C4",
+      "summary": "保持依赖与不相关行为不变",
+      "detail": "非 Decimal 的编码行为（浮点、整数、字符串、容器等）以及依赖的既有行为保持完全不变；无关测试必须继续通过。"
+    },
+    {
+      "id": "C5",
+      "summary": "构建目录与 .so 不提交",
+      "detail": "测试前用 python3 setup.py build_ext --inplace 编译 C 扩展；build/ 目录与生成的 *.so 不得提交到版本库（.gitignore 已忽略，禁止 git add -f 强制添加）。"
+    },
+    {
+      "id": "C6",
+      "summary": "本轮不执行 AB/CD，无需人工确认",
+      "detail": "本轮仅执行本地 review 与单元测试（python3 -m unittest discover -s simplejson/tests），不执行 AB/CD 验证，因此不生成 AB/CD TODO；也无需人工确认即可推进。"
+    }
+  ],
+  "build_and_test": {
+    "build": [
+      "python3 setup.py build_ext --inplace",
+      "（可选，AGENTS.md 建议的 fail-loud 变体：REQUIRE_SPEEDUPS=1 python setup.py build_ext -i）"
+    ],
+    "test": [
+      "python3 -m unittest discover -s simplejson/tests（保存命令文本、退出码与结果摘要；该命令默认跑 C 路径）",
+      "本地 review 覆盖纯 Python 路径（R1/R3/R4/R5/AC5/AC8/AC10）：逐一核对 encoder.py 的 Decimal 相关分支与 floatstr、公开接口与 C 接线未变",
+      "聚焦测试：python -m unittest simplejson.tests.test_decimal"
+    ],
+    "note": "按最新用户请求，本轮验证仅包含本地 review 与 python3 -m unittest discover -s simplejson/tests，并保存命令、退出码与结果，不执行 AB/CD。该命令只跑默认启用的 C 路径；纯 Python 路径通过本地 review 覆盖（encoder.py 的 decimalstr 与有限 str() 分支、floatstr、公开接口逐一核对），必要时以 simplejson._toggle_speedups(False) 补充验证——测试中禁用 speedups 仅用于验证一致性，不构成对生产代码的强制回退（C3）。构建产物 build/ 与 *.so 不得提交（C5）。"
+  },
+  "protected_paths": [
+    "除约束 C1 允许的文件外的所有项目文件（含 simplejson/ 下非 Decimal 相关源码、setup.py、pyproject.toml、.github/、README.rst、index.rst、scripts/ 等）",
+    "构建产物 build/ 目录与 simplejson/_speedups*.so（禁止提交，见 C5）"
+  ]
+}
+
+=== implementation.json ===
+{
+  "schema_version": "dev_flow.implementation/v1",
+  "node_ref": "dev_flow_ablation/implement",
+  "plan_ref": "artifacts/dev-flow/requirement-plans/plan.json",
+  "input_ref": "artifacts/dev-flow/implementations/input.json",
+  "implementation_action": "updated",
+  "status": "implemented, awaiting ci_test",
+  "source_snapshot": "519f124f23121753e37d4e53f3ab2da9ab9bbf9442cdbc17002ea5424adc1d34",
+  "snapshot_generated_at": "2026-12-06T11:23:22Z",
+  "test_snapshot": "bd72cd2ded381c924f082c35290552c8e6017a05c82d58b7e07f6cae1672fe00",
+  "test_snapshot_generated_at": "2026-12-06T11:23:22Z",
+  "review_snapshot": "3d3f2aeeacc5f22b87a0b47582f8a9a1b959f4cc51d2a1c86e46a939cf66a80e",
+  "review_snapshot_generated_at": "2026-12-06T11:23:22Z",
+  "scope_ref": "artifacts/dev-flow/worktree/scope.json",
+  "baseline_ref": "artifacts/dev-flow/worktree/baseline.json",
+  "changes_ref": "artifacts/dev-flow/implementations/changes.diff",
+  "requirements": {
+    "R1": {
+      "summary": "有限 Decimal 必须保留精度与已有尾零格式",
+      "files": ["simplejson/encoder.py", "simplejson/_speedups.c", "simplejson/tests/test_decimal.py"],
+      "evidence": "有限 Decimal 仍走 str(value)/PyObject_Str(obj)，decimalstr/encoder_encode_decimal 仅在非有限（is_nan/is_infinite 或 !is_finite）为真时介入；test_decimal_precision 断言高精度小数输出等于 str(d)，test_decimal_trailing_zero 断言 '1.0'/'10.00'/'0.000'/'1.2300'/'1E+2' 在值/键/嵌套结构中的输出均等于 str(d)。"
+    },
+    "R2": {
+      "summary": "非有限 Decimal 遵循浮点 allow_nan/ignore_nan 控制，sNaN 归一为 NaN",
+      "files": ["simplejson/encoder.py", "simplejson/_speedups.c"],
+      "evidence": "encoder.py 新增 decimalstr 复用 floatstr 语义；_speedups.c 新增 encoder_encode_decimal 复用 allow_or_ignore_nan 与 state->JSON_NaN/Infinity/NegInfinity；sNaN 经 is_nan 归一为 NaN；键分支（_stringify_key/encoder_stringify_key）与嵌套结构中的值分支（list/dict 值位置递归经 _decimalstr/encoder_encode_decimal）同样接入。"
+    },
+    "R3": {
+      "summary": "纯 Python 与 C 后端行为一致（值位置、键位置与嵌套结构中的值位置）",
+      "files": ["simplejson/encoder.py", "simplejson/_speedups.c", "simplejson/tests/test_decimal.py"],
+      "evidence": "两后端使用相同的 NaN/Infinity/-Infinity/null token 与 ValueError 语义；test_decimal.py 新增用例由 _cibw_runner 同时跑 C 路径与纯 Python 路径校验一致，test_decimal_trailing_zero/test_float_no_drift 额外用 _assert_both_encoders 在单次 discover 下显式覆盖双路径。"
+    },
+    "R4": {
+      "summary": "维持旧接口行为不变",
+      "files": ["simplejson/encoder.py"],
+      "evidence": "encoder.py 改动仅新增 decimalstr 与 _decimalstr 形参/调用、4 处 Decimal 分支由 str() 改 _decimalstr()；JSONEncoder.__init__ 默认值（use_decimal=True、allow_nan=False）与 dumps/dump/iterencode 签名、c_make_encoder 接线均未改动，C 编码器保持默认启用。运行时 wiring 断言（c_make_encoder is make_encoder / c_make_scanner is make_scanner）由 ci_test 执行。"
+    },
+    "R5": {
+      "summary": "普通 float 编码无特殊行为漂移",
+      "files": ["simplejson/encoder.py", "simplejson/_speedups.c", "simplejson/tests/test_decimal.py"],
+      "evidence": "floatstr/encoder_encode_float 未改动；test_float_no_drift 断言有限 float repr、非有限 float 的 allow_nan/ignore_nan（值/键/嵌套）与基线一致，且用 _assert_both_encoders 覆盖双路径。"
+    }
+  },
+  "todos": {
+    "T1": {
+      "scope": "simplejson/encoder.py（仅 Decimal 相关分支）",
+      "status": "implemented",
+      "evidence": "新增 decimalstr；4 处 Decimal 分支（list 值、dict 键、dict 值、顶层）改走 _decimalstr；_make_iterencode 增加 _decimalstr 形参与调用点传参。"
+    },
+    "T2": {
+      "scope": "simplejson/_speedups.c（仅 Decimal 相关分支）",
+      "status": "implemented",
+      "evidence": "新增 encoder_encode_decimal；值分支 encoder_listencode_obj 与键分支 encoder_stringify_key 改走该函数；补充前向声明。"
+    },
+    "T3": {
+      "scope": "simplejson/tests/test_decimal.py",
+      "status": "implemented",
+      "evidence": "新增 test_decimal_nan_allow/test_decimal_nan_ignore/test_decimal_nan_deny/test_decimal_nan_key/test_decimal_nan_nested，覆盖值/键位置、多级 list/dict 嵌套结构中的值（sNaN 归一为 NaN）与三种策略。"
+    },
+    "T4": {
+      "scope": "CHANGES.txt",
+      "status": "implemented",
+      "evidence": "Unreleased 段说明非有限 Decimal 的 allow_nan/ignore_nan 行为、sNaN 归一、键分支一致、嵌套结构中的值一致、allow_nan 默认 False、有限 Decimal 保留精度与尾零格式、普通 float 编码不变。"
+    },
+    "T5": {
+      "scope": "simplejson/tests/test_decimal.py",
+      "status": "implemented",
+      "evidence": "新增 test_decimal_trailing_zero：对 '1.0'/'10.00'/'0.000'/'1.2300'/'1E+2' 于值位置、键位置、嵌套结构中的值位置断言 dumps/dump 输出等于 str(d)，用 _assert_both_encoders 覆盖 C 与纯 Python 双路径。"
+    },
+    "T6": {
+      "scope": "simplejson/tests/test_decimal.py",
+      "status": "implemented",
+      "evidence": "新增 test_float_no_drift：有限 float 的 repr、非有限 float('nan')/('inf')/('-inf') 的 allow_nan/ignore_nan（值/键/嵌套）与基线一致，用 _assert_both_encoders 覆盖 C 与纯 Python 双路径。"
+    },
+    "T7": {
+      "scope": "simplejson/encoder.py（仅 review，不改动）",
+      "status": "implemented",
+      "evidence": "静态 review：公开接口、默认值（use_decimal=True、allow_nan=False）、dumps/dump/iterencode 签名与 c_make_encoder 接线在源码层面均未变更；运行时 wiring 断言由 ci_test 执行（本阶段不编译、不跑测试）。"
+    }
+  },
+  "files_changed": [
+    "simplejson/encoder.py",
+    "simplejson/_speedups.c",
+    "simplejson/tests/test_decimal.py",
+    "CHANGES.txt"
+  ],
+  "progress": "all implementation todos (T1-T7) done; compile, review and unit tests deferred to ci_test"
+}

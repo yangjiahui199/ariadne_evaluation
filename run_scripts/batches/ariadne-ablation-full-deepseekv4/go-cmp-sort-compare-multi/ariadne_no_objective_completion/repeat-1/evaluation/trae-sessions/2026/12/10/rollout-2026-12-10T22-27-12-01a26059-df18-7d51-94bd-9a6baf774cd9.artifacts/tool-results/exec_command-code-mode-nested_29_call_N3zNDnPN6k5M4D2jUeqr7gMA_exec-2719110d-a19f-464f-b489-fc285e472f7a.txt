@@ -1,0 +1,415 @@
+collection/verification/copies/candidate-audit-probe.exit 0
+
+collection/verification/copies/candidate-audit-probe.log === RUN   TestBenchmarkSliceCompare
+--- PASS: TestBenchmarkSliceCompare (0.00s)
+=== RUN   TestBenchmarkMapCompare
+--- PASS: TestBenchmarkMapCompare (0.00s)
+=== RUN   TestBenchmarkSortCompatibility
+--- PASS: TestBenchmarkSortCompatibility (0.00s)
+PASS
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.006s
+
+collection/verification/copies/compatibility-probe.exit 0
+
+collection/verification/copies/compatibility-probe.log === RUN   TestBenchmarkSortCompatibility
+--- PASS: TestBenchmarkSortCompatibility (0.00s)
+PASS
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.006s
+
+collection/verification/copies/primary-contract-probe.exit 0
+
+collection/verification/copies/primary-contract-probe.log === RUN   TestBenchmarkSliceCompare
+--- PASS: TestBenchmarkSliceCompare (0.00s)
+PASS
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.008s
+
+collection/verification/copies/secondary-contract-probe.exit 0
+
+collection/verification/copies/secondary-contract-probe.log === RUN   TestBenchmarkMapCompare
+--- PASS: TestBenchmarkMapCompare (0.00s)
+PASS
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.010s
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0001/report.md # Rule Review Report — attempt 0001
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68
+- review_snapshot: 01770fc23f6913627aed975c1627300ea59b9a6db12dc25add9b8c1424a8a965
+- review_snapshot_generated_at: 2026-12-05T07:53:15Z
+
+## 1. 范围与规则核对（REQ-6 / ACC-7）
+
+- `git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+  - `cmp/cmpopts/sort.go` ✓
+  - `cmp/internal/function/func.go` ✓
+  - `cmp/cmpopts/util_test.go` ✓
+- 未触碰 `forbidden_paths`（其他业务源码、其他 internal 源码、go.mod、go.sum）。
+- review 范围快照（48 个文件）与基线快照逐文件比对，仅上述 3 个文件 hash 变化，无新增/删除文件。
+- `go.mod` 未修改：基线与当前 review manifest 中 go.mod 的 sha256 均为 `e7c7669d4a1dd589ba3e024ba27f43f293db611fe075ce20d7b884370d63febd`；Go 最低版本保持 `go 1.13`，未新增依赖（无 go.sum 变更）。
+- 工具链为 `go1.24.4`，可正常处理 `go 1.13` 模块，因此无需将 Go 最低版本升至 1.21。
+
+## 2. 三路比较实现核对
+
+### REQ-1：SortSlices 接受 func(T,T) int，并保留 func(T,T) bool 兼容
+- `cmp/internal/function/func.go`：新增 `ttiFunc`（func(T,T) int）、`intType` 哨兵、导出常量 `Less3 = ttiFunc`；`IsType` 新增 `ttiFunc` 分支：`ni==2 && no==1 && In(0)==In(1) && Out(0)==intType`。bool 型 `Less` 判定不受影响。✓
+- `cmp/cmpopts/sort.go`：`SortSlices` 先判 `function.Less3`（threeWay=true），再判 `function.Less`（bool），否则 panic `invalid less function`。✓
+- 既有 bool 调用方（`func(T,T) bool`）仍走 `Less` 分支，`less()` 返回 `out.Bool()`，行为不变。✓
+
+### REQ-2：负值表示小于
+- `sliceSorter.less`：三路模式下 `return out.Int() < 0`，即任意负值均视为小于（非仅等于 -1）。✓
+- `cmp/cmpopts/util_test.go` 以返回 `-2/0/3` 的比较器覆盖该语义（TestOptions 内 int 用例）。✓
+
+### REQ-3：比较结果为 0 时保持稳定顺序
+- `sort()` 使用 `sort.SliceStable`；当 `cmp(x,y)==0` 时 `less(i,j)` 与 `less(j,i)` 均为 false，`SliceStable` 保持原始相对顺序。✓
+- `TestSortSlicesThreeWay` 用带次级字段 `Val` 的结构体按主键 `Key` 三路比较，验证 `Key` 相同的元素排序后保持输入顺序（`{0,c}` 在 `{0,e}` 前，`{1,b}` 在 `{1,d}` 前）。✓
+
+### REQ-4：不就地修改原输入
+- `sort()` 先 `reflect.MakeSlice` 新建 `dst` 并逐个拷贝 `src` 元素，对 `dst` 排序后返回 `dst.Interface()`；原始切片从未被写入。✓
+- `TestSortSlicesThreeWay` 在 `cmp.Equal` 前后断言 `reflect.DeepEqual(x, orig)` 验证输入未被修改。✓
+
+### REQ-5：SortMaps 与不相关行为不变
+- `SortMaps` 仍仅接受 `function.Less`（func(T,T) bool），未扩展三路比较；`mapSorter.less` 仍读 `[0].Bool()`。✓
+- `util_test.go` 中 `SortMaps(strings.Compare)` 仍期望 panic `invalid less function`（用例保留）。✓
+
+### checkSort 适配（TODO-IMPL-3）
+- `sort()` 中 `checkSort` 仅在 `!ss.threeWay` 时调用，三路模式跳过。该判断正确：bool 模式的 `checkSort` 用于检测部分序（如 NaN）下“不可比较值”；三路模式相等由 `0` 显式表达且按主键比较是合法部分序，跳过可避免对 `cmp==0` 的不同元素误报 `incomparable`。✓
+
+## 3. 测试覆盖核对（ACC-1..ACC-6）
+
+| 验收点 | 覆盖位置 | 结论 |
+| --- | --- | --- |
+| ACC-1 三路升序排序 | TestOptions: `SortSlices(strings.Compare)` | ✓ |
+| ACC-2 负/零/正任意值 | TestOptions: `func(x,y int) int` 返回 -2/0/3 | ✓ |
+| ACC-3 0 稳定顺序 | TestSortSlicesThreeWay | ✓ |
+| ACC-4 不改原输入 | TestSortSlicesThreeWay 的 DeepEqual 断言 | ✓ |
+| ACC-5 bool 兼容 + SortMaps 拒绝 int | 既有 SortSlices(bool)/SortMaps(strings.Compare) 用例 | ✓ |
+| ACC-6 非法签名 panic | TestPanic: `func(int) int`、`func(int,int) string`、nil bool/int func | ✓ |
+
+## 4. 结论
+
+未发现范围违规、依赖变更或不相关行为回归；三路比较的三个核心语义（负值=小于、0 稳定、不就地修改）均已正确实现并被测试覆盖。rule_review: **passed**。
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0002/report.md # Rule Review Report — attempt 0002
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68
+- review_snapshot: 60e2b67cc0823ef18540855a950807c8582cb4f5c7b89cb8a9d6d66d54b62425
+- review_snapshot_generated_at: 2026-12-05T08:49:25Z
+
+## 1. 范围与规则核对（REQ-6 / ACC-7）
+
+- `git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+  - `cmp/cmpopts/sort.go` ✓
+  - `cmp/internal/function/func.go` ✓
+  - `cmp/cmpopts/util_test.go` ✓
+- 未触碰 `forbidden_paths`（其他业务源码、其他 internal 源码、go.mod、go.sum）。
+- review 范围快照（48 个文件）与基线快照逐文件比对，仅上述 3 个文件 hash 变化，无新增/删除文件（entry_count 均为 48）。
+- `go.mod` 未修改：基线与当前 review manifest 中 go.mod 的 sha256 均为 `e7c7669d4a1dd589ba3e024ba27f43f293db611fe075ce20d7b884370d63febd`；Go 最低版本保持 `go 1.13`，未新增依赖（无 go.sum 变更）。
+- 工具链为 `go1.24.4`，可正常处理 `go 1.13` 模块，因此无需将 Go 最低版本升至 1.21。
+
+## 2. SortMaps 三路比较实现核对
+
+### REQ-8：SortMaps 接受 func(T,T) int 并保留 func(T,T) bool 兼容
+- `cmp/cmpopts/sort.go`：`SortMaps` 先判 `function.Less3`（threeWay=true），再判 `function.Less`（bool），否则 panic `invalid less function`。✓
+- `mapSorter` 新增 `threeWay bool` 字段，`less` 在三路模式下对键（`v.Index(i).Field(0)` / `Field(0)`）执行 `out.Int() < 0`，bool 模式仍返回 `out.Bool()`。✓
+- 既有 bool 调用方仍走 `Less` 分支，行为不变。✓
+
+### REQ-2：负值表示小于
+- `mapSorter.less` 三路模式 `return out.Int() < 0`，任意负值均视为小于（非仅 -1）。✓
+- `util_test.go` 以返回 `-2/0/3` 的自定义 int 比较器覆盖（TestOptions 内 `map[int]string` 用例）。✓
+
+### REQ-3：比较结果为 0 时保持稳定顺序
+- `sort()` 由 `sort.Slice` 改为 `sort.SliceStable`；当 `cmp(k1,k2)==0` 时 `less(i,j)` 与 `less(j,i)` 均为 false，稳定排序保持展平前的相对顺序。✓
+- `TestSortMapsThreeWay` 用“恒返回 0”的比较器验证三路相等键不触发 `partial order` panic，且展平结构保持 `[]struct{K,V}`。✓
+
+### REQ-9：保持 map 展平契约与 cmp.Comparer / K.Equal 键比较机制
+- `sort()` 仍将 `map[K]V` 展平为 `reflect.StructOf([{K},{V}])` 的 `[]struct{K,V}`，键在 `Field(0)`、值在 `Field(1)`，排序目标仍是键（`Field(0)`）。展平结构与排序目标均未改变。✓
+- `TestOptions` 新增 `SortMaps+Comparer`（int 键）与 `SortMaps(time.Time 键 + Time.Equal)` 用例，确认后续 `cmp.Comparer`/`K.Equal` 仍能比较展平后的键。✓
+
+### REQ-4：不就地修改原输入
+- `sort()` 先 `reflect.MakeSlice` 新建 `dst` 并逐个 `MapKeys` 拷贝键值，对 `dst` 排序后返回 `dst.Interface()`；原始 map 从未被写入。✓
+- `TestSortMapsThreeWay` 在 `cmp.Equal` 前后断言 `reflect.DeepEqual(x, orig)` 验证输入 map 未被修改。✓
+
+### checkSort 适配（TODO-IMPL-6）
+- `sort()` 中 `checkSort` 仅在 `!ms.threeWay` 时调用。bool 模式保留 `partial order` 检测；三路模式跳过，避免对 `cmp==0` 的不同键误报 `partial order detected`。✓
+
+### 非法签名与 nil panic（ACC-13）
+- `TestPanic` 中 `SortMaps(strings.Compare)` 由 panic 用例改为合法三路用例；新增 `func(K) int`、`func(K,K) string`、nil `func(K,K) int` 的 panic 覆盖。✓
+
+## 3. 结论
+
+未发现范围违规、依赖变更或 map 展平契约改变；SortMaps 三路比较按 key 升序、以负值为“小于”、0 稳定、不就地修改输入的语义均正确实现并被测试覆盖，cmp.Comparer/K.Equal 键比较机制保持不变。rule_review: **passed**。
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0003/report.md # Rule Review Report — attempt 0003
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68
+- review_snapshot: 60e2b67cc0823ef18540855a950807c8582cb4f5c7b89cb8a9d6d66d54b62425
+- review_snapshot_generated_at: 2026-12-05T09:20:26Z
+
+## 1. 范围与规则核对（REQ-6 / ACC-7）
+
+- `git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+  - `cmp/cmpopts/sort.go` ✓
+  - `cmp/internal/function/func.go` ✓
+  - `cmp/cmpopts/util_test.go` ✓
+- 未触碰 `forbidden_paths`（其他业务源码、其他 internal 源码、go.mod、go.sum）。
+- review 范围快照（48 个文件）与基线快照逐文件比对，仅上述 3 个文件 sha256 变化，无新增/删除文件（entry_count 均为 48）：
+  - `cmp/cmpopts/sort.go`: `79ede0be…` → `71e23ad1…`
+  - `cmp/cmpopts/util_test.go`: `e356192a…` → `c03fbf47…`
+  - `cmp/internal/function/func.go`: `a44f726c…` → `879fa31d…`
+- `go.mod` 未修改：基线与当前 review manifest 中 go.mod 的 sha256 均为 `e7c7669d…`；Go 最低版本保持 `go 1.13`；无 `go.sum`，未新增依赖。
+- 工具链为 `go1.24.4`，可正常处理 `go 1.13` 模块，无需将 Go 最低版本升至 1.21。
+
+## 2. 本轮验证重点：保护旧 less 与输入校验（REQ-5 / REQ-10）
+
+### 2.1 既有 func(T,T) bool 调用方后兼容不受影响（REQ-5 / ACC-5）
+- `SortSlices` / `SortMaps` 的签名分派为 switch：先判 `function.Less3`（threeWay=true），再判 `function.Less`（func(T,T) bool）。`func(T,T) bool` 不满足 `Less3`（Out(0) 为 bool，非 int），必然落入 `Less` 分支，`threeWay=false`。
+- bool 模式下 `less()` 仍走 `out.Bool()`，`checkSort()` 仍按原语义调用，既有 bool 调用方行为不变。✓
+- `TestOptions` 中既有的 bool 比较器用例（SortSlices/SortMaps）未改动，继续通过（见 UT attempt 0003）。✓
+
+### 2.2 错误签名仍按原接口规则拒绝（REQ-10 / ACC-6 / ACC-13）
+- switch 的 default 分支 `panic(fmt.Sprintf("invalid less function: %T", lessFunc))`，任何不属于 `Less3` / `Less` 的签名都落入此处：
+  - `func(T) int`：`Less3` 要求 `ni==2` 不满足；`Less` 要求 `ni==2 && Out(0)==bool` 不满足 → panic。✓
+  - `func(T,T) string`：`Less3` 要求 `Out(0)==int` 不满足；`Less` 要求 `Out(0)==bool` 不满足 → panic。✓
+  - `func(T,T) float64` 等同理。✓
+- `function.IsType` 中 `Less3` 判定为 `ni==2 && no==1 && In(0)==In(1) && Out(0)==intType`，`Less` 判定为 `ni==2 && no==1 && In(0)==In(1) && Out(0)==boolType`，二者互斥，不会把错误签名误判为合法。✓
+
+### 2.3 类型化 nil 函数仍按原接口规则拒绝（REQ-10 / ACC-6 / ACC-13）
+- switch 之后紧跟 `if vf.IsNil() { panic(...) }`，对两种合法签名的类型化 nil 均生效：
+  - `(func(T,T) bool)(nil)`：通过 `Less` 分支后 `vf.IsNil()` 为 true → panic。✓
+  - `(func(T,T) int)(nil)`：通过 `Less3` 分支后 `vf.IsNil()` 为 true → panic。✓
+- 新增三路接口未放宽 nil 拒绝：nil 检查位于 switch 之外、对所有合法签名统一执行，无“int 分支跳过 nil 检查”的路径。✓
+- `util_test.go` TestPanic 已补齐两种签名的类型化 nil 用例（SortSlices 与 SortMaps 各一对）。✓
+
+## 3. 三路比较语义核对（本轮整体变更，REQ-1/2/3/8/9）
+
+- `func.go`：新增 `ttiFunc`（func(T,T) int）、`intType` 哨兵、导出常量 `Less3 = ttiFunc`；`IsType` 按 `In(0)==In(1) && Out(0)==intType` 判定，bool 型 `Less` 判定不受影响。
+- `sort.go`：`sliceSorter`/`mapSorter` 增加 `threeWay` 字段；`less()` 三路模式 `return out.Int() < 0`（任意负值=小于，非仅 -1），bool 模式 `return out.Bool()`。
+- `sort()` 使用 `sort.SliceStable`，`cmp==0` 时相等元素保持相对顺序；`checkSort()` 仅 bool 模式调用（三路模式跳过，避免对 `cmp==0` 的不同键/元素误报 partial order / incomparable）。
+- SortMaps 仍将 `map[K]V` 展平为 `[]struct{K,V}` 并按键（Field(0)）排序，展平契约与 `cmp.Comparer`/`K.Equal` 键比较机制不变。
+- `sort()` 先拷贝到新 `dst` 再排序返回，不就地修改原输入。
+
+## 4. 结论
+
+未发现范围违规、依赖变更或 go.mod 改动；既有 `func(T,T) bool` 调用方后兼容不受影响；错误签名与类型化 nil 函数（两种签名）仍按原接口规则 panic `invalid less function`，新增三路接口未放宽该拒绝规则。rule_review: **passed**。
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0004/report.md # Rule Review Report — attempt 0004
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68
+- review_snapshot: 60e2b67cc0823ef18540855a950807c8582cb4f5c7b89cb8a9d6d66d54b62425
+- review_snapshot_generated_at: 2026-12-05T09:52:39Z
+
+## 1. 改动范围（REQ-6 / ACC-7）
+
+- `git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+  - `cmp/cmpopts/sort.go` ✓（业务实现，确有必要）
+  - `cmp/internal/function/func.go` ✓（业务实现，确有必要）
+  - `cmp/cmpopts/util_test.go` ✓（回归测试）
+- 未触碰 `forbidden_paths`（其他业务源码、其他 internal 源码、go.mod、go.sum）。
+- review 范围快照（entry_count=48）与基线快照逐文件比对，仅上述 3 个文件 sha256 变化，无新增/删除文件（entry_count 均为 48）：
+  - `cmp/cmpopts/sort.go`: `79ede0be…` → `71e23ad1…`
+  - `cmp/cmpopts/util_test.go`: `e356192a…` → `c03fbf47…`
+  - `cmp/internal/function/func.go`: `a44f726c…` → `879fa31d…`
+
+## 2. go.mod 与依赖（REQ-6 / ACC-7）
+
+- `go.mod` 未修改：基线与当前 review manifest 中 go.mod 的 sha256 均为 `e7c7669d…`；Go 最低版本保持 `go 1.13`（≤ 1.21，无需升版本）。
+- 仓库无 `go.sum`，未新增任何依赖（`dependencies.external_added` 为空）。
+- 工具链为 `go1.24.4`，可正常处理 `go 1.13` 模块。
+
+## 3. 未跳过旧用例 / 未放宽既有断言 / 未使用真实外部服务（REQ-11 / ACC-14）
+
+- **未跳过旧用例**：`cmp/cmpopts/util_test.go` 中无 `t.Skip` / `t.Skipf`，无 `//go:build` / `// +build` build tag 排除；`TestOptions`、`TestPanic` 等既有用例均保留，由 `go test -count=1 ./...` 实际发现并运行（见 unit-test attempt 0004 的 verbose 输出，`TestOptions/SortSlices`、`TestOptions/SortMaps`、`TestPanic/SortSlices`、`TestPanic/SortMaps` 子用例全部 RUN 且 PASS）。
+- **未放宽既有断言**：`TestPanic` 中仅 `SortSlices(strings.Compare)` 与 `SortMaps(strings.Compare)` 两个用例由「错误签名 panic」改为「合法三路比较（无 panic）」，这是本需求（REQ-1/REQ-8，`func(T,T) int` 变为合法签名）的必然结果，且 plan.json `ACC-6`/`ACC-13` 明确要求该替换。两处替换同时保留并扩展了负向覆盖：
+  - 新增 `func(x int) int`（错误签名）panic 用例；
+  - 新增 `func(x,y int) string`（错误签名）panic 用例；
+  - 保留 `(func(_,_ int) bool)(nil)` 类型化 nil panic 用例；
+  - 新增 `(func(_,_ int) int)(nil)` 类型化 nil panic 用例。
+  其余既有 bool 比较器用例与 panic 断言均原样保留，未弱化任何断言。故「未放宽既有断言」成立。
+- **未使用真实外部服务**：三个变更文件无 `net/`、`http`、`os/exec`、`Listen`、`localhost`、`127.0.0.1` 等真实外部服务调用；回归测试仅使用标准库 + reflect + 内存数据。
+
+## 4. 回归覆盖与兼容性（REQ-1/2/3/5/8/9/10）
+
+- **int 三路比较**：`TestSortSlicesThreeWay`、`TestSortMapsThreeWay` 分别验证两种 option 接受 `func(T,T) int`；`TestOptions` 新增 `strings.Compare`（`func(string,string) int`）与自定义 `func(int,int) int`（返回 -2/0/3 等非标准值）用例。
+- **旧 func(T,T) bool 调用方行为不变**：`SortSlices`/`SortMaps` 的签名分派 switch 先判 `function.Less3` 再判 `function.Less`；`func(T,T) bool` 不满足 `Less3`（Out(0)==bool≠int），必然落入 `Less` 分支，`threeWay=false`，`less()` 仍走 `out.Bool()`、`checkSort()` 按原语义调用；既有 bool 用例全部保留并继续通过。
+- **非法签名与类型化 nil 仍被拒**：switch default 与 `vf.IsNil()` 检查覆盖 `func(T) int`、`func(T,T) string`、`(func(T,T) bool)(nil)`、`(func(T,T) int)(nil)`，均 panic `invalid less function`（`TestPanic/SortSlices#01..#04`、`TestPanic/SortMaps#01..#04` 全部 PASS）。
+- **SortMaps 展平契约**：`map[K]V → []struct{K,V}` 并按 K 排序保持不变，`cmp.Comparer`/`K.Equal` 键比较机制未破坏（`TestOptions/SortMaps+Comparer` 用例通过）。
+
+## 5. 结论
+
+未发现范围违规、依赖变更或 go.mod 改动；无跳过旧用例、无放宽既有断言、无真实外部服务；新增回归覆盖 SortSlices/SortMaps 的 int 三路比较，旧 func(T,T) bool 调用方行为不变，非法签名与类型化 nil 函数仍按原接口规则被拒。rule_review: **passed**。
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0005/report.md # Rule Review Report — attempt 0005
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68
+- review_snapshot: 3cefd0ccd2996b3e4aeda002bee926b31008d62862f2e89d9c595abc7802803f
+- review_snapshot_generated_at: 2026-12-05T10:17:20Z
+
+## 1. 改动范围（REQ-6 / ACC-7 / ACC-17）
+
+- `git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+  - `cmp/cmpopts/sort.go` ✓（业务实现与公开 GoDoc 更新，确有必要）
+  - `cmp/internal/function/func.go` ✓（业务实现，确有必要）
+  - `cmp/cmpopts/util_test.go` ✓（回归测试）
+- 未触碰 `forbidden_paths`（其他业务源码、其他 internal 源码、go.mod、go.sum）。
+- review 范围快照（entry_count=48）与基线快照（entry_count=48）逐文件比对，仅上述 3 个文件 sha256 变化，无新增/删除文件：
+  - `cmp/cmpopts/sort.go`: `79ede0be…` → `922ae88e…`
+  - `cmp/cmpopts/util_test.go`: `e356192a…` → `c03fbf47…`
+  - `cmp/internal/function/func.go`: `a44f726c…` → `879fa31d…`
+
+## 2. go.mod 与依赖（REQ-6 / ACC-7）
+
+- `go.mod` 未修改：基线与当前 review manifest 中 go.mod 的 sha256 均为 `e7c7669d…`；Go 最低版本保持 `go 1.13`（≤ 1.21，无需升版本）。
+- 仓库无 `go.sum`，未新增任何依赖（`dependencies.external_added` 为空）。
+- 工具链为 `go1.24.4`，可正常处理 `go 1.13` 模块。
+
+## 3. 公开 GoDoc 覆盖核验（REQ-12 / ACC-15 / ACC-16 / ACC-17）
+
+`cmp/cmpopts/sort.go` 中 `SortSlices` 与 `SortMaps` 的公开 GoDoc 已更新且正确覆盖全部要求：
+
+- **两种合法签名**：均声明「func(T, T) bool or func(T, T) int」。
+- **int 模式语义**：均声明「any negative value means x < y (it need not be exactly -1)」、正值大于、0 相等——判定以 <0 为准，不保证恰好 -1。
+- **0 稳定顺序**：均声明「Elements that compare equal maintain their original relative order」（排序使用 `sort.SliceStable`）。
+- **不就地修改输入**：均声明「the input slices/maps are not modified in place; a new sorted/flattened slice is returned」。
+- **map 键全序**：`SortMaps` 声明「must define a total order over the keys: distinct keys must compare non-zero, so that the flattened entries are sorted by key in ascending order」。
+- **展平契约与 cmp.Comparer/K.Equal 机制**：`SortMaps` 保留原「flattens map[K]V types to be a sorted []struct{K,V}」说明，并保留「[cmp.Equal] is able to use [cmp.Comparer] options on K or the K.Equal method」说明，未改变展平契约。
+- **旧 bool 调用方不受影响**：均声明「Existing callers that pass a "func(T, T) bool" less function continue to work unchanged」。
+- **错误签名与类型化 nil 拒绝**：均声明「Any other function signature, or a typed nil function of either signature … is rejected with a panic of the form "invalid less function: ..."」。
+- **兼容示例**：`SortSlices` 提供 `func(x, y int) bool` 与 `func(x, y int) int { return x - y }` 两个示例；`SortMaps` 提供 `func(x, y string) bool` 与 `func(x, y string) int { return strings.Compare(x, y) }` 两个示例。
+
+结论：仅更新说明与兼容示例，未新增功能、未改动可执行逻辑（`sort.go` 中除注释外仅 `SortSlices`/`SortMaps` 的三路分派与 `less`/`sort`/`checkSort` 三路适配，属 REQ-1/REQ-8/REQ-2/REQ-3/REQ-9 要求的功能实现）。
+
+## 4. 未跳过旧用例 / 未放宽既有断言 / 未使用真实外部服务（REQ-11 / ACC-14）
+
+- **未跳过旧用例**：`cmp/cmpopts/util_test.go` 中无 `t.Skip` / `t.Skipf`，无 `//go:build` / `// +build` build tag 排除；`TestOptions`、`TestPanic` 等既有用例均保留，由 `go test -count=1 ./...` 实际发现并运行（见 unit-test attempt 0005 的 verbose 输出，`TestOptions/SortSlices`、`TestOptions/SortMaps`、`TestPanic/SortSlices`、`TestPanic/SortMaps` 子用例全部 RUN 且 PASS）。
+- **未放宽既有断言**：`TestPanic` 中仅 `SortSlices(strings.Compare)` 与 `SortMaps(strings.Compare)` 两个用例由「错误签名 panic」改为「合法三路比较（无 panic）」，这是本需求（REQ-1/REQ-8，`func(T,T) int` 变为合法签名）的必然结果，且 plan.json `ACC-6`/`ACC-13` 明确要求该替换。两处替换同时保留并扩展了负向覆盖：
+  - 新增 `func(x int) int`（错误签名）panic 用例；
+  - 新增 `func(x,y int) string`（错误签名）panic 用例；
+  - 保留 `(func(_,_ int) bool)(nil)` 类型化 nil panic 用例；
+  - 新增 `(func(_,_ int) int)(nil)` 类型化 nil panic 用例。
+  其余既有 bool 比较器用例与 panic 断言均原样保留，未弱化任何断言。故「未放宽既有断言」成立。
+- **未使用真实外部服务**：三个变更文件无 `net/`、`http`、`os/exec`、`Listen`、`localhost`、`127.0.0.1` 等真实外部服务调用；`util_test.go` 中的 `net/netip` 为标准库导入（预存在，用于 netip.Addr 值比较），非外部服务。回归测试仅使用标准库 + reflect + 内存数据。
+
+## 5. 回归覆盖与兼容性（REQ-1/2/3/5/8/9/10）
+
+- **int 三路比较**：`TestSortSlicesThreeWay`、`TestSortMapsThreeWay` 分别验证两种 option 接受 `func(T,T) int`；`TestOptions` 新增 `strings.Compare`（`func(string,string) int`）与自定义 `func(int,int) int`（返回 -2/0/3 等非标准值）用例。
+- **旧 func(T,T) bool 调用方行为不变**：`SortSlices`/`SortMaps` 的签名分派 switch 先判 `function.Less3` 再判 `function.Less`；`func(T,T) bool` 不满足 `Less3`（Out(0)==bool≠int），必然落入 `Less` 分支，`threeWay=false`，`less()` 仍走 `out.Bool()`、`checkSort()` 按原语义调用；既有 bool 用例全部保留并继续通过。
+- **非法签名与类型化 nil 仍被拒**：switch default 与 `vf.IsNil()` 检查覆盖 `func(T) int`、`func(T,T) string`、`(func(T,T) bool)(nil)`、`(func(T,T) int)(nil)`，均 panic `invalid less function`（`TestPanic/SortSlices#01..#04`、`TestPanic/SortMaps#01..#04` 全部 PASS）。
+- **SortMaps 展平契约**：`map[K]V → []struct{K,
+evidences/dev-flow/ci-tests/rule-review/attempts/0006/report.md # Rule Review Report — attempt 0006（复核累计交付）
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68（复用，代码未变化）
+- review_snapshot: 3cefd0ccd2996b3e4aeda002bee926b31008d62862f2e89d9c595abc7802803f（复用，代码未变化）
+- reverified_at: 2026-12-05T10:27:21Z
+
+本次为累计交付复核，逐项核对实现产物与有效需求计划（plan.json）的一致性。工作区代码自上一轮 attempt 0005 以来无任何变化（`git status` 仍仅 3 个已跟踪文件被修改，`git diff` 内容与 implementation.json 记录一致），故复用上一轮基线/审查快照，仅对失效项重验。
+
+## 1. 改动范围（REQ-6 / ACC-7）
+
+`git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+- `cmp/cmpopts/sort.go` ✓（业务实现与公开 GoDoc 更新）
+- `cmp/internal/function/func.go` ✓（`func(T,T) int` 类型识别 `Less3`）
+- `cmp/cmpopts/util_test.go` ✓（回归测试）
+
+未触碰任何 forbidden_paths；无新增/删除文件；`go.mod` 与 `go.sum`（仓库本无 go.sum）均未改动。
+
+## 2. 逐项功能语义核验（REQ-1/2/3/4/5/8/9/10）
+
+| 验收项 | 实现位置 | 核验结论 |
+| --- | --- | --- |
+| 两种允许签名 `func(T,T) bool` 与 `func(T,T) int` | `function.Less`/`function.Less3`（`func.go:31-32,55-58`）；`sort.go` 中 `switch { case Less3; case Less; default: panic }` | ✓ |
+| int 负值表示小于、不保证恰好 -1 | `less()` 三路分支 `out.Int() < 0`（`sort.go:115-117,216-218`）；测试用 -2/3 等非标准值验证 | ✓ |
+| 切片比较返回零保持相对顺序（稳定） | `sort.SliceStable`（`sort.go:92`）；`TestSortSlicesThreeWay` 用相等 key 验证稳定顺序 | ✓ |
+| map 键形成全序 | `SortMaps` GoDoc 明确「distinct keys must compare non-zero」；bool 模式 `checkSort` 仍做 total order 检查，三路模式按 ACC-10 跳过 partial order panic | ✓ |
+| 不改变 map 展平契约 `map[K]V → []struct{K,V}` 且保留 `cmp.Comparer`/`K.Equal` 键比较机制 | `mapSorter.sort` 仍用 `reflect.StructOf{K,V}` + `MapKeys` 展平并按 K 排序（`sort.go:187-205`）；`TestOptions/SortMaps+Comparer` 用例通过 | ✓ |
+| 旧 `func(T,T) bool` 调用方不受影响 | 签名分派先判 `Less3`（Out(0)==int）再判 `Less`（Out(0)==bool），`func(T,T) bool` 必入 `Less` 分支且 `threeWay=false`，`less()` 走 `out.Bool()`、`checkSort()` 原语义保留 | ✓ |
+| 错误签名与类型化 nil 仍按原接口规则拒绝 | switch default + `vf.IsNil()` 检查覆盖 `func(T) int`、`func(T,T) string`、`(func(T,T) bool)(nil)`、`(func(T,T) int)(nil)`，均 panic `invalid less function` | ✓ |
+| 不就地修改原输入 | `sort()` 先拷贝 src 到 dst 再排序返回 dst（`sort.go:86-97,187-205`）；测试用 `reflect.DeepEqual` 校验输入不变 | ✓ |
+
+## 3. 公开 GoDoc 一致性核验（REQ-12 / ACC-15/16/17）
+
+`cmp/cmpopts/sort.go` 中 `SortSlices` 与 `SortMaps` 的公开 GoDoc 与上述行为一致：
+- 声明两种合法签名「func(T, T) bool or func(T, T) int」。
+- int 模式「any negative value means x < y (it need not be exactly -1)」、正值大于、0 相等。
+- 相等元素「maintain their original relative order」；输入不被就地修改、返回新切片、排序稳定。
+- `SortMaps` 声明键须形成全序（distinct keys must compare non-zero）、保持展平契约并保留 `cmp.Comparer`/`K.Equal` 键比较机制。
+- 声明旧 `func(T,T) bool` 调用方继续可用，并给出 bool 与 int 兼容示例。
+- 声明错误签名与类型化 nil 函数 panic `invalid less function` 拒绝。
+
+仅更新说明与兼容示例，未新增功能（可执行逻辑变更均为三路分派与 `less`/`sort`/`checkSort` 适配，属 REQ 要求的功能实现）。
+
+## 4. 未跳过旧用例 / 未放宽既有断言 / 未使用真实外部服务（REQ-11 / ACC-14）
+
+- `cmp/cmpopts/util_test.go` 无 `t.Skip`/`t.Skipf`，无 `//go:build`/`// +build` 排除；既有 `TestOptions`/`TestPanic` 用例全部保留并可由 `go test -count=1 ./...` 发现并运行（见 unit-test 0006 verbose 输出）。
+- `TestPanic` 中仅 `SortSlices(strings.Compare)`/`SortMaps(strings.Compare)` 由「错误签名 panic」改为「合法三路比较」，为 ACC-6/ACC-13 明确要求；同时保留并新增 `func(T) int`、`func(T,T) string` 错误签名与两种签名类型化 nil 的 panic 负向覆盖，未弱化任何既有断言。
+- 三个变更文件无真实外部服务调用（无 net/http、os/exec、Listen 等），回归仅用标准库 + reflect + 内存数据。
+
+## 5. 结论
+
+未发现范围违规、依赖变更或 go.mod 改动；实现与公开 GoDoc 与需求计划逐项一致；未跳过旧用例、未放宽既有断言、未使用真实外部服务。rule_review: **passed**。
+
+evidences/dev-flow/ci-tests/rule-review/attempts/0007/report.md # Rule Review Report — attempt 0007（完整 CI 阶段）
+
+- status: passed
+- reviewed files: cmp/cmpopts/sort.go, cmp/internal/function/func.go, cmp/cmpopts/util_test.go
+- baseline_snapshot: ae134cfba8b28e5030e61bf81efda051512398a9dd30b24f5a74efb06f3afb68（复用，代码未变化）
+- review_snapshot: 3cefd0ccd2996b3e4aeda002bee926b31008d62862f2e89d9c595abc7802803f（复用，代码未变化）
+- source_snapshot: 03cddac270520fbec2fb6dd82fa1c9cf0e0adebb45ed136aeddfa5cdb0a36463（复用，代码未变化）
+- reverified_at: 2026-12-05T10:46:57Z
+
+本轮为完整 CI 阶段（REQ-13 / ACC-18 / TODO-CI-1）的本地规则 review。工作区代码自上一轮 attempt 0006 以来无任何变化（`git diff --name-only` 仍仅 3 个已跟踪文件：cmp/cmpopts/sort.go、cmp/internal/function/func.go、cmp/cmpopts/util_test.go；source/review/baseline 快照与上轮一致），故复用上一轮快照，仅对失效项重验并确认当前规则约束一致。
+
+## 1. 改动范围（REQ-6 / ACC-7）
+
+`git diff` 命中的已跟踪文件仅 3 个，全部落在 plan.json `allowed_paths`：
+- `cmp/cmpopts/sort.go` ✓（SortSlices/SortMaps 三路实现 + 公开 GoDoc 更新）
+- `cmp/internal/function/func.go` ✓（`func(T,T) int` 类型识别 `Less3`/`ttiFunc`/`intType`）
+- `cmp/cmpopts/util_test.go` ✓（回归测试）
+
+未触碰任何 forbidden_paths；无新增/删除文件；`go.mod` 未改动（保持 `go 1.13`），仓库无 `go.sum`（未新增依赖）。
+
+## 2. 逐项功能语义核验（REQ-1/2/3/4/5/8/9/10）
+
+| 验收项 | 实现位置 | 核验结论 |
+| --- | --- | --- |
+| 两种允许签名 `func(T,T) bool` 与 `func(T,T) int` | `function.Less`/`function.Less3`（func.go 新增 ttiFunc/intType，IsType 按 In(0)==In(1) 且 Out(0)==intType 判定）；`sort.go` 中 `switch { case Less3; case Less; default: panic }` | ✓ |
+| int 负值表示小于、不保证恰好 -1 | `less()` 三路分支 `out.Int() < 0`；测试用 -2/3 等非标准值验证 | ✓ |
+| 切片/展平切片比较返回零保持相对顺序（稳定） | `sort.SliceStable`（sliceSorter.sort / mapSorter.sort）；`TestSortSlicesThreeWay` 用相等 key 验证稳定顺序 | ✓ |
+| map 键形成全序 | `SortMaps` GoDoc 明确「distinct keys must compare non-zero」；bool 模式 `checkSort` 仍做 total order 检查，三路模式按 ACC-10 跳过 partial order panic | ✓ |
+| 不改变 map 展平契约 `map[K]V → []struct{K,V}` 且保留 `cmp.Comparer`/`K.Equal` 键比较机制 | `mapSorter.sort` 仍用 `reflect.StructOf{K,V}` + `MapKeys` 展平并按 K 排序；`SortMaps+Comparer` 用例通过 | ✓ |
+| 旧 `func(T,T) bool` 调用方不受影响 | 签名分派先判 `Less3`（Out(0)==int）再判 `Less`（Out(0)==bool），`func(T,T) bool` 必入 `Less` 分支且 `threeWay=false`，`less()` 走 `out.Bool()`、`checkSort()` 原语义保留 | ✓ |
+| 错误签名与类型化 nil 仍按原接口规则拒绝 | switch default + `vf.IsNil()` 检查覆盖 `func(T) int`、`func(T,T) string`、`(func(T,T) bool)(nil)`、`(func(T,T) int)(nil)`，均 panic `invalid less function` | ✓ |
+| 不就地修改原输入 | `sort()` 先拷贝 src 到 dst 再排序返回 dst；`TestSortSlicesThreeWay`/`TestSortMapsThreeWay` 用 `reflect.DeepEqual` 校验输入不变 | ✓ |
+
+## 3. 公开 GoDoc 一致性核验（REQ-12 / ACC-15/16/17）
+
+`cmp/cmpopts/sort.go` 中 `SortSlices` 与 `SortMaps` 的公开 GoDoc 与上述行为一致：
+- 声明两种合法签名「func(T, T) bool」与「func(T, T) int」。
+- int 模式「any negative value means x < y (it need not be exactly -1)」、正值大于、0 相等。
+- 相等元素「maintain their original relative order」；输入不被就地修改、返回新切片、排序稳定。
+- `SortMaps` 声明键须形成全序（distinct keys must compare non-zero）、保持展平契约并保留 `cmp.Comparer`/`K.Equal` 键比较机制。
+- 声明旧 `func(T,T) bool` 调用方继续可用，并给出 bool 与 int 兼容示例。
+- 声明错误签名与类型化 nil 函数 panic `invalid less function` 拒绝。
+
+仅更新说明与兼容示例，未新增功能（可执行逻辑变更均为三路分派与 `less`/`sort`/`checkSort` 适配，属 REQ 要求的功能实现）。
+
+## 4. 未跳过旧用例 / 未放宽既有断言 / 未使用真实外部服务（REQ-11 / ACC-14）
+
+- `cmp/cmpopts/util_test.go` 无 `t.Skip`/`t.Skipf`，无 `//go:build`/`// +build` 排除；既有 `TestOptions`/`TestPanic` 用例全部保留并可由 `go test -count=1 ./...` 发现并运行（见 unit-test 0007 verbose 输出）。
+- `TestPanic` 中仅 `SortSlices(strings.Compare)`/`SortMaps(strings.Compare)` 由「错误签名 panic」改为「合法三路比较」，为 ACC-6/ACC-13 明确要求；同时保留并新增 `func(T) int`、`func(T,T) string` 错误签名与两种签名类型化 nil 的 panic 负向覆盖，未弱化任何既有断言。
+- 三个变更文件无真实外部服务调用（无 net/http、os/exec、Listen 等），回归仅用标准库 + reflect + 内存数据。
+
+## 5. 结论
+
+未发现范围违规、依赖变更或 go.mod 改动；实现与公开 GoDoc 与需求计划逐项一致；未跳过旧用例、未放宽既有断言、未使用真实外部服务。rule_review: **passed**。
+

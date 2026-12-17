@@ -1,0 +1,122 @@
+=== tail implementation.log ===
+- go build ./... : exit 0
+- go vet ./... : exit 0
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats : 20/20 通过
+- 手动 smoke（编译后的 ./jp，随后删除）：顺序输出、null、空白行、CRLF、末行无换行、空输入退出 0、坏 JSON line 3、stop 保留已输出并退出 2、skip 继续并退出 2、非法 on-error 退出 1、多值/尾随垃圾/求值错误行号、旧模式 --on-error 不生效。
+- 注：go test ./...、覆盖率、rule_review、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（改动后）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=541d36f3d87c809da03085943c37c31d073d57fc587433ddce0813cceee28c84
+  - entry_count=3，snapshot_generated_at=2026-12-05T13:23:16Z
+
+## 第四轮（更新）：真实 JP 子进程回归测试（2026-12-05T15:20:33Z）
+- 上游：requirement-plans/plan.json 已含 REQ-28..REQ-32（新增真实 JP 子进程回归、首条输出可读、skip 超长行、子进程管理与清理自实现、保留原测试套件与旧模式），requirement-plans/gate.json passed=true；prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true。
+- 沿用原 scope.json 与 review 基线 baseline.json（60dd2ef9…，未覆盖）；本轮仅改动 jp_test.go（测试文件），jp.go/go.mod/go.sum 未变。
+- jp_test.go 新增（与既有进程内直测并存，未删除/削弱既有断言）：
+  - buildJP：t.TempDir() + go build -o <tmp>/jp .（cmd.Dir=包目录）在临时目录编译主包，不依赖仓库根目录手工预编译 ./jp。
+  - startJP/jpSubprocess：os/exec 启动真实子进程，StdinPipe/StdoutPipe/StderrPipe 连接管道；wait 用 sync.Once 保证只 Wait 一次；t.Cleanup 在成功与失败路径均 Kill 进程、关闭管道并回收（Wait）。
+  - readLineWithTimeout：goroutine + 带缓冲 channel + time.After 实现超时受控读取；exitCodeOf：从 cmd.Wait 错误提取退出码。
+  - TestJSONLSubprocessStreamsFirstRecord：写入首条记录后保持 stdin 开启，5s 超时内读到 "first"，再收尾断言 "second"、stderr 空、退出码 0。
+  - TestJSONLSubprocessSkipOverlongContinues：--on-error=skip --max-record-bytes=8，输入 有效-超长(9B)-有效，断言退出码 2、stdout "1\n3\n"、stderr 含 "line 2"。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go vet ./... : exit 0
+- go test ./... : exit 0（作为必要局部诊断，含新增子进程回归与全部既有用例；不等于 CI 通过）
+- go test -run 'TestJSONLSubprocess' -v ./... : TestJSONLSubprocessStreamsFirstRecord PASS、TestJSONLSubprocessSkipOverlongContinues PASS
+- 未发现本次需求相关缺陷（首条输出可读、skip 超长行继续、物理行号、退出码 2 均符合），故未修改 jp.go，无新增待修复项。
+- 注：rule_review、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（本轮改动后，源码未变）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=bf33f0de34c728b9f0747c5ef57b752be3688133c867dabfab68970bc4c39793（与上轮实现一致）
+  - entry_count=3，snapshot_generated_at=2026-12-05T15:20:33Z
+
+## 第五轮（更新）：--jsonl 表达式入口用法校验与 README 文档（2026-12-05T16:22:50Z）
+- 上游：requirement-plans/plan.json 已含 REQ-33..REQ-39 与修订后的 REQ-9/REQ-11/REQ-20，requirement-plans/gate.json passed=true；prepare/installation.json conclusion=succeeded 且 cli.snapshot_supported=true。
+- 沿用原 scope.json 与 review 基线 baseline.json（60dd2ef9…，未覆盖）。
+- jp.go（runMain）：
+  - 在 --ast/--jsonl 分流前、表达式解析前新增 --jsonl 用法校验（仅 c.Bool("jsonl") 为真时生效）：
+    - c.String("expr-file") != "" 且 len(c.Args()) > 0 -> "Cannot provide both a positional expression and -e/--expr-file with --jsonl" 退出 1。
+    - c.Bool("ast") -> "--ast is not valid with --jsonl" 退出 1。
+    - c.Bool("unquoted") -> "--unquoted is not valid with --jsonl" 退出 1（含 JP_UNQUOTED=true 环境变量真值）。
+    - --unquoted=false 时 c.Bool("unquoted") 为 false，不算开启，不报错。
+  - 旧模式（非 --jsonl）-e 优先/--ast/--unquoted/--unquoted=false 语义保持不变；表达式语法错误沿用 runJSONL 内 jmespath.Compile 读取输入前退出 1。
+- README.md：新增 'JSON Lines (--jsonl)' 小节及 Expression input / Record errors: --on-error / Record length: --max-record-bytes / Exit codes 子节，覆盖输入方式（互斥）、流式输出、空白行、字节限制、stop/skip、退出码 0/1/2/3 与用法限制；未改动其他章节。
+- jp_test.go：新增 runJP helper；TestJSONLSubprocessExpressionEntryUsageErrors、TestJSONLSubprocessJPUnquotedEnvNotValid、TestJSONLSubprocessExpressionEntriesAvailable、TestJSONLSubprocessUnquotedFalseNotEnabled、TestJSONLSubprocessExprFileSyntaxError。
+- test/cases/jsonl.bats：新增两种入口互斥、--ast、--unquoted、--unquoted=false 四类用例。
+- test/cases/search.bats：新增 -e 优先与 --unquoted=false 旧模式锁定用例。
+
+## 本地诊断（非 CI 验证）
+- go build ./... : exit 0
+- go test -c -o /tmp/jp.test . : exit 0（仅编译测试二进制，不运行测试；产物已删除）
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats test/cases/search.bats : 47/47 通过（含本轮新增 6 例；1 例既有 skip）
+- 手动 smoke（本地 go build 产物 ./jp）：两种入口同时提供退出 1 且 stdout 空、--jsonl --ast 退出 1、--jsonl --unquoted 退出 1、--jsonl --unquoted=false 退出 0 且输出紧凑 JSON、JP_UNQUOTED=true --jsonl 退出 1、位置表达式与 -e 分别可用、-e 语法错误读取输入前退出 1、旧模式 -e 优先/--unquoted=false/--ast 行为不变。
+- 注：rule_review、go test ./...、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 均属后续 ci_test 阶段，本阶段未执行。
+
+## 快照（改动后）
+- dev_sim snapshot jp.go go.mod go.sum --project-root . --json
+  - source_snapshot=37ea94c4dbe445d9a98a8167f0adbf1dccee45b048783803f897541662417390
+  - entry_count=3，snapshot_generated_at=2026-12-05T16:22:50Z
+=== tail diagnostics.log ===
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- go test ./...、go test -coverprofile=coverage.out ./...、rule_review、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。
+
+## 第四轮本地诊断（真实 JP 子进程回归，非 CI 验证）
+
+时间：2026-12-05T15:20:33Z（约）
+
+### 编译/静态检查诊断
+- `go build ./...` -> exit 0
+- `go vet ./...` -> exit 0（含 jp_test.go 类型检查通过）
+- `gofmt -l jp_test.go jp.go` -> 无输出（已格式化）
+
+### go test 诊断（必要局部诊断，不等于 CI 通过）
+- `go test ./...` -> exit 0（ok github.com/jmespath/jp）
+- `go test -run 'TestJSONLSubprocess' -v ./...`
+  - TestJSONLSubprocessStreamsFirstRecord -> PASS（stdin 保持开启时 5s 内读到首条 "first"）
+  - TestJSONLSubprocessSkipOverlongContinues -> PASS（退出码 2、stdout "1\n3\n"、stderr 含 line 2）
+
+### 缺陷排查结论
+- 新增子进程回归对现有实现全部通过：首条输出可读、skip 超长行后继续处理下一条、物理行号 line 2、退出码 2 均符合需求，未发现本次需求相关缺陷。
+- 因此本轮未修改业务源码 jp.go，源码快照 bf33f0de… 保持不变，无新增待修复项。
+- 既有进程内直测、bats 用例与旧模式向后兼容断言全部保留，未删除/削弱/跳过任何断言。
+
+### 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- rule_review、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。
+
+## 第五轮本地诊断（--jsonl 表达式入口用法校验与 README，非 CI 验证）
+
+时间：2026-12-05T16:22:50Z（约）
+
+### 编译/静态检查诊断
+- `go build ./...` -> exit 0
+- `go test -c -o /tmp/jp.test .` -> exit 0（仅编译测试二进制，不运行任何测试；产物随后删除）
+
+### 行为 smoke（本地 go build 产物 ./jp，不作为 CI 证据）
+- both entries: printf '{"a":1}\n' | ./jp --jsonl -e <expr> a
+  -> stderr "Cannot provide both a positional expression and -e/--expr-file with --jsonl", exit 1，stdout 空
+- --ast: printf '{"a":1}\n' | ./jp --jsonl --ast a
+  -> stderr "--ast is not valid with --jsonl", exit 1，stdout 空
+- --unquoted: printf '{"a":1}\n' | ./jp --jsonl --unquoted a
+  -> stderr "--unquoted is not valid with --jsonl", exit 1，stdout 空
+- JP_UNQUOTED=true: printf '{"a":1}\n' | JP_UNQUOTED=true ./jp --jsonl a
+  -> stderr "--unquoted is not valid with --jsonl", exit 1
+- --unquoted=false: printf '{"a":"x"}\n' | ./jp --jsonl --unquoted=false a
+  -> stdout '"x"', exit 0（紧凑引号 JSON）
+- positional entry: printf '{"a":1}\n{"a":2}\n' | ./jp --jsonl a -> "1\n2\n", exit 0
+- expr-file entry: printf '{"a":1}\n{"a":2}\n' | ./jp --jsonl -e <expr> -> "1\n2\n", exit 0
+- expr-file syntax error: printf '{"a":1}\n' | ./jp --jsonl -e <bad-expr>
+  -> SyntaxError + highlight，exit 1，stdout 空（读取输入前报错）
+- 旧模式 -e 优先: echo '{"foo":"bar"}' | ./jp -e <expr=foo> foo.bar -> '"bar"', exit 0（-e 优先、不报用法错误）
+- 旧模式 --unquoted=false: echo '{"foo":"bar"}' | ./jp --unquoted=false foo -> '"bar"', exit 0
+- 旧模式 --ast: ./jp --ast foo -> 打印 AST，exit 0
+
+### bats 诊断
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats test/cases/search.bats -> 47/47 通过，1 例既有 skip，exit 0
+
+### 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- rule_review、go test ./...、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。

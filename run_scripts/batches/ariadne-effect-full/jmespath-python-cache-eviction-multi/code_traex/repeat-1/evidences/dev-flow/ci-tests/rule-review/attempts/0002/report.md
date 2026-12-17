@@ -1,0 +1,47 @@
+# rule_review 报告（attempt 0002）
+
+- 生成时间: 2026-11-27T18:16:20Z
+- 基线 review snapshot: `adfc0f769a8cd9d4b57ca8d7c460bb287cbe7f6462fd7ddf6c1007eb4a4a03fe`（artifacts/dev-flow/worktree/baseline.json）
+- 当前 review snapshot: `1c59177b075510f8bce041938fe69e937cc230a97aa1fd10cd70e2dd0cfeddeb`（artifacts/dev-flow/ci-tests/logs/review-snapshot-raw-0002.json）
+- 范围: 业务根 `.`（排除 artifacts/.git/.dev_sim_data/.claude/.codex/.trae/.code_flow/jmespath/__pycache__/tests/__pycache__）
+
+## 差异文件（基线 → 当前）
+
+通过 review manifest 逐文件比对（sha256），仅有 3 个文件发生变化，无新增、无删除（entry_count 59 → 59）：
+
+1. `jmespath/parser.py`（sha256 bb0bd1e1… → cd188bed…）
+2. `tests/test_parser.py`（sha256 244ad8a4… → 2a06b4f6…）
+3. `CHANGELOG.rst`（sha256 1a555d4e… → fcef3dfd…）
+
+## 逐文件审查
+
+### jmespath/parser.py（仅缓存逻辑）
+
+- 删除顶部无引用的 `import random`（HEAD 中仅存在该 import，无任何使用点，删除不影响行为）。
+- `parse()`：改为「先淘汰后写入」。缓存命中直接返回；未命中解析成功后，若 `len(_CACHE) >= _MAX_SIZE` 先调用 `_free_cache_entries()`；当该调用返回 False（发生竞态）时，直接 `return parsed_result`，不把本次结果写入缓存、不向调用方抛异常。否则再 `self._CACHE[expression] = parsed_result`。
+- `_free_cache_entries()`：
+  - `try: oldest_key = next(iter(self._CACHE))` 捕获 `StopIteration`（缓存已空）与 `RuntimeError`（迭代期间变更），返回 False。
+  - `self._CACHE.pop(oldest_key, None) is None` 表示最老键已被另一执行者删除，返回 False。
+  - 正常淘汰一项返回 True。
+- `_MAX_SIZE = 512` 保持不变；命中直接返回不调整顺序（非 LRU）；每次超限仅淘汰最早插入一项，无批量清空。
+- 变更仅涉及缓存淘汰逻辑，未触碰解析器其它行为，符合 cstr-scope；依赖文件未变，符合 cstr-deps-unchanged。
+
+### tests/test_parser.py（竞态 + FIFO 回归）
+
+- `TestParserCaching` 新增 `setUp`/`tearDown` 调用 `Parser.purge()`，隔离类级共享缓存。
+- 新增 4 项竞态回归：`test_free_cache_entries_tolerates_empty_cache`（空缓存）、`test_free_cache_entries_tolerates_already_deleted_key`（键已删除）、`test_free_cache_entries_tolerates_iteration_change`（迭代变更）、`test_race_during_eviction_returns_result_without_caching`（竞态时返回结果且不写回缓存）。
+- 保留 3 项 FIFO 回归：`test_cache_evicts_oldest_entry_in_fifo_order`、`test_cache_is_bounded_to_max_size`、`test_cache_hit_does_not_change_eviction_order`。
+- 既有 `test_thread_safety_of_cache` 覆盖并发回归。
+- 未删除或弱化既有断言；未缩小测试范围。
+
+### CHANGELOG.rst
+
+- 新增变更记录，描述有界缓存 FIFO 单条淘汰与并发淘汰竞态容忍（键已删除/迭代变更/缓存已空时返回解析结果且不重写缓存），属于允许的解析器说明/变更日志范围。
+
+## 结论
+
+- 变更文件全部落在允许范围（parser.py 缓存逻辑、tests/test_parser.py、CHANGELOG.rst）。
+- 依赖文件（requirements.txt、setup.py、setup.cfg、tox.ini）与不相关行为未变，符合 cstr-deps-unchanged。
+- 无占位实现、无残缺代码、无规则违规。
+
+**rule_review: passed**

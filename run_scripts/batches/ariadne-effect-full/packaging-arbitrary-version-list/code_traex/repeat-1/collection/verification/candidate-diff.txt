@@ -1,0 +1,133 @@
+--- baseline/CHANGELOG.rst
++++ candidate/CHANGELOG.rst
+@@ -7,6 +7,12 @@
+ Removals:
+ 
+ * Drop support for EOL Python 3.9. (:pull:`1263`)
++
++Fixes for requirements and markers:
++
++* Fix parsing of a requirement that combines a ``===`` arbitrary version with
++  a following qualifier separated by whitespace, such as
++  ``example===custom,>= 1``.
+ 
+ 26.3 - 2026-08-03
+ ~~~~~~~~~~~~~~~~~
+--- baseline/src/packaging/_parser.py
++++ candidate/src/packaging/_parser.py
+@@ -323,6 +323,29 @@
+     while tokenizer.check("SPECIFIER"):
+         span_start = tokenizer.position
+         specifier = tokenizer.read().text
++        # The ``===`` arbitrary-version rule matches everything up to
++        # whitespace, ``;``, or ``)``, so a following qualifier such as
++        # ``,>= 1`` can be absorbed into the arbitrary version (e.g. the token
++        # for ``===custom,>=`` spans the comma and the next operator). When the
++        # text after the comma begins a real specifier, rewind past the comma
++        # and whatever follows it so the comma and the next qualifier are
++        # parsed by the loop below. Otherwise leave the whole ``===`` version
++        # for SpecifierSet to validate, so an invalid item such as the ``y``
++        # in ``===x,y`` is still reported as ``Invalid specifier``.
++        if specifier.startswith("===") and "," in specifier:
++            comma_offset = specifier.index(",")
++            remainder_start = span_start + comma_offset + 1
++            ws_match = tokenizer.rules["WS"].match(tokenizer.source, remainder_start)
++            if ws_match is not None:
++                remainder_start = ws_match.end()
++            if (
++                tokenizer.rules["SPECIFIER"].match(
++                    tokenizer.source, remainder_start
++                )
++                is not None
++            ):
++                tokenizer.position -= len(specifier) - comma_offset
++                specifier = specifier[:comma_offset]
+         parsed_specifiers += specifier
+         if tokenizer.check("VERSION_PREFIX_TRAIL", peek=True):
+             message = ".* suffix can only be used with `==` or `!=` operators"
+--- baseline/tests/test_requirements.py
++++ candidate/tests/test_requirements.py
+@@ -349,6 +349,83 @@
+         req = Requirement(f"foo{specifier}")
+         assert req.specifier == specifier
+ 
++    @pytest.mark.parametrize(
++        ("to_parse", "expected_specifier"),
++        [
++            # An arbitrary version followed by a regular qualifier, including
++            # a space between the operator and its version.
++            ("example===custom,>= 1", "===custom,>=1"),
++            ("example===custom,>=1", "===custom,>=1"),
++            ("example===custom, >=1", "===custom,>=1"),
++            ("example===custom, >= 1", "===custom,>=1"),
++            # Arbitrary version in the middle and at the end of the list.
++            ("example>=1,===custom", "===custom,>=1"),
++            ("example>=1,===custom,<2", "<2,===custom,>=1"),
++            ("example===custom", "===custom"),
++        ],
++    )
++    def test_arbitrary_version_followed_by_qualifier(
++        self, to_parse: str, expected_specifier: str
++    ) -> None:
++        # WHEN
++        req = Requirement(to_parse)
++
++        # THEN
++        assert str(req.specifier) == expected_specifier
++
++    def test_arbitrary_version_qualifier_operator_and_version(self) -> None:
++        # The `>= 1` qualifier after `===custom` must keep its operator and
++        # version separated correctly.
++        req = Requirement("example===custom,>= 1")
++
++        assert [(s.operator, s.version) for s in req.specifier] == [
++            ("===", "custom"),
++            (">=", "1"),
++        ]
++
++    def test_arbitrary_version_qualifier_preserves_extras(self) -> None:
++        # WHEN
++        req = Requirement("example[foo]===custom,>= 1")
++
++        # THEN
++        assert req.extras == {"foo"}
++        assert str(req.specifier) == "===custom,>=1"
++
++    def test_arbitrary_version_qualifier_in_parentheses(self) -> None:
++        # WHEN
++        req = Requirement("example(===custom,>= 1)")
++
++        # THEN
++        assert str(req.specifier) == "===custom,>=1"
++
++    def test_arbitrary_version_qualifier_with_marker(self) -> None:
++        # WHEN
++        req = Requirement('example===custom,>= 1; python_version >= "3.8"')
++
++        # THEN
++        assert str(req.specifier) == "===custom,>=1"
++        assert req.marker is not None
++        assert str(req.marker) == 'python_version >= "3.8"'
++
++    @pytest.mark.parametrize(
++        "requirement_string",
++        [
++            # Missing version after a regular operator is still rejected.
++            "example>=",
++            # Invalid qualifier after an arbitrary version is still rejected.
++            "example===custom,>=",
++            "example===custom,>",
++            "example===custom,~=",
++            "example===custom,>= ",
++        ],
++    )
++    def test_error_on_invalid_qualifier_after_arbitrary_version(
++        self, requirement_string: str
++    ) -> None:
++        # WHEN/THEN
++        with pytest.raises(InvalidRequirement):
++            Requirement(requirement_string)
++
+     # ----------------------------------------------------------------------------------
+     # Everything below this (in this class) should be parsing failure modes
+     # ----------------------------------------------------------------------------------

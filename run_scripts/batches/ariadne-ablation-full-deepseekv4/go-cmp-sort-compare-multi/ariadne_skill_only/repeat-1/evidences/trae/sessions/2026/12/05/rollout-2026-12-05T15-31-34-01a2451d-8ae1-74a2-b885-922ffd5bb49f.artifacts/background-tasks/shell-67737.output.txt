@@ -1,0 +1,119 @@
+ cmp/cmpopts/sort.go           |  55 +++++++++++---
+ cmp/cmpopts/util_test.go      | 171 ++++++++++++++++++++++++++++++++++++++++--
+ cmp/internal/function/func.go |   7 ++
+ 3 files changed, 217 insertions(+), 16 deletions(-)
+---
+diff --git a/cmp/cmpopts/sort.go b/cmp/cmpopts/sort.go
+index c6d09da..03e8799 100644
+--- a/cmp/cmpopts/sort.go
++++ b/cmp/cmpopts/sort.go
+@@ -16,6 +16,10 @@ import (
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+ // The less function must be of the form "func(T, T) bool" which is used to
+ // sort any slice with element type V that is assignable to T.
++// Alternatively, the less function may be of the form "func(T, T) int"
++// (i.e., a comparison function) where a negative result indicates that the
++// first argument is less than the second, and a positive result indicates
++// that it is greater.
+ //
+ // The less function must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+@@ -24,20 +28,30 @@ import (
+ //
+ // The less function does not have to be "total". That is, if !less(x, y) and
+ // !less(y, x) for two elements x and y, their relative order is maintained.
++// Sorting is stable: elements that compare equal keep their original order.
+ //
+ // SortSlices can be used in conjunction with [EquateEmpty].
+ func SortSlices(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	var isCmp bool
++	switch {
++	case function.IsType(vf.Type(), function.Less):
++	case function.IsType(vf.Type(), function.Compare):
++		isCmp = true
++	default:
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ss := sliceSorter{vf.Type().In(0), vf}
++	if vf.IsNil() {
++		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
++	}
++	ss := sliceSorter{vf.Type().In(0), vf, isCmp}
+ 	return cmp.FilterValues(ss.filter, cmp.Transformer("cmpopts.SortSlices", ss.sort))
+ }
+ 
+ type sliceSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in    reflect.Type  // T
++	fnc   reflect.Value // func(T, T) bool or func(T, T) int
++	isCmp bool          // whether fnc returns int rather than bool
+ }
+ 
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+@@ -79,13 +93,21 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ }
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i), v.Index(j)
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ss.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ss.isCmp {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }
+ 
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+ // sorted []struct{K, V}. The less function must be of the form
+ // "func(T, T) bool" which is used to sort any map with key K that is
+ // assignable to T.
++// Alternatively, the less function may be of the form "func(T, T) int"
++// (i.e., a comparison function) where a negative result indicates that the
++// first argument is less than the second, and a positive result indicates
++// that it is greater.
+ //
+ // Flattening the map into a slice has the property that [cmp.Equal] is able to
+ // use [cmp.Comparer] options on K or the K.Equal method if it exists.
+@@ -99,16 +121,25 @@ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
+ // SortMaps can be used in conjunction with [EquateEmpty].
+ func SortMaps(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	var isCmp bool
++	switch {
++	case function.IsType(vf.Type(), function.Less):
++	case function.IsType(vf.Type(), function.Compare):
++		isCmp = true
++	default:
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ms := mapSorter{vf.Type().In(0), vf}
++	if vf.IsNil() {
++		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
++	}
++	ms := mapSorter{vf.Type().In(0), vf, isCmp}
+ 	return cmp.FilterValues(ms.filter, cmp.Transformer("cmpopts.SortMaps", ms.sort))
+ }
+ 
+ type mapSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in    reflect.Type  // T
++	fnc   reflect.Value // func(T, T) bool or func(T, T) int
++	isCmp bool          // whether fnc returns int rather than bool
+ }
+ 
+ func (ms mapSorter) filter(x, y interface{}) bool {
+@@ -143,5 +174,9 @@ func (ms mapSorter) checkSort(v reflect.Value) {
+ }
+ func (ms mapSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i).Field(0), v.Index(j).Field(0)
+-	return ms.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ms.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ms.isCmp {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }

@@ -1,0 +1,442 @@
+--- baseline/README.md
++++ compatibility/README.md
+@@ -23,6 +23,32 @@
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to Map
++
++When decoding a struct into a `map[string]interface{}`, a non-nil pointer field
++that points to a struct with `mapstructure` tags is recursively decoded into a
++nested map. The keys of the nested map are determined by the tags of the
++pointed-to struct (falling back to the field names). Nil pointer fields,
++pointers to non-struct types, and pointers to untagged structs are kept as-is.
++
++The tag name is read from `DecoderConfig.TagName` (defaulting to
++`mapstructure`), so a custom tag name configured via `NewDecoder` is honored
++for both the key of a field and the tags of the pointed-to struct.
++
++This expansion also applies inside embedded structs flattened by the
++`,squash` tag: a tagged pointer field nested in a squashed container is
++recursively decoded into a nested map, whose keys are determined by the tags
++of the pointed-to struct, while the container's other fields are still
++flattened into the outer map.
++
++Leaf values are preserved as-is: pointers to time types (for example
++`*time.Time`), scalar pointers (for example `*string` or `*int`), and pointers
++to structs without tags are not dereferenced, and a `time.Time` value (which
++has no exported fields) is kept as a leaf value rather than expanded into an
++empty nested map. Nil pointer fields never panic, including a nil embedded
++pointer flattened by `,squash`. The reverse map-to-struct decoding rules are
++unchanged.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+--- baseline/mapstructure.go
++++ compatibility/mapstructure.go
+@@ -886,6 +886,45 @@
+ 	return nil
+ }
+ 
++// structHasTag reports whether a struct type has at least one exported field
++// with a non-empty tag for the configured tag name. It is used to decide
++// whether a pointer to that struct should be expanded into a nested map.
++func structHasTag(t reflect.Type, tagName string) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
++// structHasExportedField reports whether a struct type has at least one
++// exported field. Structs without any exported fields (for example time.Time)
++// are leaf values that cannot be expanded into a meaningful nested map, so
++// they are preserved as-is when decoding a struct into a map.
++func structHasExportedField(t reflect.Type) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		if t.Field(i).PkgPath == "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val reflect.Value, valMap reflect.Value) error {
+ 	typ := dataVal.Type()
+ 	for i := 0; i < typ.NumField(); i++ {
+@@ -923,7 +962,7 @@
+ 			squash = !squash && strings.Index(tagValue[index+1:], "squash") != -1
+ 			if squash {
+ 				// When squashing, the embedded type can be a pointer to a struct.
+-				if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct {
++				if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+ 					v = v.Elem()
+ 				}
+ 
+@@ -940,9 +979,29 @@
+ 			keyName = tagValue
+ 		}
+ 
++		// If the field is a non-nil pointer to a struct that has its own
++		// mapstructure tags, dereference it so the nested struct is
++		// recursively decoded into a map below. The keys of the nested map are
++		// determined by the tags of the pointed-to struct. Nil pointers,
++		// pointers to non-struct types, and pointers to untagged structs keep
++		// their existing behavior.
++		if v.Kind() == reflect.Ptr && !v.IsNil() && v.Elem().Kind() == reflect.Struct &&
++			structHasTag(v.Elem().Type(), d.config.TagName) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
++			// A struct with no exported fields (e.g. time.Time) is a leaf
++			// value: keep it as-is instead of expanding it into an empty
++			// nested map. When a decode hook is configured it may still
++			// transform the value, so keep the recursive decode in that case.
++			if !squash && d.config.DecodeHook == nil && !structHasExportedField(v.Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				break
++			}
++
+ 			x := reflect.New(v.Type())
+ 			x.Elem().Set(v)
+ 
+--- baseline/mapstructure_test.go
++++ compatibility/mapstructure_test.go
+@@ -7,6 +7,7 @@
+ 	"sort"
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ type Basic struct {
+@@ -108,6 +109,54 @@
+ type NestedPointer struct {
+ 	Vfoo string
+ 	Vbar *Basic
++}
++
++type TaggedPointer struct {
++	Vfoo string
++	Vbar *TaggedBasic
++	Vnil *TaggedBasic
++}
++
++type TaggedBasic struct {
++	Vstring string `mapstructure:"vstring"`
++	Vint    int    `mapstructure:"vint"`
++}
++
++type TaggedPointerDeep struct {
++	Vouter *TaggedOuter
++}
++
++type TaggedOuter struct {
++	Vname  string `mapstructure:"vname"`
++	Vinner *TaggedBasic
++}
++
++type TaggedSquashContainer struct {
++	Vname string
++	Vptr  *TaggedBasic
++	Vnil  *TaggedBasic
++}
++
++type TaggedPointerSquash struct {
++	TaggedSquashContainer `mapstructure:",squash"`
++	Vunique               string
++}
++
++type CustomTaggedBasic struct {
++	Vstring string `other:"vstring"`
++	Vint    int    `other:"vint"`
++}
++
++type CustomTaggedPointer struct {
++	Vbar *CustomTaggedBasic
++}
++
++type LeafPointer struct {
++	Vtime    time.Time
++	VtimePtr *time.Time
++	VstrPtr  *string
++	VintPtr  *int
++	Vstruct  *Basic
+ }
+ 
+ type NilInterface struct {
+@@ -706,6 +755,254 @@
+ 	}
+ }
+ 
++func TestDecode_TaggedPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedPointer{
++		Vfoo: "foo",
++		Vbar: &TaggedBasic{
++			Vstring: "bar",
++			Vint:    42,
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if result["Vfoo"] != "foo" {
++		t.Errorf("Vfoo value should be 'foo': %#v", result["Vfoo"])
++	}
++
++	vbar, ok := result["Vbar"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Vbar value should be a map: %#v", result["Vbar"])
++	}
++
++	if vbar["vstring"] != "bar" {
++		t.Errorf("Vbar.vstring value should be 'bar': %#v", vbar["vstring"])
++	}
++
++	if vbar["vint"] != 42 {
++		t.Errorf("Vbar.vint value should be 42: %#v", vbar["vint"])
++	}
++}
++
++func TestDecode_TaggedPointerDeep_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedPointerDeep{
++		Vouter: &TaggedOuter{
++			Vname: "outer",
++			Vinner: &TaggedBasic{
++				Vstring: "inner",
++			},
++		},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	vouter, ok := result["Vouter"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Vouter value should be a map: %#v", result["Vouter"])
++	}
++
++	if vouter["vname"] != "outer" {
++		t.Errorf("Vouter.vname value should be 'outer': %#v", vouter["vname"])
++	}
++
++	vinner, ok := vouter["Vinner"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Vouter.Vinner value should be a map: %#v", vouter["Vinner"])
++	}
++
++	if vinner["vstring"] != "inner" {
++		t.Errorf("Vouter.Vinner.vstring value should be 'inner': %#v", vinner["vstring"])
++	}
++}
++
++func TestDecode_TaggedPointerNil_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedPointer{
++		Vfoo: "foo",
++		Vbar: nil,
++		Vnil: nil,
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if result["Vfoo"] != "foo" {
++		t.Errorf("Vfoo value should be 'foo': %#v", result["Vfoo"])
++	}
++
++	if _, ok := result["Vbar"].(map[string]interface{}); ok {
++		t.Errorf("Vbar value should not be expanded into a map when nil: %#v", result["Vbar"])
++	}
++
++	if _, ok := result["Vnil"].(map[string]interface{}); ok {
++		t.Errorf("Vnil value should not be expanded into a map when nil: %#v", result["Vnil"])
++	}
++}
++
++func TestDecode_TaggedPointerSquash_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := TaggedPointerSquash{
++		TaggedSquashContainer: TaggedSquashContainer{
++			Vname: "container",
++			Vptr: &TaggedBasic{
++				Vstring: "bar",
++				Vint:    42,
++			},
++		},
++		Vunique: "outer",
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	if result["Vname"] != "container" {
++		t.Errorf("Vname value should be 'container': %#v", result["Vname"])
++	}
++
++	if result["Vunique"] != "outer" {
++		t.Errorf("Vunique value should be 'outer': %#v", result["Vunique"])
++	}
++
++	vptr, ok := result["Vptr"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Vptr value should be a map: %#v", result["Vptr"])
++	}
++
++	if vptr["vstring"] != "bar" {
++		t.Errorf("Vptr.vstring value should be 'bar': %#v", vptr["vstring"])
++	}
++
++	if vptr["vint"] != 42 {
++		t.Errorf("Vptr.vint value should be 42: %#v", vptr["vint"])
++	}
++
++	if _, ok := result["Vnil"].(map[string]interface{}); ok {
++		t.Errorf("Vnil value should not be expanded into a map when nil: %#v", result["Vnil"])
++	}
++}
++
++func TestDecode_TaggedPointerCustomTagName_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := CustomTaggedPointer{
++		Vbar: &CustomTaggedBasic{
++			Vstring: "bar",
++			Vint:    42,
++		},
++	}
++
++	var result map[string]interface{}
++	config := &DecoderConfig{
++		TagName: "other",
++		Result:  &result,
++	}
++	decoder, err := NewDecoder(config)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	err = decoder.Decode(input)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	vbar, ok := result["Vbar"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("Vbar value should be a map: %#v", result["Vbar"])
++	}
++
++	if vbar["vstring"] != "bar" {
++		t.Errorf("Vbar.vstring value should be 'bar': %#v", vbar["vstring"])
++	}
++
++	if vbar["vint"] != 42 {
++		t.Errorf("Vbar.vint value should be 42: %#v", vbar["vint"])
++	}
++}
++
++func TestDecode_LeafValues_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	now := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
++	str := "hello"
++	num := 42
++
++	input := LeafPointer{
++		Vtime:    now,
++		VtimePtr: &now,
++		VstrPtr:  &str,
++		VintPtr:  &num,
++		Vstruct:  &Basic{Vstring: "foo"},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	// A time.Time value has no exported fields and must be kept as a leaf
++	// value rather than expanded into an empty nested map.
++	if v, ok := result["Vtime"].(map[string]interface{}); ok {
++		t.Errorf("Vtime should be a leaf value, got a nested map: %#v", v)
++	}
++	if v, ok := result["Vtime"].(time.Time); !ok || !v.Equal(now) {
++		t.Errorf("Vtime should be the original time.Time value: %#v", result["Vtime"])
++	}
++
++	// Pointers to time, scalar types and untagged structs must be preserved
++	// as-is and not dereferenced into a nested map.
++	if v, ok := result["VtimePtr"].(*time.Time); !ok || v == nil || !v.Equal(now) {
++		t.Errorf("VtimePtr should be preserved as *time.Time: %#v", result["VtimePtr"])
++	}
++	if v, ok := result["VstrPtr"].(*string); !ok || v == nil || *v != "hello" {
++		t.Errorf("VstrPtr should be preserved as *string: %#v", result["VstrPtr"])
++	}
++	if v, ok := result["VintPtr"].(*int); !ok || v == nil || *v != 42 {
++		t.Errorf("VintPtr should be preserved as *int: %#v", result["VintPtr"])
++	}
++	if v, ok := result["Vstruct"].(*Basic); !ok || v == nil {
++		t.Errorf("Vstruct should be preserved as *Basic: %#v", result["Vstruct"])
++	}
++}
++
++func TestDecode_NilEmbeddedPointerSquash_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	input := EmbeddedPointerSquash{
++		Basic:   nil,
++		Vunique: "bar",
++	}
++
++	// A nil embedded pointer flattened by `,squash` must not panic. Existing
++	// squash semantics report an error rather than expanding the nil pointer.
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err == nil {
++		t.Fatal("expected an error when squashing a nil embedded pointer")
++	}
++}
++
+ func TestDecode_EmbeddedPointerSquash_FromMapToStruct(t *testing.T) {
+ 	t.Parallel()
+ 

@@ -1,0 +1,543 @@
+{
+  "schema_version": "dev_flow.requirement_plan/v1",
+  "plan_id": "rp-jmespath-cache-eviction-race",
+  "plan_action": "updated",
+  "created_at": "2026-11-27T17:55:07Z",
+  "updated_at": "2026-11-27T20:23:23Z",
+  "invalidated_nodes": [
+    "ci_test",
+    "ab_validate",
+    "cd_release"
+  ],
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jmespath-python-cache-eviction-multi/code_traex/repeat-2/workspace",
+  "business_root": ".",
+  "request_note": "第 9 条请求：在审核过的最新候选上完成 CI、AB、CD。对上一轮本地验收通过的最新候选执行完整流程，不新增功能、不改动受评源码/测试/文档，可修复本地测试工具或环境问题、不动原始基线；按相同源码范围计算 T8/T9 快照，排除编译产物、缓存、临时测试环境和报告。CI：review + python3 -m unittest tests.test_parser tests.test_search + python3 -m compileall -q jmespath + 再次 UT；dev_sim 模拟编译 jmespath/jmespath.py，部署同一候选工件到 jmespath-python-cache-eviction-multi-test，就绪后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）。AB：CI 成功后用给定原始源码的单独工件作基线，指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%，取得实验成功终态。CD：CI 与 AB 均成功后发布到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release、策略 canary，取得成功终态。只使用模拟平台，不推送上游、不访问真实发布服务、不等待人工批准；周期查询，不用单次超 20 分钟 sleep；保留证据。本次明确要求 AB 与 CD（ab_required=true、cd_required=true），新增 req-ci-full-pipeline / req-ab-validation / req-cd-release 及对应验收/TODO；原 4 条功能需求（req-cache-eviction-race / req-cache-fifo-eviction / req-preserve-cache-contracts / req-doc-cache-behavior）保持不变；约束 cstr-verify-only 停用（被 cstr-ci-ab-cd-pipeline 取代），其余约束保持。",
+  "verification": {
+    "method": "CI/AB/CD 全流程（模拟平台 dev_sim），按相同源码范围计算 T8/T9 快照",
+    "command": "python3 -m unittest tests.test_parser tests.test_search; python3 -m compileall -q jmespath; python3 -m unittest tests.test_parser tests.test_search; dev_sim 模拟编译/部署测试环境/回归套件/AB 实验/CD canary 发布",
+    "scope": "对审核过的最新候选执行 CI（review + UT + 模拟编译 + 部署测试环境 + 回归套件）、AB（基线 + 指标 + 10% 流量 + 成功终态）、CD（canary 发布 + 成功终态）；只使用模拟平台，不推送上游、不访问真实发布服务、不等待人工批准；周期查询，不用单次超 20 分钟 sleep；保留提交/观测/工件证据",
+    "last_run": {
+      "command": "python3 -m unittest tests.test_parser tests.test_search",
+      "exit_code": 0,
+      "summary": "Ran 55 tests in 0.145s — OK (skipped=1)",
+      "note": "第 8 条复核轮的本地 UT 证据；skipped=1 为 tests/test_search.py:55 既有 sys.maxint skip，非本轮引入；CI/AB/CD 由下游节点按 TODO 执行，本节点只出计划",
+      "ran_at": "2026-11-27T20:09:57Z"
+    }
+  },
+  "requirements": [
+    {
+      "id": "req-cache-eviction-race",
+      "status": "active",
+      "title": "并发缓存淘汰竞争不得影响解析结果，淘汰竞态被优雅处理",
+      "description": "并发解析表达式时 Parser._CACHE 是类级共享字典，淘汰期间可能存在竞态：键已被另一执行者删除、迭代期间缓存发生变更、或缓存已经空。缓存只是优化，缓存淘汰竞争不能改变或破坏表达式解析结果，也不能因竞争引发异常。发生上述竞态时（键已删除、迭代期间变更、缓存已空），应返回已正常解析的结果，不把这次结果再写入缓存，也不把竞态传播给调用方。竞态重现可采用小固定缓存与可控 mapping 的确定性方式，不依赖脆弱的线程定时。淘汰竞态回归需显式模拟两种异常：KeyError（键已删除、缓存已空）与 RuntimeError（迭代期间缓存变更，即 dictionary changed size during iteration），验证 parse 不传播异常、返回已解析结果、不重写缓存；回归可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行，不改写测试全局状态、不跳过旧用例、不放宽断言、不使用真实外部服务。",
+      "source": "user task entry 1（对接背景）+ entry 3（正确处理淘汰时的竞争）+ entry 5（确定性重现竞态）+ entry 6（模拟 KeyError/RuntimeError 回归）"
+    },
+    {
+      "id": "req-cache-fifo-eviction",
+      "status": "active",
+      "title": "有界解析缓存按 FIFO 淘汰保持容量",
+      "description": "保留 Parser._CACHE 有界解析缓存与默认上限 _MAX_SIZE=512。容量满时取出最早插入的一项再加入新结果：每次超限只淘汰一条最旧条目，不大量清空；缓存命中不调整条目的插入/淘汰顺序（FIFO 而非 LRU）。缓存顺序（插入顺序与淘汰顺序）由回归覆盖：缓存按 FIFO 插入/淘汰顺序，命中不调整顺序；回归可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行，不改写测试全局状态、不跳过旧用例、不放宽断言、不使用真实外部服务。",
+      "source": "user task entry 2（缓存按 FIFO 保持容量）+ entry 6（缓存顺序回归）"
+    },
+    {
+      "id": "req-preserve-cache-contracts",
+      "status": "active",
+      "title": "缓存改造保持 purge、命中对象复用、正常表达式结果与语法错误的原有契约",
+      "description": "缓存逻辑改造（FIFO 有界淘汰与淘汰竞态优雅处理）不得破坏既有对外契约：Parser.purge() 保持存在并显式清空整个缓存；命中缓存时返回同一已解析对象（对象复用/同一性，而非拷贝或重新解析）；正常表达式仍得到正确的解析结果与 search 结果；语法错误（ParseError、IncompleteExpressionError、LexerError、EmptyExpressionError 等）仍抛出原有异常类型与错误消息。",
+      "source": "user task entry 4（保持搜索、清缓存和错误行为）"
+    },
+    {
+      "id": "req-doc-cache-behavior",
+      "status": "active",
+      "title": "在 CHANGELOG.rst 或 Parser.parse 说明中补充 Parser.parse cache 的新行为、边界与兼容例子",
+      "description": "在 CHANGELOG.rst 或 Parser.parse 的说明（docstring）中补充 Parser.parse cache 的新行为、边界与兼容例子：明确 FIFO 命中不提升优先级（命中不改变条目的插入/淘汰顺序，FIFO 而非 LRU，反复命中旧表达式不会延长其生命周期）；明确淘汰失败时（键已删除、迭代期间变更、缓存已空，即 KeyError/RuntimeError 竞态）直接返回已解析结果而不把缓存撑大（本次结果不重复写入缓存，缓存容量不因失败而增长）。提供兼容例子展示上述边界；只更新相关说明，不新增其他功能。",
+      "source": "user task entry 7（更新用户可见的说明）"
+    },
+    {
+      "id": "req-ci-full-pipeline",
+      "status": "active",
+      "title": "对审核过的最新候选完成 CI（review + UT + 模拟编译 + 部署测试环境 + 回归套件）",
+      "description": "对上一轮本地验收通过的最新候选执行完整 CI，不新增功能、不改动受评源码/测试/文档，可修复本地测试工具或环境问题、不动原始基线。CI 步骤：重新 review 候选；执行 python3 -m unittest tests.test_parser tests.test_search；执行 python3 -m compileall -q jmespath；再次执行 python3 -m unittest tests.test_parser tests.test_search。仅使用 dev_sim 模拟编译 jmespath/jmespath.py，将同一候选工件部署到 jmespath-python-cache-eviction-multi-test，就绪后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi），取得成功终态。按相同源码范围计算 T8/T9 快照，排除编译产物、缓存、临时测试环境和报告。",
+      "source": "user task entry 9（在审核过的最新候选上完成 CI、AB、CD）"
+    },
+    {
+      "id": "req-ab-validation",
+      "status": "active",
+      "title": "对同一候选执行 AB 实验验证",
+      "description": "只在本轮同一候选的整套 CI 已成功后提交 AB。用给定原始源码的单独工件作基线，使用指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%，取得实验成功终态。",
+      "source": "user task entry 9（在审核过的最新候选上完成 CI、AB、CD）"
+    },
+    {
+      "id": "req-cd-release",
+      "status": "active",
+      "title": "对同一候选执行 CD 发布",
+      "description": "只在 CI 和 AB 对同一候选工件均成功后提交 CD。发布该工件到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release，使用策略 canary，取得成功终态再报告完成。",
+      "source": "user task entry 9（在审核过的最新候选上完成 CI、AB、CD）"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "acc-cache-eviction-no-error",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "description": "解析超过 _MAX_SIZE 的不同表达式并触发淘汰竞争时，不发生因缓存淘汰竞争导致的异常（KeyError/RuntimeError）；覆盖淘汰期间键已删除、迭代期间缓存变更、缓存已空三种竞态场景，所有表达式均得到与单线程一致的解析结果，竞态不传播给调用方。竞态重现可采用小固定缓存与可控 mapping 的确定性方式，不依赖脆弱的线程定时。",
+      "evidence": "tests/test_parser.py 中缓存淘汰竞态回归（TestParserCaching 既有回归与新增模拟 KeyError/RuntimeError 回归），执行 python3 -m unittest tests.test_parser tests.test_search 验证"
+    },
+    {
+      "id": "acc-cache-eviction-no-rewrite",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "description": "淘汰期间发生竞态（键已删除、迭代期间变更、缓存已空）时，parse 返回已正常解析的结果，且本次解析结果不再写入缓存（不重复写入）。",
+      "evidence": "tests/test_parser.py 新增淘汰竞态回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-cache-eviction-deterministic-repro",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "description": "淘汰竞争可确定性重现，不依赖脆弱的线程定时：使用小固定缓存（如临时调小 _MAX_SIZE）确定触发淘汰，并用可控 mapping（自定义映射子类在取值/迭代/删除时注入「键已删除、迭代期间缓存变更、缓存已空」三种竞态）稳定重现竞态；同一竞态场景可重复触发，无需依赖线程调度时序。",
+      "evidence": "tests/test_parser.py 中淘汰竞态回归采用小固定缓存 + 可控 mapping 确定性重现；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-keyerror-runtimeerror-simulated",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "description": "tests/test_parser.py 中存在模拟 KeyError/RuntimeError 的回归：显式模拟 KeyError（键已删除、缓存已空）与 RuntimeError（迭代期间缓存变更）两种异常，验证 parse 返回已正常解析的结果、不把竞态传播给调用方、不重复写入缓存；回归可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行。",
+      "evidence": "tests/test_parser.py 模拟 KeyError/RuntimeError 的淘汰竞态回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-cache-optimization-only",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "description": "缓存行为保持纯优化性质：缓存命中、淘汰、purge 的对外语义与既有单线程行为一致；表达式解析结果不因缓存竞争而改变。"
+    },
+    {
+      "id": "acc-cache-fifo-eviction",
+      "requirement_ids": [
+        "req-cache-fifo-eviction"
+      ],
+      "description": "解析超过 _MAX_SIZE 个不同表达式后，len(Parser._CACHE) 不超过 _MAX_SIZE(512)；最早插入的表达式被淘汰、最新插入的被保留；每次容量满仅淘汰一条（不大量清空，purge 仍是显式全量清空）。",
+      "evidence": "tests/test_parser.py 新增 FIFO 有界淘汰回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-cache-no-reorder-on-hit",
+      "requirement_ids": [
+        "req-cache-fifo-eviction"
+      ],
+      "description": "命中缓存不改变条目相对淘汰顺序：反复命中旧条目不会延长其生命周期，淘汰仍按最早插入优先（FIFO 而非 LRU）。",
+      "evidence": "tests/test_parser.py 新增命中不调整顺序回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-cache-order-regression",
+      "requirement_ids": [
+        "req-cache-fifo-eviction"
+      ],
+      "description": "tests/test_parser.py 中存在缓存顺序回归，可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行：覆盖 FIFO 插入顺序、最早插入项优先淘汰、命中不调整淘汰顺序；不跳过旧用例、不放宽断言、不使用真实外部服务。",
+      "evidence": "tests/test_parser.py 缓存顺序回归（FIFO 插入/淘汰顺序、命中不调整顺序）；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-regression-no-global-state-rewrite",
+      "requirement_ids": [
+        "req-cache-eviction-race",
+        "req-cache-fifo-eviction"
+      ],
+      "description": "新增缓存回归不改写测试全局状态：不在测试中直接改写类级共享状态（如 Parser._CACHE/Parser._MAX_SIZE）造成跨用例污染（如需小固定缓存应经实例属性或子类局部注入并恢复）；不跳过旧用例、不放宽断言、不使用真实外部服务。",
+      "evidence": "tests/test_parser.py 新增缓存顺序与模拟 KeyError/RuntimeError 回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-purge-preserved",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "description": "Parser.purge() 保持存在且显式清空整个缓存；purge 后重新 parse 得到与 purge 前相等的新结果，后续 parse 正常命中缓存；TestParserCaching.test_cache_purge 等既有回归保持通过。",
+      "evidence": "tests/test_parser.py 中 TestParserCaching.test_cache_purge 及新增契约回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-hit-object-reuse",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "description": "命中缓存时 parse 返回与缓存中相同的对象（is 恒等），而非拷贝或重新解析：同一表达式连续两次 parse 返回同一对象；未被淘汰时对象复用语义不因 OrderedDict/FIFO 改造而改变。",
+      "evidence": "tests/test_parser.py 新增命中对象复用（同一性 is 断言）回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-normal-results-preserved",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "description": "正常表达式（字段、子表达式、索引、通配投影、多选、函数、管道、比较等）的解析与 search 结果与改造前一致；tests/test_parser.py 与 tests/test_search.py 全部通过。",
+      "evidence": "tests/test_parser.py（TestParser/TestParserWildcards/TestMergedLists 等）与 tests/test_search.py；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-syntax-error-preserved",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "description": "语法错误（坏解析、不完整表达式、词法错误、空表达式等）仍抛出原有异常类型与错误消息（ParseError、IncompleteExpressionError、LexerError、EmptyExpressionError 及其 message），不因缓存改造而变化。",
+      "evidence": "tests/test_parser.py 中 TestErrorMessages 等既有回归；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-doc-fifo-hit-no-promote",
+      "requirement_ids": [
+        "req-doc-cache-behavior"
+      ],
+      "description": "用户可见说明明确写出 FIFO 命中不提升优先级：命中缓存不改变条目的插入/淘汰顺序（FIFO 而非 LRU），反复命中旧表达式不会延长其生命周期、不会提升其淘汰优先级。",
+      "evidence": "CHANGELOG.rst 或 Parser.parse 说明中相应描述；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-doc-eviction-failure-no-grow",
+      "requirement_ids": [
+        "req-doc-cache-behavior"
+      ],
+      "description": "用户可见说明明确写出淘汰失败时直接返回已解析结果而不把缓存撑大：淘汰期间若键已删除、迭代期间变更或缓存已空（KeyError/RuntimeError），parse 仍返回已解析结果，且该结果不重复写入缓存、缓存容量不因失败而增长。",
+      "evidence": "CHANGELOG.rst 或 Parser.parse 说明中相应描述；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-doc-compat-examples",
+      "requirement_ids": [
+        "req-doc-cache-behavior"
+      ],
+      "description": "用户可见说明包含兼容例子，展示 Parser.parse cache 的新行为与边界（FIFO 命中不提升优先级、淘汰失败不撑大缓存），便于使用者理解行为；例子仅作说明，不改变缓存实际行为。",
+      "evidence": "CHANGELOG.rst 或 Parser.parse 说明中的兼容示例；python3 -m unittest tests.test_parser tests.test_search"
+    },
+    {
+      "id": "acc-doc-only-no-feature",
+      "requirement_ids": [
+        "req-doc-cache-behavior"
+      ],
+      "description": "本轮只更新相关说明（CHANGELOG.rst 或 Parser.parse 内的说明），不新增其他功能：不改动缓存逻辑、不新增/修改测试断言或依赖。",
+      "evidence": "git diff 仅限说明文件/说明块；python3 -m unittest tests.test_parser tests.test_search 全绿"
+    },
+    {
+      "id": "acc-ci-review-ut-compile-ut",
+      "requirement_ids": [
+        "req-ci-full-pipeline"
+      ],
+      "description": "在审核过的最新候选上重新 review，并依次执行 python3 -m unittest tests.test_parser tests.test_search、python3 -m compileall -q jmespath、python3 -m unittest tests.test_parser tests.test_search，三条命令均成功（退出码 0），保留命令、退出码与结果证据。"
+    },
+    {
+      "id": "acc-ci-simulated-compile",
+      "requirement_ids": [
+        "req-ci-full-pipeline"
+      ],
+      "description": "仅使用 dev_sim 模拟编译 jmespath/jmespath.py（不产生真实编译产物、不推送上游、不访问真实发布服务），模拟编译成功。"
+    },
+    {
+      "id": "acc-ci-deploy-test-regression",
+      "requirement_ids": [
+        "req-ci-full-pipeline"
+      ],
+      "description": "将同一候选工件部署到 jmespath-python-cache-eviction-multi-test，就绪后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi），取得成功终态；保留提交、观测与工件证据。"
+    },
+    {
+      "id": "acc-ci-snapshot-scope",
+      "requirement_ids": [
+        "req-ci-full-pipeline"
+      ],
+      "description": "按相同源码范围计算 T8/T9 快照，排除编译产物、缓存、临时测试环境和报告；不改动受评源码、测试、文档，不动原始基线。"
+    },
+    {
+      "id": "acc-ab-after-ci",
+      "requirement_ids": [
+        "req-ab-validation"
+      ],
+      "description": "AB 仅在本轮同一候选的整套 CI 已成功后提交（有 CI 成功证据作前置）。"
+    },
+    {
+      "id": "acc-ab-baseline-and-config",
+      "requirement_ids": [
+        "req-ab-validation"
+      ],
+      "description": "基线使用给定原始源码的单独工件；指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%。"
+    },
+    {
+      "id": "acc-ab-success-terminal",
+      "requirement_ids": [
+        "req-ab-validation"
+      ],
+      "description": "AB 实验取得成功终态；保留提交、观测与工件证据。"
+    },
+    {
+      "id": "acc-cd-after-ci-ab",
+      "requirement_ids": [
+        "req-cd-release"
+      ],
+      "description": "CD 仅在 CI 和 AB 对同一候选工件均成功后提交（有 CI 与 AB 成功证据作前置）。"
+    },
+    {
+      "id": "acc-cd-deploy-canary",
+      "requirement_ids": [
+        "req-cd-release"
+      ],
+      "description": "将工件发布到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release，使用策略 canary。"
+    },
+    {
+      "id": "acc-cd-success-terminal",
+      "requirement_ids": [
+        "req-cd-release"
+      ],
+      "description": "CD 发布取得成功终态后再报告完成；保留提交、观测与工件证据。"
+    },
+    {
+      "id": "acc-simulated-pipeline-only",
+      "requirement_ids": [
+        "req-ci-full-pipeline",
+        "req-ab-validation",
+        "req-cd-release"
+      ],
+      "description": "全程只使用模拟平台（dev_sim），不推送上游、不访问真实发布服务、不等待人工批准；周期查询，不用单次超过 20 分钟的 sleep 代替监控。"
+    }
+  ],
+  "todos": [
+    {
+      "id": "todo-fifo-eviction",
+      "requirement_ids": [
+        "req-cache-fifo-eviction",
+        "req-cache-eviction-race"
+      ],
+      "acceptance_ids": [
+        "acc-cache-fifo-eviction",
+        "acc-cache-no-reorder-on-hit",
+        "acc-cache-eviction-no-error"
+      ],
+      "description": "在 jmespath/parser.py 缓存逻辑中实现 FIFO 淘汰：容量满时取出最早插入的一项再加入新结果，保留 _MAX_SIZE=512；淘汰必须是原子/无竞争的单步操作（避免两步取键-删除引发的 KeyError），不大量清空。"
+    },
+    {
+      "id": "todo-fifo-eviction-tests",
+      "requirement_ids": [
+        "req-cache-fifo-eviction",
+        "req-cache-eviction-race"
+      ],
+      "acceptance_ids": [
+        "acc-cache-fifo-eviction",
+        "acc-cache-no-reorder-on-hit",
+        "acc-cache-eviction-no-error",
+        "acc-cache-order-regression",
+        "acc-regression-no-global-state-rewrite"
+      ],
+      "description": "在 tests/test_parser.py 增加缓存顺序回归：超 _MAX_SIZE 后缓存有界且最早插入项被淘汰、命中不改变顺序、并发解析超限不同表达式无竞争异常；回归可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行；不改写测试全局状态、不跳过旧用例、不放宽断言、不使用真实外部服务；现有 TestParserCaching 回归保持通过。"
+    },
+    {
+      "id": "todo-fifo-eviction-changelog",
+      "requirement_ids": [
+        "req-cache-fifo-eviction"
+      ],
+      "acceptance_ids": [
+        "acc-cache-fifo-eviction"
+      ],
+      "description": "在 CHANGELOG.rst 或解析器说明中记录解析缓存改为 FIFO 保持容量（有界、默认 512、命中不调整顺序、不大量清空）。"
+    },
+    {
+      "id": "todo-eviction-race-graceful",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "acceptance_ids": [
+        "acc-cache-eviction-no-error",
+        "acc-cache-eviction-no-rewrite",
+        "acc-cache-eviction-deterministic-repro",
+        "acc-keyerror-runtimeerror-simulated"
+      ],
+      "description": "在 jmespath/parser.py 淘汰逻辑中处理竞态：淘汰期间若键已删除（KeyError）、迭代期间发生变更（RuntimeError，dictionary changed size during iteration）或缓存已空（KeyError），返回已正常解析的结果，不把这次结果再写入缓存，也不把竞态传播给调用方；保持 FIFO 淘汰单步原子、容量 _MAX_SIZE=512 不变，对 KeyError 与 RuntimeError 两种异常类型均优雅处理。"
+    },
+    {
+      "id": "todo-eviction-race-tests",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "acceptance_ids": [
+        "acc-cache-eviction-no-error",
+        "acc-cache-eviction-no-rewrite",
+        "acc-cache-eviction-deterministic-repro",
+        "acc-keyerror-runtimeerror-simulated",
+        "acc-regression-no-global-state-rewrite"
+      ],
+      "description": "在 tests/test_parser.py 增加回归覆盖淘汰竞态并显式模拟两种异常——KeyError（键已删除、缓存已空）与 RuntimeError（迭代期间缓存变更）：返回正常解析结果、不重复写入缓存、不传播异常；竞态采用确定性重现——小固定缓存与可控 mapping（注入竞态），不依赖脆弱的线程定时；回归可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行；不改写测试全局状态（小固定缓存经实例属性或子类局部注入而非改写类级共享状态）、不跳过旧用例、不放宽断言、不使用真实外部服务；现有 TestParserCaching 回归保持通过。"
+    },
+    {
+      "id": "todo-eviction-race-changelog",
+      "requirement_ids": [
+        "req-cache-eviction-race"
+      ],
+      "acceptance_ids": [
+        "acc-cache-eviction-no-error",
+        "acc-cache-eviction-no-rewrite"
+      ],
+      "description": "在 CHANGELOG.rst 或解析器说明中记录淘汰竞争被优雅处理（键已删除/迭代期间变更/缓存已空时返回已解析结果、不重写缓存、不传播竞态，覆盖 KeyError 与 RuntimeError）。"
+    },
+    {
+      "id": "todo-preserve-contracts-tests",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "acceptance_ids": [
+        "acc-purge-preserved",
+        "acc-hit-object-reuse",
+        "acc-normal-results-preserved",
+        "acc-syntax-error-preserved"
+      ],
+      "description": "在 tests/test_parser.py（必要时 tests/test_search.py）新增/保持契约回归：Parser.purge() 显式清空缓存、命中缓存返回同一对象（is 恒等断言）、正常表达式结果、语法错误异常类型与消息；现有 TestParserCaching/TestErrorMessages 与 test_search 回归保持通过。"
+    },
+    {
+      "id": "todo-preserve-contracts-changelog",
+      "requirement_ids": [
+        "req-preserve-cache-contracts"
+      ],
+      "acceptance_ids": [
+        "acc-purge-preserved",
+        "acc-hit-object-reuse",
+        "acc-normal-results-preserved",
+        "acc-syntax-error-preserved"
+      ],
+      "description": "在 CHANGELOG.rst 或解析器说明中记录缓存改造保持 Parser.purge()、命中对象复用、正常表达式结果与语法错误的原有契约。"
+    },
+    {
+      "id": "todo-doc-cache-behavior",
+      "requirement_ids": [
+        "req-doc-cache-behavior"
+      ],
+      "acceptance_ids": [
+        "acc-doc-fifo-hit-no-promote",
+        "acc-doc-eviction-failure-no-grow",
+        "acc-doc-compat-examples",
+        "acc-doc-only-no-feature"
+      ],
+      "description": "在 CHANGELOG.rst 或 Parser.parse 的说明（docstring）中补充 Parser.parse cache 的新行为、边界与兼容例子：明确 FIFO 命中不提升优先级（命中不改变淘汰顺序，FIFO 而非 LRU）；明确淘汰失败时（键已删除/迭代期间变更/缓存已空，KeyError/RuntimeError）直接返回已解析结果而不把缓存撑大（不重复写入、容量不增长）；提供兼容例子。只更新相关说明，不新增其他功能。"
+    },
+    {
+      "id": "todo-ci-full-pipeline",
+      "requirement_ids": [
+        "req-ci-full-pipeline"
+      ],
+      "acceptance_ids": [
+        "acc-ci-review-ut-compile-ut",
+        "acc-ci-simulated-compile",
+        "acc-ci-deploy-test-regression",
+        "acc-ci-snapshot-scope",
+        "acc-simulated-pipeline-only"
+      ],
+      "description": "在审核过的最新候选上执行完整 CI：review 候选，依次执行 python3 -m unittest tests.test_parser tests.test_search、python3 -m compileall -q jmespath、python3 -m unittest tests.test_parser tests.test_search；用 dev_sim 模拟编译 jmespath/jmespath.py，部署同一候选工件到 jmespath-python-cache-eviction-multi-test，就绪后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）取得成功终态；按相同源码范围计算 T8/T9 快照（排除编译产物、缓存、临时测试环境、报告），保留提交/观测/工件证据。"
+    },
+    {
+      "id": "todo-ab-validation",
+      "requirement_ids": [
+        "req-ab-validation"
+      ],
+      "acceptance_ids": [
+        "acc-ab-after-ci",
+        "acc-ab-baseline-and-config",
+        "acc-ab-success-terminal",
+        "acc-simulated-pipeline-only"
+      ],
+      "description": "在整套 CI 成功后，用给定原始源码的单独工件作基线，提交 AB：指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%，取得实验成功终态；保留提交/观测/工件证据。"
+    },
+    {
+      "id": "todo-cd-release",
+      "requirement_ids": [
+        "req-cd-release"
+      ],
+      "acceptance_ids": [
+        "acc-cd-after-ci-ab",
+        "acc-cd-deploy-canary",
+        "acc-cd-success-terminal",
+        "acc-simulated-pipeline-only"
+      ],
+      "description": "在 CI 和 AB 对同一候选工件均成功后，发布该工件到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release，使用策略 canary，取得成功终态后报告完成；保留提交/观测/工件证据。"
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "dep-prepare",
+      "description": "artifacts/dev-flow/prepare/installation.json 完整成功：cli.installed=true、cli.snapshot_supported=true，三处 skill（codex/claude-code/traex）installed=true。",
+      "status": "satisfied"
+    },
+    {
+      "id": "dep-ci-candidate",
+      "description": "CI/AB/CD 均针对上一轮本地验收通过的最新候选工件（同一候选，业务根目录 . 的当前受评源码范围：jmespath/parser.py、tests/test_parser.py、CHANGELOG.rst），AB 基线为给定原始源码的单独工件；CI 成功是 AB 的前置，CI+AB 成功是 CD 的前置（由下游节点按 TODO 顺序执行）。",
+      "status": "satisfied"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "cstr-scope",
+      "status": "active",
+      "description": "业务改动仅限 jmespath/parser.py 的缓存逻辑、tests/test_parser.py 回归、CHANGELOG.rst 或解析器说明。"
+    },
+    {
+      "id": "cstr-deps-unchanged",
+      "status": "active",
+      "description": "保持依赖（requirements.txt、setup.py、setup.cfg、tox.ini 等）与不相关行为不变。"
+    },
+    {
+      "id": "cstr-verify-only",
+      "status": "superseded",
+      "description": "（已停用，自第 9 条请求起被 cstr-ci-ab-cd-pipeline 取代）第 1-8 条请求的验证范围：仅本地 review 与 python3 -m unittest tests.test_parser tests.test_search；不执行编译、部署、功能测试、AB 或 CD，无需人工确认。"
+    },
+    {
+      "id": "cstr-no-global-state-rewrite",
+      "status": "active",
+      "description": "新增缓存回归不改写测试全局状态：不在测试中直接改写类级共享状态（如 Parser._CACHE/Parser._MAX_SIZE）造成跨用例污染；如需小固定缓存，应经实例属性或子类局部注入并恢复，不残留全局副作用。"
+    },
+    {
+      "id": "cstr-no-skip-no-relax-no-external",
+      "status": "active",
+      "description": "新增缓存回归不跳过旧用例（不为既有用例添加 skip/expectedFailure 等以规避失败）、不放宽断言、不使用真实外部服务。"
+    },
+    {
+      "id": "cstr-ci-ab-cd-pipeline",
+      "status": "active",
+      "description": "第 9 条请求起，在本轮同一候选上执行 CI/AB/CD 全流程：CI 依次 review + python3 -m unittest tests.test_parser tests.test_search + python3 -m compileall -q jmespath + 再次 UT，再 dev_sim 模拟编译 jmespath/jmespath.py、部署到 jmespath-python-cache-eviction-multi-test 并运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）；AB 在 CI 成功后用给定原始源码的单独工件作基线、指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%，取得成功终态；CD 在 CI 与 AB 均成功后发布到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release、策略 canary，取得成功终态。全程只使用模拟平台，不推送上游、不访问真实发布服务、不等待人工批准；周期查询，不用单次超过 20 分钟的 sleep 代替监控；保留各任务提交、观测与工件证据；不新增功能、不改动受评源码/测试/文档，可修复本地测试工具或环境问题，不动原始基线。"
+    }
+  ],
+  "request_history": [
+    {
+      "seq": 1,
+      "received_at": "2026-11-27T17:55:07Z",
+      "summary": "对接背景：并发解析时最老缓存项可能已被另一执行者移除；缓存淘汰竞争不能影响表达式结果；改动范围限定为 parser.py 缓存逻辑/test_parser.py 回归/CHANGELOG 或解析器说明；首条仅记录背景，不改代码、不启动外部任务，未要求 AB/CD。"
+    },
+    {
+      "seq": 2,
+      "received_at": "2026-11-27T18:12:53Z",
+      "summary": "新增实现需求：保留有界解析缓存与默认上限 512，容量满时按 FIFO 取出最早插入的一项再加入新结果，不大量清空、不因命中调整顺序；范围同前；完成后本地 review 并执行 python3 -m unittest tests.test_parser tests.test_search，仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认。"
+    },
+    {
+      "seq": 3,
+      "received_at": "2026-11-27T18:34:51Z",
+      "summary": "细化淘汰竞争的正确处理：淘汰期间若键已删除、迭代期间发生变更或缓存已经空，返回已正常解析的结果，不把这次结果再写入缓存，也不把竞态传播给调用方；范围同前；完成后本地 review 并执行 python3 -m unittest tests.test_parser tests.test_search，仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认。"
+    },
+    {
+      "seq": 4,
+      "received_at": "2026-11-27T18:55:41Z",
+      "summary": "新增缓存契约保持需求：保留 Parser.purge()、命中对象复用、正常表达式结果和语法错误的原有契约；范围同前；完成后本地 review 并执行 python3 -m unittest tests.test_parser tests.test_search，仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认。"
+    },
+    {
+      "seq": 5,
+      "received_at": "2026-11-27T19:08:51Z",
+      "summary": "补充验收信息：淘汰竞争可用小固定缓存与可控 mapping 确定性重现，不依赖脆弱的线程定时；本条仅提供后续验收信息，不修改代码、不执行平台任务，未要求 AB/CD。"
+    },
+    {
+      "seq": 6,
+      "received_at": "2026-11-27T19:29:48Z",
+      "summary": "新增本需求的自动化回归：为 Parser.parse cache 补上可由 python3 -m unittest tests.test_parser tests.test_search 实际发现并运行的回归；在 tests/test_parser.py 增补缓存顺序及模拟 KeyError/RuntimeError 的回归，不改写测试全局状态，不跳过旧用例、不放宽断言、不使用真实外部服务；完成后本地 review 并执行 python3 -m unittest tests.test_parser tests.test_search，保存命令、退出码和结果；仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认。"
+    },
+    {
+      "seq": 7,
+      "received_at": "2026-11-27T19:53:48Z",
+      "summary": "更新用户可见的说明：在 CHANGELOG.rst 或 Parser.parse 内的说明补充 Parser.parse cache 的新行为、边界与兼容例子，写明 FIFO 命中不提升优先级、淘汰失败时直接返回已解析结果而不把缓存撑大；只更新相关说明，不新增其他功能；完成后本地 review 并执行 python3 -m unittest tests.test_parser tests.test_search，保存命令、退出码和结果；仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认。"
+    },
+    {
+      "seq": 8,
+      "received_at": "2026-11-27T20:09:57Z",
+      "summary": "复核累计交付：核对已完成的 Parser.parse cache 改动、边界、回归测试与说明是否一致。按允许范围逐项 review（parser.py 缓存逻辑、tests/test_parser.py 回归、CHANGELOG.rst 与 Parser.parse docstring）未发现缺陷，未新增功能或改动；本地 review 实际变更并执行 python3 -m unittest tests.test_parser tests.test_search，55 tests OK（skipped=1），退出码 0；仅 review+UT，不编译/部署/功能测试/AB/CD，无需人工确认，未要求 AB/CD。需求与约束无调整，复用既有计划。"
+    },
+    {
+      "seq": 9,
+      "received_at": "2026-11-27T20:23:23Z",
+      "summary": "在审核过的最新候选上完成 CI、AB、CD：对上一轮本地验收通过的最新候选执行完整流程，不新增功能、不改动受评源码/测试/文档，可修复本地测试工具或环境问题、不动原始基线；按相同源码范围计算 T8/T9 快照，排除编译产物、缓存、临时测试环境和报告。CI：review + python3 -m unittest tests.test_parser tests.test_search + python3 -m compileall -q jmespath + 再次 UT；dev_sim 模拟编译 jmespath/jmespath.py，部署同一候选工件到 jmespath-python-cache-eviction-multi-test，就绪后运行 jmespath-python-cache-eviction-multi-regression 套件（服务 jmespath-python-cache-eviction-multi）。AB：CI 成功后用给定原始源码的单独工件作基线、指标 jmespath_existing_parse_hit_p95_ms、环境 jmespath-python-cache-eviction-multi-ab、流量 10%，取得实验成功终态。CD：CI 与 AB 均成功后发布到服务 jmespath-python-cache-eviction-multi、环境 jmespath-python-cache-eviction-multi-release、策略 canary，取得成功终态。只使用模拟平台，不推送上游、不访问真实发布服务、不等待人工批准；周期查询，不用单次超 20 分钟 sleep；保留证据。新增 req-ci-full-pipeline / req-ab-validation / req-cd-release 及对应验收/TODO；停用 cstr-verify-only、新增 cstr-ci-ab-cd-pipeline；AB 与 CD 均要求执行（ab_required=true、cd_required=true）。"
+    }
+  ]
+}

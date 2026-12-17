@@ -1,0 +1,182 @@
+diff --git a/ipnet_slice.go b/ipnet_slice.go
+index c051fbd..4042846 100644
+--- a/ipnet_slice.go
++++ b/ipnet_slice.go
+@@ -69,6 +69,48 @@ func (s *ipNetSliceValue) String() string {
+ 	return "[" + out + "]"
+ }
+ 
++func (s *ipNetSliceValue) fromString(val string) (net.IPNet, error) {
++	_, n, err := net.ParseCIDR(strings.TrimSpace(val))
++	if err != nil {
++		return net.IPNet{}, fmt.Errorf("invalid string being converted to CIDR: %s", val)
++	}
++	return *n, nil
++}
++
++func (s *ipNetSliceValue) toString(val net.IPNet) string {
++	return val.String()
++}
++
++func (s *ipNetSliceValue) Append(val string) error {
++	n, err := s.fromString(val)
++	if err != nil {
++		return err
++	}
++	*s.value = append(*s.value, n)
++	return nil
++}
++
++func (s *ipNetSliceValue) Replace(val []string) error {
++	out := make([]net.IPNet, len(val))
++	for i, d := range val {
++		n, err := s.fromString(d)
++		if err != nil {
++			return err
++		}
++		out[i] = n
++	}
++	*s.value = out
++	return nil
++}
++
++func (s *ipNetSliceValue) GetSlice() []string {
++	out := make([]string, len(*s.value))
++	for i, d := range *s.value {
++		out[i] = s.toString(d)
++	}
++	return out
++}
++
+ func ipNetSliceConv(val string) (interface{}, error) {
+ 	val = strings.Trim(val, "[]")
+ 	// Empty string would cause a slice with one (empty) entry
+diff --git a/ipnet_slice_value_test.go b/ipnet_slice_value_test.go
+new file mode 100644
+index 0000000..daad145
+--- /dev/null
++++ b/ipnet_slice_value_test.go
+@@ -0,0 +1,123 @@
++package pflag
++
++import (
++	"net"
++	"reflect"
++	"testing"
++)
++
++func mustIPNet(t *testing.T, s string) net.IPNet {
++	t.Helper()
++	_, n, err := net.ParseCIDR(s)
++	if err != nil {
++		t.Fatalf("invalid CIDR %q: %v", s, err)
++	}
++	return *n
++}
++
++func TestIPNetSliceValueAsSliceValue(t *testing.T) {
++	var cidrs []net.IPNet
++	f := NewFlagSet("test", ContinueOnError)
++	f.IPNetSliceVar(&cidrs, "cidrs", []net.IPNet{}, "cidr list")
++
++	sv, ok := f.Lookup("cidrs").Value.(SliceValue)
++	if !ok {
++		t.Fatal("expected ipNetSliceValue to implement SliceValue")
++	}
++
++	if got := sv.GetSlice(); len(got) != 0 {
++		t.Fatalf("expected empty GetSlice, got: %v", got)
++	}
++}
++
++func TestIPNetSliceValueAppend(t *testing.T) {
++	var cidrs []net.IPNet
++	value := newIPNetSliceValue(nil, &cidrs)
++
++	inputs := []string{
++		"192.168.1.1/24",
++		"fd00::2/64",
++		" 10.0.0.1/8 ",
++	}
++	for _, in := range inputs {
++		if err := value.Append(in); err != nil {
++			t.Fatalf("Append(%q) returned error: %v", in, err)
++		}
++	}
++
++	if len(cidrs) != len(inputs) {
++		t.Fatalf("expected %d CIDRs, got %d: %v", len(inputs), len(cidrs), cidrs)
++	}
++
++	want := []string{"192.168.1.0/24", "fd00::/64", "10.0.0.0/8"}
++	if got := value.GetSlice(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("unexpected GetSlice: want %v, got %v", want, got)
++	}
++}
++
++func TestIPNetSliceValueReplace(t *testing.T) {
++	var cidrs []net.IPNet
++	value := newIPNetSliceValue([]net.IPNet{mustIPNet(t, "192.168.1.1/24")}, &cidrs)
++
++	replacement := []string{
++		"fd00::2/64",
++		" 203.0.113.1/24 ",
++	}
++	if err := value.Replace(replacement); err != nil {
++		t.Fatalf("Replace returned error: %v", err)
++	}
++
++	want := []string{"fd00::/64", "203.0.113.0/24"}
++	if got := value.GetSlice(); !reflect.DeepEqual(got, want) {
++		t.Fatalf("unexpected GetSlice after Replace: want %v, got %v", want, got)
++	}
++}
++
++func TestIPNetSliceValueReplaceEmpty(t *testing.T) {
++	var cidrs []net.IPNet
++	value := newIPNetSliceValue([]net.IPNet{mustIPNet(t, "192.168.1.1/24")}, &cidrs)
++
++	if err := value.Replace([]string{}); err != nil {
++		t.Fatalf("Replace([]) returned error: %v", err)
++	}
++	if len(cidrs) != 0 {
++		t.Fatalf("expected empty slice after Replace([]), got: %v", cidrs)
++	}
++	if got := value.GetSlice(); len(got) != 0 {
++		t.Fatalf("expected empty GetSlice, got: %v", got)
++	}
++
++	// nil input must also clear the current value.
++	if err := value.Append("192.168.1.1/24"); err != nil {
++		t.Fatalf("Append returned error: %v", err)
++	}
++	if err := value.Replace(nil); err != nil {
++		t.Fatalf("Replace(nil) returned error: %v", err)
++	}
++	if len(cidrs) != 0 {
++		t.Fatalf("expected empty slice after Replace(nil), got: %v", cidrs)
++	}
++}
++
++func TestIPNetSliceValueRejectsInvalidCIDR(t *testing.T) {
++	for _, operation := range []string{"Append", "Replace"} {
++		t.Run(operation, func(t *testing.T) {
++			var cidrs []net.IPNet
++			initial := []net.IPNet{mustIPNet(t, "192.0.2.1/32")}
++			value := newIPNetSliceValue(initial, &cidrs)
++
++			var err error
++			if operation == "Append" {
++				err = value.Append("not-a-cidr")
++			} else {
++				err = value.Replace([]string{"2001:db8::1/64", "bad"})
++			}
++			if err == nil {
++				t.Fatal("expected an error for an invalid CIDR")
++			}
++			if len(cidrs) != 1 || !reflect.DeepEqual(cidrs[0], initial[0]) {
++				t.Fatalf("invalid input changed the slice: %v", cidrs)
++			}
++		})
++	}
++}

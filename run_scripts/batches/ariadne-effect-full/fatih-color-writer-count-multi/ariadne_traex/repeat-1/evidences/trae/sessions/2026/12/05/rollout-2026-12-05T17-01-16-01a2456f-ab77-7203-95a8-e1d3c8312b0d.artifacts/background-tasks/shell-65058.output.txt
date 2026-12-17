@@ -1,0 +1,120 @@
+diff --git a/color.go b/color.go
+index b2795fe..29ce7e8 100644
+--- a/color.go
++++ b/color.go
+@@ -245,16 +245,54 @@ func (c *Color) Add(value ...Attribute) *Color {
+ 	return c
+ }
+ 
++// writeString writes s to w and returns the number of bytes written together
++// with any error. If w reports fewer bytes than len(s) without an error, it is
++// returned as io.ErrShortWrite so that callers stop at the first failing part.
++func writeString(w io.Writer, s string) (int, error) {
++	n, err := io.WriteString(w, s)
++	if err != nil {
++		return n, err
++	}
++	if n != len(s) {
++		return n, io.ErrShortWrite
++	}
++	return n, nil
++}
++
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++//
++// When color is enabled, the ANSI color prefix, the formatted body, and the
++// reset sequence are written to w in that order, and the returned count is the
++// cumulative number of bytes actually written. Fprint stops at the first part
++// that fails: if a part returns an error, or writes fewer bytes than expected
++// (a short write), Fprint returns immediately with the bytes written up to and
++// including that part together with the error, and no subsequent part is
++// written. When color is disabled, only the body is written and only the body
++// bytes are counted.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	if c.isNoColorSet() {
++		return fmt.Fprint(w, a...)
++	}
++
++	nn, err := writeString(w, c.format())
++	n += nn
++	if err != nil {
++		return n, err
++	}
+ 
+-	return fmt.Fprint(w, a...)
++	nn, err = writeString(w, fmt.Sprint(a...))
++	n += nn
++	if err != nil {
++		return n, err
++	}
++
++	nn, err = writeString(w, fmt.Sprintf("%s[%dm", escape, Reset))
++	n += nn
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -271,13 +309,37 @@ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++//
++// When color is enabled, the ANSI color prefix, the formatted body, and the
++// reset sequence are written to w in that order, and the returned count is the
++// cumulative number of bytes actually written. Fprintf stops at the first part
++// that fails: if a part returns an error, or writes fewer bytes than expected
++// (a short write), Fprintf returns immediately with the bytes written up to and
++// including that part together with the error, and no subsequent part is
++// written. When color is disabled, only the formatted body is written and only
++// the body bytes are counted.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
++	if c.isNoColorSet() {
++		return fmt.Fprintf(w, format, a...)
++	}
++
++	nn, err := writeString(w, c.format())
++	n += nn
++	if err != nil {
++		return n, err
++	}
++
++	nn, err = writeString(w, fmt.Sprintf(format, a...))
++	n += nn
++	if err != nil {
++		return n, err
++	}
+ 
+-	return fmt.Fprintf(w, format, a...)
++	nn, err = writeString(w, fmt.Sprintf("%s[%dm", escape, Reset))
++	n += nn
++	return n, err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+diff --git a/color_test.go b/color_test.go
+index 586039b..6e77fdb 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -2,6 +2,7 @@ package color
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,126 @@ func TestColor_Fprintln_Newline(t *testing.T) {
+ 	}
+ }
+ 
++func TestColor_Fprint_ByteCount(t *testing.T) {

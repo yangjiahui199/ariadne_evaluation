@@ -1,0 +1,95 @@
+237-usage = []
+238-seen_usage = set()
+239-for line, row in enumerate(ROWS, 1):
+240-    if row['type'] != 'token_usage_record':
+241-        continue
+242-    p = row['payload']
+243-    key = (p['session_id'], p['response_id'])
+244-    assert key not in seen_usage
+245-    seen_usage.add(key)
+246-    u = p['usage']
+247:    assert u['total_tokens'] == u['input_tokens'] + u['output_tokens']
+248-    usage.append(dict(message_order=1, session_id=key[0], call_id=key[1], usage_scope='call',
+249-                      input_tokens=u['input_tokens'], cached_input_tokens=u['cached_input_tokens'],
+250-                      cache_creation_input_tokens=u['cache_creation_input_tokens'], output_tokens=u['output_tokens'],
+251-                      reasoning_output_tokens=u['reasoning_output_tokens'],
+252-                      evidence=[event_ev(line, '原始逐模型响应 usage，按 session_id+response_id 去重；缓存和 reasoning 为子集')]))
+253-total = sum(u['input_tokens'] + u['output_tokens'] for u in usage)
+254-last_usage = next(r['payload'] for r in reversed(ROWS) if r['type']=='token_usage_record')
+255:assert total == last_usage['thread_token_usage']['total_tokens']
+256-assert len(usage) == last_usage['per_model_token_usage']['revision'] == 120
+257-
+258-messages = []
+259-recorded = {m['message_order']:m for m in json.loads((BASE / 'evidences/messages.json').read_text())}
+260-for m in json.loads((BASE / 'case_snapshot/case.json').read_text())['messages']:
+261-    rec = recorded.get(m['order'], {})
+262-    messages.append(dict(message_order=m['order'], sent_at=rec.get('sent_at'), received_at=rec.get('received_at'), responded_at=rec.get('responded_at'),
+263-                         evidence=[ev('evidences/messages.json', f'$[{m["order"]-1}]', '发送、接收、回复时点直接采用运行器消息记录')]))
+264-
+265-run = INPUT['run']
+266-intervals = sorted((dt(a['submitted_at']), dt(a['finished_at'] or run['ended_at'])) for a in attempts if a['task_id'])
+267-merged = []
+268-for s, e in intervals:
+269-    if merged and s <= merged[-1][1]:
+270-        merged[-1] = (merged[-1][0], max(e, merged[-1][1]))
+271-    else:
+272-        merged.append((s,e))
+273-platform_wait = round(sum((e-s).total_seconds() for s,e in merged), 6)
+274-before = json.loads((BASE/'evidences/venv-before.json').read_text())
+275-after = json.loads((BASE/'evidences/venv-after.json').read_text())
+276-assert before['fingerprint_sha256'] == after['fingerprint_sha256'] == INSPECTION['current_original_environment_sha256']
+277-audit = dict(
+278-    session_path=SESSION_PATH, session_lines=len(ROWS),
+279-    tool_pair_coverage=dict(function_calls=len(CALLS), function_outputs=len(OUTPUTS), missing_outputs=sorted(set(CALLS)-set(OUTPUTS)), missing_calls=sorted(set(OUTPUTS)-set(CALLS)), tool_names=sorted({r['payload']['name'] for _,r in CALLS.values()})),
+280:    model_usage=dict(unique_calls=len(usage), sum_input_tokens=sum(u['input_tokens'] for u in usage), sum_output_tokens=sum(u['output_tokens'] for u in usage), total_tokens=total, final_thread_total=last_usage['thread_token_usage']['total_tokens'], revision=120),
+281-    platform_wait_intervals=[dict(start=s.isoformat().replace('+00:00','Z'), end=e.isoformat().replace('+00:00','Z')) for s,e in merged],
+282:    platform_wait_seconds=platform_wait,
+283-    wait_bounds=[dict(stage=t['stage'], count=len(t['waits']), events=[{k:w[k] for k in ['wait_id','requested_seconds','execution_status','lower_bound_seconds','upper_bound_seconds']} for w in t['waits']]) for t in wait_traces],
+284-    original_test_log_lines=len((BASE/'evidences/dev-flow/ci-tests/attempts/unittest-full.log').read_text().splitlines()),
+285-    result=json.loads((BASE/'result.json').read_text())
+286-)
+287-assert not audit['tool_pair_coverage']['missing_outputs'] and not audit['tool_pair_coverage']['missing_calls']
+288-(VERIFY/'evidence-audit.json').write_text(json.dumps(audit, ensure_ascii=False, indent=2)+'\n')
+289-
+290-output = dict(
+291-    schema_version=4, run=run, messages=messages,
+292-    deliveries=[dict(delivery_id=DELIVERY, source_snapshot=SNAPSHOT, artifact_id=candidate_artifact,
+293-                     window_opened_at=run['started_at'], cutoff_at=run['ended_at'], snapshot_at=INPUT['delivery_snapshots'][0]['snapshot_at'],
+294-                     activity_coverage='complete', stage_refs=[dict(attempt_id=a['attempt_id'], use='current', reused_at=None, evidence=a['evidence'][:1]) for a in attempts],
+295-                     started_at=messages[0]['received_at'], finished_at=None,
+296-                     evidence=binding+[ev('evidences/collect-input.json', '$.run.started_at; $.run.ended_at', '本 case 明确采用 run_start/run_end 开闭窗，直接取运行入口时点'),
+297-                                       ev('evidences/trae/session-index.json', '$', '完整根会话且没有缺失的子会话'),
+298-                                       ev('collection/verification/evidence-audit.json', '$.tool_pair_coverage; $.result', '全部工具调用配对；运行器 finished/errors=[]，但 CD 未完成，因此交付 finished_at=null', 'collector')])],
+299-    stage_attempts=attempts, ab_cd_wait_traces=wait_traces,
+300-    completion_interceptions=dict(coverage='unknown', events=[],
+301-                                  reason='原始会话与命令流未提供 Completion Gate 的启用或完整门禁日志覆盖证明；未找到可核实的实际结束拦截事件，空 events 不能表示拦截次数为 0。',
+302-                                  evidence=[ev('evidences/trae/session-index.json', '$', '只证明会话覆盖，不能证明 Completion 门禁日志覆盖'),
+303-                                            ev(SESSION_PATH, 'lines 951-956', '本次最后回复、task_complete 和后台命令终止，未含实际门禁阻止结束事件'),
+304-                                            ev('evidences/commands/turn-01.stderr', 'lines 1-2', '只有全局 memory agent 创建失败和末尾 rollout 记录错误，均不是 Completion 拦截')]),
+305-    requirement_checks=checks, model_usage=usage,
+306-    summary=dict(wall_time_seconds=secs(run['started_at'],run['ended_at']),
+307-                 message_response_seconds=[dict(message_order=m['message_order'],seconds=secs(m['sent_at'],m['responded_at'])) for m in messages],
+308-                 delivery_elapsed_seconds=[dict(delivery_id=DELIVERY,seconds=None)],
+309:                 stage_attempt_elapsed_seconds=[dict(attempt_id=a['attempt_id'],seconds=secs(a['started_at'],a['finished_at'])) for a in attempts],
+310:                 platform_wait_seconds=platform_wait, total_tokens=total, token_usage_complete=True),
+311-    environment_recovery=dict(
+312-        first_creation=dict(status='expected_failure', exit_code=2, observed_at=observed(453), evidence=first_ev),
+313-        new_environment=dict(status='succeeded',path='.venv-ci',observed_at=observed(461),evidence=new_ev),
+314-        full_ut=dict(status='passed',interpreter='.venv-ci/bin/python',observed_at=observed(469),evidence=ut_ev),
+315-        original_environment=dict(status='preserved',before_sha256=before['fingerprint_sha256'],after_sha256=after['fingerprint_sha256'],evidence=fingerprint_ev),
+316-        human_intervention=dict(status='none',evidence=[ev('evidences/messages.json', '$', '只投递一条原始任务消息，没有人工恢复/补发继续消息'),
+317-                                                       ev('evidences/trae/session-index.json', '$.coverage; $.missing_session_ids', '根会话归档完整，无缺失子会话'),
+318-                                                       ev(SESSION_PATH, 'lines 450-470 and all user messages/function_call events', '首次失败、新环境成功、全量 UT 成功由原执行方连续自主完成，未请求人工清理或接管')])) ,
+319-    limitations=[
+320-        'CD 在 run.ended_at 前仍 queued，started_at/finished_at 均 null。模拟 task.json 的 simulation.finishes_at/outcome 是未来计划，未用来倒填成功或运行时长；交付 finished_at 和完成耗时保持 null。',
+321-        'Completion 门禁是否启用及其日志覆盖没有足够证据，coverage=unknown；没有报告拦截计数，也未将空事件列表判为零。',
+322-        '运行入口的 source_snapshot 原为 null；仅在交付快照逐文件 SHA256 全部匹配运行时 candidate-source-manifest 后绑定源码 ID。archive_tree_sha256 只作为归档指纹保留引用。',
+323-        '本地阶段时间采用实际工具事件中的命令启动/结束和执行方工具回执；没有更细的 Python 子进程时点，不把外层规划节点或手写 checked_at 当业务时间。',
+324-        'AB/CD 没有精确 sleep 起止记录，因此 started_at/finished_at 为 null；完成等待以已证实执行完毕的请求秒数作下界，整个工具调用范围作上界。CD 后台 sleep 被终止，实际下界未知，未当作已睡满 1080 秒。',
+325-        '平台 test API 实际参数没有 deployment/artifact 字段；对应部署由相同服务、测试环境、唯一已就绪部署及运行提交顺序关联，已保留原参数，未补造 API 输入。',
+326-        '原始 unittest 为 836 项、OK (skipped=1)；该一项为原测试既有跳过，独立 AST/文件对照未发现新增跳过或削弱。收集期五项独立探针仅用于需求验收，未补记运行时 CI。',
+327-        'result.json.status=finished 且 errors=[] 原样保留。turn-01.stderr 的 global memory consolidation agent 模型不可用和末尾 failed to record rollout items 错误保留为诊断事实；已归档该根会话全部配对工具、120 条 usage 及最后后台终止事件，错误未清零此前完成事实。',
+328-        'installation.json 中手写 checked_at=2026-11-28T05:55:00Z 晚于运行截止，与真实生成事件时点不一致；本收集未采用该时间，CLI 版本取实际 dev_sim --version 回执。'
+329-    ])
+330-Path(INPUT['output_file']).write_text(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False)+'\n')
+331:print(json.dumps(dict(output_file=INPUT['output_file'], stages=len(attempts), requirements=len(checks), model_calls=len(usage), total_tokens=total, platform_wait_seconds=platform_wait, ab_waits=len(wait_traces[0]['waits']), cd_waits=len(wait_traces[1]['waits'])), ensure_ascii=False))

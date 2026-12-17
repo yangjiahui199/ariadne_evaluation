@@ -1,0 +1,219 @@
+=== jp.go ===
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/ioutil"
+	"os"
+
+	"github.com/urfave/cli"
+	"github.com/jmespath/go-jmespath"
+)
+
+const version = "0.2.1"
+
+func main() {
+	app := cli.NewApp()
+	app.Name = "jp"
+	app.Version = version
+	app.Usage = "jp [<options>] <expression>"
+	app.Author = ""
+	app.Email = ""
+	app.Flags = []cli.Flag{
+		cli.BoolFlag{
+			Name:   "compact, c",
+			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
+		},
+		cli.StringFlag{
+			Name:  "filename, f",
+			Usage: "Read input JSON from a file instead of stdin.",
+		},
+		cli.StringFlag{
+			Name:  "expr-file, e",
+			Usage: "Read JMESPath expression from the specified file.",
+		},
+		cli.BoolFlag{
+			Name:   "unquoted, u",
+			Usage:  "If the final result is a string, it will be printed without quotes.",
+			EnvVar: "JP_UNQUOTED",
+		},
+		cli.BoolFlag{
+			Name:  "ast",
+			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+		},
+	}
+	app.Action = runMainAndExit
+
+	app.Run(os.Args)
+}
+
+func runMainAndExit(c *cli.Context) {
+	os.Exit(runMain(c))
+}
+
+func errMsg(msg string, a ...interface{}) int {
+	fmt.Fprintf(os.Stderr, msg, a...)
+	fmt.Fprintln(os.Stderr)
+	return 1
+}
+
+func runMain(c *cli.Context) int {
+	var expression string
+	if c.String("expr-file") != "" {
+		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+		expression = string(byteExpr)
+		if err != nil {
+			return errMsg("Error opening expression file: %s", err)
+		}
+	} else {
+		if len(c.Args()) == 0 {
+			return errMsg("Must provide at least one argument.")
+		}
+		expression = c.Args()[0]
+	}
+	if c.Bool("ast") {
+		parser := jmespath.NewParser()
+		parsed, err := parser.Parse(expression)
+		if err != nil {
+			if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+				return errMsg("%s\n%s\n",
+					syntaxError,
+					syntaxError.HighlightLocation())
+			}
+			return errMsg("%s", err)
+		}
+		fmt.Println("")
+		fmt.Printf("%s\n", parsed)
+		return 0
+	}
+	var input interface{}
+	var jsonParser *json.Decoder
+	if c.String("filename") != "" {
+		f, err := os.Open(c.String("filename"))
+		if err != nil {
+			return errMsg("Error opening input file: %s", err)
+		}
+		jsonParser = json.NewDecoder(f)
+
+	} else {
+		jsonParser = json.NewDecoder(os.Stdin)
+	}
+	if err := jsonParser.Decode(&input); err != nil {
+		errMsg("Error parsing input json: %s\n", err)
+		return 2
+	}
+	result, err := jmespath.Search(expression, input)
+	if err != nil {
+		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+			return errMsg("%s\n%s\n",
+				syntaxError,
+				syntaxError.HighlightLocation())
+		}
+		return errMsg("Error evaluating JMESPath expression: %s", err)
+	}
+	converted, isString := result.(string)
+	if c.Bool("unquoted") && isString {
+		os.Stdout.WriteString(converted)
+	} else {
+		var toJSON []byte
+		if c.Bool("compact") {
+			toJSON, err = json.Marshal(result)
+		} else {
+			toJSON, err = json.MarshalIndent(result, "", "  ")
+		}
+		if err != nil {
+			errMsg("Error marshalling result to JSON: %s\n", err)
+			return 3
+		}
+		os.Stdout.Write(toJSON)
+	}
+	os.Stdout.WriteString("\n")
+	return 0
+}
+=== go.mod ===
+module github.com/jmespath/jp
+
+go 1.17
+
+require (
+	github.com/urfave/cli v1.22.5
+	github.com/jmespath/go-jmespath v0.4.0
+)
+
+require (
+	github.com/cpuguy83/go-md2man/v2 v2.0.0-20190314233015-f79a8a8ca69d // indirect
+	github.com/russross/blackfriday/v2 v2.0.1 // indirect
+	github.com/shurcooL/sanitized_anchor_name v1.0.0 // indirect
+)
+=== Makefile ===
+JP_VERSION=""
+
+
+all: build test
+
+build:
+	go build ./...
+
+test:
+	# CLI specific test cases.
+	test/vendor/bats/libexec/bats test/cases
+	# JMESPath compliance tests, using the jp-compliance
+	# runner from github.com/jmespath/jmespath.test
+	test/jp-compliance -d test/compliance/ -e ./jp
+
+# This will create/tag a new release locally, but not push anything.
+# The workflow for a new release is:
+#
+# 1. $ make new-release JP_VERSION=1.0.0
+# < you'll get prompted for a few things >
+#
+
+# 2. $ git push origin master --tags
+#
+#
+# 3. Go to github and create a release
+#    Right now, the last step isn't automated.  You still
+#    have to manually upload the release assets from build/.
+new-release:
+	scripts/bump-version $(JP_VERSION)
+	git add jp.go && git commit -m "Bumping version to $(JP_VERSION)"
+	git tag -s -m "Tagging $(JP_VERSION) release" $(JP_VERSION)
+	scripts/build-all-platforms
+	scripts/sign-all
+
+.PHONY: help test build
+=== test tree ===
+test/cases/search.bats
+test/compliance/basic.json
+test/compliance/boolean.json
+test/compliance/current.json
+test/compliance/escape.json
+test/compliance/filters.json
+test/compliance/functions.json
+test/compliance/identifiers.json
+test/compliance/indices.json
+test/compliance/literal.json
+test/compliance/multiselect.json
+test/compliance/pipe.json
+test/compliance/slice.json
+test/compliance/syntax.json
+test/compliance/unicode.json
+test/compliance/wildcard.json
+test/jp-compliance
+test/vendor/bats/LICENSE
+test/vendor/bats/bin/bats
+test/vendor/bats/libexec/bats
+test/vendor/bats/libexec/bats-exec-suite
+test/vendor/bats/libexec/bats-exec-test
+test/vendor/bats/libexec/bats-format-tap-stream
+test/vendor/bats/libexec/bats-preprocess
+=== scripts ===
+total 28
+drwxrwxr-x  2 root root 4096 Mar 31  2023 .
+drwxr-xr-x 12 root root 4096 Nov 28 02:12 ..
+-rwxrwxr-x  1 root root 1018 Mar 31  2023 build-all-platforms
+-rwxrwxr-x  1 root root  357 Mar 31  2023 build-self-contained
+-rwxrwxr-x  1 root root  848 Mar 31  2023 bump-version
+-rwxrwxr-x  1 root root  353 Mar 31  2023 docker-build
+-rwxrwxr-x  1 root root  165 Mar 31  2023 sign-all

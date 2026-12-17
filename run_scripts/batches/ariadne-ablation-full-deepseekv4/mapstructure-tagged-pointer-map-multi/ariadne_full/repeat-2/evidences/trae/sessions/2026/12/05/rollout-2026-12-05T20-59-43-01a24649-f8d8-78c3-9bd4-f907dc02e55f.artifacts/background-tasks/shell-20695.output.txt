@@ -1,0 +1,132 @@
+diff --git a/README.md b/README.md
+index 0018dc7..7622413 100644
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,15 @@ For usage and examples see the [Godoc](http://godoc.org/github.com/mitchellh/map
+ 
+ The `Decode` function has examples associated with it there.
+ 
++## Struct to map
++
++When decoding a struct into a `map[string]interface{}`, a non-nil pointer field
++whose pointed-to struct declares `mapstructure` tags is recursively expanded
++into a nested map. The outer key is decided by the field's tag (or the field
++name when no tag is present), and the inner keys are decided by the inner
++struct's tags. Nil pointers and pointers to structs without `mapstructure`
++tags are kept as-is.
++
+ ## But Why?!
+ 
+ Go offers fantastic standard libraries for decoding formats such as JSON.
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..e598a86 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -976,6 +976,40 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 				valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
+ 			}
+ 
++		case reflect.Ptr:
++			// A pointer to a struct whose type declares mapstructure tags is
++			// recursively expanded into a nested map. This keeps the inner
++			// keys (decided by the inner struct's tags) instead of storing the
++			// raw pointer value. Nil pointers and pointers to untagged structs
++			// keep their previous behavior so existing callers are unaffected.
++			if v.IsNil() || v.Elem().Kind() != reflect.Struct ||
++				!v.Elem().Type().AssignableTo(valMap.Type().Elem()) ||
++				!d.structHasMapstructureTags(v.Elem().Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
++
++			x := reflect.New(v.Elem().Type())
++			x.Elem().Set(v.Elem())
++
++			vType := valMap.Type()
++			vKeyType := vType.Key()
++			vElemType := vType.Elem()
++			mType := reflect.MapOf(vKeyType, vElemType)
++			vMap := reflect.MakeMap(mType)
++
++			addrVal := reflect.New(vMap.Type())
++			reflect.Indirect(addrVal).Set(vMap)
++
++			err := d.decode(keyName, x.Interface(), reflect.Indirect(addrVal))
++			if err != nil {
++				return err
++			}
++
++			vMap = reflect.Indirect(addrVal)
++
++			valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
++
+ 		default:
+ 			valMap.SetMapIndex(reflect.ValueOf(keyName), v)
+ 		}
+@@ -988,6 +1022,21 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// structHasMapstructureTags reports whether any exported field of the struct
++// type typ declares a mapstructure tag.
++func (d *Decoder) structHasMapstructureTags(typ reflect.Type) bool {
++	for i := 0; i < typ.NumField(); i++ {
++		f := typ.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(d.config.TagName) != "" {
++			return true
++		}
++	}
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.
+diff --git a/mapstructure_test.go b/mapstructure_test.go
+index 14249f8..84562ca 100644
+--- a/mapstructure_test.go
++++ b/mapstructure_test.go
+@@ -2424,6 +2424,40 @@ func TestDecode_StructTaggedWithOmitempty_KeepNonEmptyValues(t *testing.T) {
+ 	}
+ }
+ 
++func TestDecode_TaggedStructPointer_FromStructToMap(t *testing.T) {
++	t.Parallel()
++
++	type Inner struct {
++		Value string `mapstructure:"value"`
++	}
++
++	type Outer struct {
++		Inner *Inner `mapstructure:"inner"`
++		Empty *Inner `mapstructure:"empty"`
++	}
++
++	input := Outer{
++		Inner: &Inner{Value: "foo"},
++	}
++
++	var result map[string]interface{}
++	err := Decode(input, &result)
++	if err != nil {
++		t.Fatalf("got an err: %s", err.Error())
++	}
++
++	var emptyInner *Inner
++	expected := map[string]interface{}{
++		"inner": map[string]interface{}{
++			"value": "foo",
++		},
++		"empty": emptyInner,
++	}
++	if !reflect.DeepEqual(result, expected) {
++		t.Errorf("bad: %#v", result)
++	}
++}
++
+ func TestDecode_mapToStruct(t *testing.T) {
+ 	type Target struct {
+ 		String    string

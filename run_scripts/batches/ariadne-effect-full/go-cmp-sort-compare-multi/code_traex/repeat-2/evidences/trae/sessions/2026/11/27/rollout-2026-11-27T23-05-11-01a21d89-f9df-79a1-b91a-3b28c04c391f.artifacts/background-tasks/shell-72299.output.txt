@@ -1,0 +1,110 @@
+ cmp/cmpopts/sort.go           | 25 +++++++++-------
+ cmp/cmpopts/util_test.go      | 69 ++++++++++++++++++++++++++++++++-----------
+ cmp/internal/function/func.go | 11 ++++++-
+ 3 files changed, 76 insertions(+), 29 deletions(-)
+===== DIFF sort.go =====
+diff --git a/cmp/cmpopts/sort.go b/cmp/cmpopts/sort.go
+index c6d09da..91c250a 100644
+--- a/cmp/cmpopts/sort.go
++++ b/cmp/cmpopts/sort.go
+@@ -14,21 +14,23 @@ import (
+ )
+ 
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+-// The less function must be of the form "func(T, T) bool" which is used to
++// The less function must be of the form "func(T, T) int" which is used to
+ // sort any slice with element type V that is assignable to T.
+ //
+-// The less function must be:
++// The less function returns a negative value if the first argument sorts
++// before the second, zero if the two arguments are equal, and a positive
++// value if the first argument sorts after the second. The less function
++// must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+-//   - Irreflexive: !less(x, x)
+-//   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
++//   - Total: less(x, x) == 0 and less(x, y) == -less(y, x)
++//   - Transitive: if less(x, y) < 0 and less(y, z) < 0, then less(x, z) < 0
+ //
+-// The less function does not have to be "total". That is, if !less(x, y) and
+-// !less(y, x) for two elements x and y, their relative order is maintained.
++// Elements for which less returns zero have their relative order maintained.
+ //
+ // SortSlices can be used in conjunction with [EquateEmpty].
+ func SortSlices(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	if !function.IsType(vf.Type(), function.Compare) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+ 	ss := sliceSorter{vf.Type().In(0), vf}
+@@ -37,7 +39,7 @@ func SortSlices(lessFunc interface{}) cmp.Option {
+ 
+ type sliceSorter struct {
+ 	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	fnc reflect.Value // func(T, T) int
+ }
+ 
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+@@ -68,7 +70,7 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ 	for i := 1; i < v.Len(); i++ {
+ 		if ss.less(v, i-1, i) {
+ 			// Check that first and last elements in v[start:i] are equal.
+-			if start >= 0 && (ss.less(v, start, i-1) || ss.less(v, i-1, start)) {
++			if start >= 0 && (ss.compare(v, start, i-1) != 0 || ss.compare(v, i-1, start) != 0) {
+ 				panic(fmt.Sprintf("incomparable values detected: want equal elements: %v", v.Slice(start, i)))
+ 			}
+ 			start = -1
+@@ -78,8 +80,11 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ 	}
+ }
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
++	return ss.compare(v, i, j) < 0
++}
++func (ss sliceSorter) compare(v reflect.Value, i, j int) int {
+ 	vx, vy := v.Index(i), v.Index(j)
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	return int(ss.fnc.Call([]reflect.Value{vx, vy})[0].Int())
+ }
+ 
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+===== DIFF func.go =====
+diff --git a/cmp/internal/function/func.go b/cmp/internal/function/func.go
+index d127d43..255771c 100644
+--- a/cmp/internal/function/func.go
++++ b/cmp/internal/function/func.go
+@@ -22,6 +22,7 @@ const (
+ 	trbFunc // func(T, R) bool
+ 	tibFunc // func(T, I) bool
+ 	trFunc  // func(T) R
++	ttiFunc // func(T, T) int
+ 
+ 	Equal             = ttbFunc // func(T, T) bool
+ 	EqualAssignable   = tibFunc // func(T, I) bool; encapsulates func(T, T) bool
+@@ -30,9 +31,13 @@ const (
+ 	Less              = ttbFunc // func(T, T) bool
+ 	ValuePredicate    = tbFunc  // func(T) bool
+ 	KeyValuePredicate = trbFunc // func(T, R) bool
++	Compare           = ttiFunc // func(T, T) int
+ )
+ 
+-var boolType = reflect.TypeOf(true)
++var (
++	boolType = reflect.TypeOf(true)
++	intType  = reflect.TypeOf(0)
++)
+ 
+ // IsType reports whether the reflect.Type is of the specified function type.
+ func IsType(t reflect.Type, ft funcType) bool {
+@@ -61,6 +66,10 @@ func IsType(t reflect.Type, ft funcType) bool {
+ 		if ni == 1 && no == 1 {
+ 			return true
+ 		}
++	case ttiFunc: // func(T, T) int
++		if ni == 2 && no == 1 && t.In(0) == t.In(1) && t.Out(0) == intType {
++			return true
++		}
+ 	}
+ 	return false
+ }

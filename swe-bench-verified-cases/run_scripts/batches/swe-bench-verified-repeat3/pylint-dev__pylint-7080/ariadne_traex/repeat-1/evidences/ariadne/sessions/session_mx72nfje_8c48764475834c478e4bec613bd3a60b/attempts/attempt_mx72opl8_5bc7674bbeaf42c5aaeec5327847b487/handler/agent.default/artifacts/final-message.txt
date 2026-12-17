@@ -1,0 +1,38 @@
+Done. The fix is implemented in the source and verified.
+
+## Root cause
+
+`ignore-paths` patterns are matched against the **raw path string** in `_is_ignored_file()` (`pylint/lint/expand_modules.py`). Paths produced during recursive discovery can be non-canonical:
+
+- `pylint --recursive=y ./src/` or `--recursive=y .` yields paths like `./src/gen/about.py`, so an anchored pattern such as `^src/gen/.*$` never matches.
+- On Windows (the reporter's platform), `os.walk("src/")` yields mixed-separator paths like `src/gen\about.py`; the compiled POSIX/Windows pattern alternatives match neither form, so `src/gen/about.py` was linted.
+- Additionally, `_discover_files()` only applied the ignore settings to directory roots (`root`), never to the individual `.py` files it yielded, so filtering depended entirely on `expand_modules()`, which also matches raw paths (it normalizes only *after* the ignore check).
+
+## Source fix (2 files, no test changes)
+
+- `pylint/lint/expand_modules.py:55` — normalize before matching:
+  `element = os.path.normpath(element)` inside `_is_ignored_file()`. This makes matching robust to `./` prefixes, redundant separators, and Windows mixed separators (Windows-style patterns already have a compiled alternative).
+- `pylint/lint/pylinter.py:613-626` — in `_discover_files()`, check each discovered `.py` file with `_is_ignored_file(...)` (using the configured `ignore`, `ignore_patterns`, `ignore_paths`) and skip it, so matching paths are excluded during recursive discovery itself, not just later.
+
+Behavior otherwise preserved: directory pruning by `ignore`/`ignore-patterns`, package expansion, and the existing semantics of explicit arguments and package `__init__.py` handling are unchanged (the relevant existing tests, including `test_expand_modules_with_ignore`, still pass).
+
+## Reproduction / verification
+
+Temporary scenario inside the workspace (removed afterwards): `pyproject.toml` with `[tool.pylint.MASTER] ignore-paths = ["^src/gen/.*$"]`, `src/main.py`, and `src/gen/about.py` containing lint errors.
+
+| Command | Before fix | After fix |
+|---|---|---|
+| `pylint --recursive=y src/` | clean (worked on POSIX) | exit 0, no output |
+| `pylint --recursive=y ./src/` | reported `src/gen/about.py` | exit 0, no output |
+| `pylint --recursive=y .` | reported `src/gen/about.py` | exit 0, no output |
+| control `--ignore-paths='^does-not-match$' src/` | — | still reports all 12 `src/gen/about.py` messages |
+
+Also verified an anchored relative pattern (`--ignore-paths='^ignored_subdirectory/.*$'` with `--recursive=y .` in `tests/regrtest_data/directory`): ignored now, while without the option `failing.py` is still reported.
+
+## Local test results
+
+- `.swe-bench/run-tests` (full `tests/test_self.py`): **122 passed, 1 skipped, 1 xfailed** — identical to the pre-fix baseline.
+- `tests/lint` + `tests/config`: **154 passed, 5 skipped** (one test deselected: `test_warn_about_old_home` fails in this sandbox because `/root/.pylint.d` is read-only; confirmed it fails identically on the unmodified baseline, so it is environment-only and unrelated).
+- `tests/checkers/unittest_design.py` + `tests/lint/unittest_lint.py::test_recursive_ignore`: **9 passed**.
+
+Final workspace state: only `pylint/lint/expand_modules.py` and `pylint/lint/pylinter.py` are modified; no test files or other artifacts were changed.

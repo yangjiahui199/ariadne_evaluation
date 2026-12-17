@@ -1,0 +1,163 @@
+--- baseline/color.go
++++ candidate-audit/color.go
+@@ -247,47 +247,126 @@
+ 
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+-// It returns the number of bytes written and any write error encountered.
++//
++// When colors are enabled, the output is written to w in three segments, in
++// order: the SGR prefix (c.format()), the formatted body, and the SGR reset
++// sequence ("\x1b[0m"). The returned n is the actual number of bytes written:
++// len(c.format()) plus the number of bytes written by the body plus
++// len(resetSeq()). For example:
++//
++//	c := color.New(color.FgRed)
++//	n, err := c.Fprint(w, "foo")
++//	// n == 12, and w receives "\x1b[31mfoo\x1b[0m".
++//
++// When colors are disabled (NoColor, c.DisableColor(), or a non-empty NO_COLOR
++// environment variable), only the body is written to w with no escape
++// sequences, and n is the number of bytes written by the body.
++//
++// If writing the prefix, body, or reset sequence fails, the first error from
++// that segment is returned, n is the number of bytes actually written up to
++// and including that segment's own partial write, and no further segments are
++// written: a prefix failure skips the body and reset, and a body failure skips
++// the reset. When colors are disabled, only the body is written, so a body
++// failure is the only failure path.
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprint(w, a...)
++	return c.writeColor(w, func(w io.Writer) (int, error) {
++		return fmt.Fprint(w, a...)
++	})
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+ // standard output. Spaces are added between operands when neither is a
+ // string. It returns the number of bytes written and any write error
+-// encountered. This is the standard fmt.Print() method wrapped with the given
+-// color.
++// encountered. The returned byte count includes the color's SGR prefix and
++// reset sequence. If writing the prefix, body, or reset sequence fails, the
++// first error is returned along with the number of bytes written up to that
++// point, and no further segments are written. This is the standard fmt.Print()
++// method wrapped with the given color.
+ func (c *Color) Print(a ...interface{}) (n int, err error) {
+-	c.Set()
+-	defer c.unset()
+-
+-	return fmt.Fprint(Output, a...)
++	return c.writeColor(Output, func(w io.Writer) (int, error) {
++		return fmt.Fprint(w, a...)
++	})
+ }
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+-// It returns the number of bytes written and any write error encountered.
++//
++// When colors are enabled, the output is written to w in three segments, in
++// order: the SGR prefix (c.format()), the formatted body, and the SGR reset
++// sequence ("\x1b[0m"). The returned n is the actual number of bytes written:
++// len(c.format()) plus the number of bytes written by the formatted body plus
++// len(resetSeq()). For example:
++//
++//	c := color.New(color.FgRed)
++//	n, err := c.Fprintf(w, "%s-%d", "x", 2)
++//	// n == 12, and w receives "\x1b[31mx-2\x1b[0m".
++//
++// When colors are disabled (NoColor, c.DisableColor(), or a non-empty NO_COLOR
++// environment variable), only the formatted body is written to w with no
++// escape sequences, and n is the number of bytes written by the formatted
++// body.
++//
++// If writing the prefix, body, or reset sequence fails, the first error from
++// that segment is returned, n is the number of bytes actually written up to
++// and including that segment's own partial write, and no further segments are
++// written: a prefix failure skips the body and reset, and a body failure skips
++// the reset. When colors are disabled, only the body is written, so a body
++// failure is the only failure path.
++//
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprintf(w, format, a...)
++	return c.writeColor(w, func(w io.Writer) (int, error) {
++		return fmt.Fprintf(w, format, a...)
++	})
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+ // It returns the number of bytes written and any write error encountered.
+-// This is the standard fmt.Printf() method wrapped with the given color.
++// The returned byte count includes the color's SGR prefix and reset sequence.
++// If writing the prefix, body, or reset sequence fails, the first error is
++// returned along with the number of bytes written up to that point, and no
++// further segments are written. This is the standard fmt.Printf() method
++// wrapped with the given color.
+ func (c *Color) Printf(format string, a ...interface{}) (n int, err error) {
+-	c.Set()
+-	defer c.unset()
+-
+-	return fmt.Fprintf(Output, format, a...)
++	return c.writeColor(Output, func(w io.Writer) (int, error) {
++		return fmt.Fprintf(w, format, a...)
++	})
++}
++
++// writeColor writes the colorized output to w in three segments — the SGR
++// prefix, the body produced by body, and the SGR reset sequence — accumulating
++// the number of bytes actually written. On the first write error it returns the
++// accumulated byte count and that error without writing any further segments.
++// When colors are disabled it writes only the body.
++func (c *Color) writeColor(w io.Writer, body func(io.Writer) (int, error)) (n int, err error) {
++	var written int
++
++	if !c.isNoColorSet() {
++		written, err = fmt.Fprint(w, c.format())
++		n += written
++		if err != nil {
++			return n, err
++		}
++	}
++
++	written, err = body(w)
++	n += written
++	if err != nil {
++		return n, err
++	}
++
++	if !c.isNoColorSet() {
++		written, err = fmt.Fprint(w, resetSeq())
++		n += written
++		if err != nil {
++			return n, err
++		}
++	}
++
++	return n, nil
+ }
+ 
+ // Fprintln formats using the default formats for its operands and writes to w.
+@@ -440,6 +519,12 @@
+ 	return fmt.Sprintf("%s[%sm", escape, strings.Join(format, ";"))
+ }
+ 
++// resetSeq returns the SGR reset sequence written by Set/Unset and
++// SetWriter/UnsetWriter when colors are enabled.
++func resetSeq() string {
++	return fmt.Sprintf("%s[%dm", escape, Reset)
++}
++
+ // DisableColor disables the color output. Useful to not change any existing
+ // code and still being able to output. Can be used for flags like
+ // "--no-color". To enable back use EnableColor() method.

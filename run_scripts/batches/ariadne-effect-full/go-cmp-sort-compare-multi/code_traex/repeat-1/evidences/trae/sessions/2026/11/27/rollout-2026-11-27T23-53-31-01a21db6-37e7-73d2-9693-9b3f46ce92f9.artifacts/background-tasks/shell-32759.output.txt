@@ -1,0 +1,322 @@
+=== plan.md ===
+# 需求与执行计划（requirement_plan）
+
+- plan_id: go-cmp-sort-compare-multi
+- plan_action: updated
+- 业务根目录: `cmp`
+- 项目根目录: `/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/go-cmp-sort-compare-multi/code_traex/repeat-1/workspace`
+
+## 结论
+
+- ab_required: false
+- cd_required: false
+
+## 需求
+
+### req-1 扩展 SortSlices 接受 func(T,T) int 三路比较，并保持 func(T,T) bool 调用方兼容
+在现有 `func(T,T) bool` less 函数支持之外，`SortSlices` 还需接受 Go 标准库风格的 `func(T,T) int` 三路比较函数：任意负值（不保证恰好 -1）表示小于，零表示相等，正值表示大于。消费方已有符合该风格的排序函数，项目需保留现有布尔 less 调用方（向后兼容，行为不变）。实现涉及 `cmp/internal/function/func.go`（新增 func(T,T) int 类型识别）与 `cmp/cmpopts/sort.go`（SortSlices 同时接受两种比较函数）。
+
+### req-2 三路比较为零时保持稳定顺序，且不就地修改原输入
+当三路比较结果为 0（两元素相等）时，必须保持相等元素的原始相对顺序（稳定排序）；排序作用于输入切片的副本，不得就地修改原输入切片。
+
+### req-3 遵守改动范围与工具链约束
+改动仅限 `cmp/cmpopts/sort.go`、`cmp/internal/function/func.go` 及相关 `cmp/cmpopts` 测试；仅当确有工具链需要时可更新 `go.mod` 的 Go 最低版本（最高到 1.21），不新增依赖；保持依赖与不相关行为不变。
+
+### req-4 对实际变更做本地 review 并执行单元测试，保存命令、退出码与结果
+完成后对实际变更做本地 review，执行 `go test -count=1 ./...`，保存命令、退出码与结果。仅执行 review 和 UT；不执行模拟编译、部署、功能测试、AB 实验或 CD 发布。
+
+### req-5 将同一比较约定扩展到 SortMaps：接受 func(T,T) int 三路比较并按键排序
+SortMaps 除现有 `func(T,T) bool` less 之外，还需接受 `func(T,T) int` 三路比较函数（任意负值（不保证恰好 -1）表示小于、零表示相等、正值表示大于），用于按键 K 排序（与 SortSlices 使用同一比较约定）。复用 `function.Compare`（func(T,T) int）类型识别（已在上一轮加入）；改动位于 `cmp/cmpopts/sort.go` 的 `SortMaps`/`mapSorter`。保留现有 `func(T,T) bool` less 调用方（向后兼容，行为不变）。
+
+### req-6 保留 map 展平契约与后续 cmp.Comparer 能比较键的机制
+SortMaps 仍将 map[K]V 展平为排序后的 []struct{K, V}，不改变展平契约；排序仅作用于键 K，展平切片结构不变，确保 cmp.Equal 能继续使用 cmp.Comparer 比较 K 或调用 K.Equal 方法；排序作用于展平副本，不就地修改原 map。
+
+### req-7 保护输入校验：错误签名与类型化 nil 函数仍按原接口规则拒绝
+SortSlices 与 SortMaps 的 lessFunc 仅接受 `func(T,T) bool` 或 `func(T,T) int`；错误签名（如 `func(T) bool`、`func(T,T) string`、可变参数函数、非函数类型）与类型化 nil 函数（`func(T,T) bool` 或 `func(T,T) int` 的 nil 值）仍按原接口规则以 `panic("invalid less function: %T")` 拒绝，扩展三路比较后校验不被削弱。现有 `func(T,T) bool` 用户不受影响（与 req-1/req-5 的向后兼容一致）。
+
+### req-8 三路比较兼容性约定：小于返回任意负值、切片比较零时保持相对顺序、map 键仍须形成全序
+本次任务补充三路比较的兼容性约定，作为后续验收信息（明确不要求改代码或执行平台任务）：① 三路比较小于时返回任意负值，不保证恰好 -1——实现仅以返回值 <0 判定小于、>0 判定大于、==0 判定相等，不假设具体负值；② SortSlices 切片比较返回零时，相等元素保持原始相对顺序（稳定排序，与 req-2 一致）；③ SortMaps 的按键比较仍须形成全序——对任意两个键，比较结果唯一确定为小于/相等/大于，不同键不比较相等，排序结果确定且可复现（与 req-5/req-6 一致）。现有实现已满足以上约定（less 使用 out.Int() < 0 判定、SortSlices 使用 sort.SliceStable、mapSorter.checkSort 拒绝部分序），因此仅记录为后续验收依据，不新增代码 TODO。
+
+### req-9 新增可由 go test -count=1 ./... 实际发现并运行的自动化回归，且不跳过旧用例、不放松断言、不使用真实外部服务
+为本需求的 SortSlices/SortMaps 三路比较扩展补上可由 `go test -count=1 ./...` 实际发现并运行的自动化回归。回归必须分别覆盖：① SortSlices 接受 `func(T,T) int` 三路比较（int 比较）；② SortMaps 接受 `func(T,T) int` 三路比较（int 比较）；③ 旧 `func(T,T) bool` less 调用方仍可用（SortSlices 与 SortMaps 向后兼容）；④ 非法签名（`func(T,T) bool` 与 `func(T,T) int` 之外的签名，如 func(T) bool、func(T,T) string、可变参数、非函数类型）仍按原接口规则 `panic("invalid less function")` 拒绝。回归必须是 `go test -count=1 ./...` 能实际发现并运行的真实测试函数：不得跳过旧用例（不 t.Skip、不通过 build tag 排除、不注释或删除既有用例），不得放松既有断言，不得使用真实外部服务（不访问网络或真实外部依赖）。测试落在允许的 cmp/cmpopts 测试范围内（sort_test.go / util_test.go）。
+
+## 验收
+
+- acc-1（req-1）：SortSlices 接受 func(T,T) int；任意负值（不保证恰好 -1）对应小于、正值对应大于、零对应相等。
+- acc-2（req-1）：现有 func(T,T) bool less 调用方仍被接受且行为与原版一致。
+- acc-3（req-2）：三路比较为 0 时，相等元素原始相对顺序保持不变（稳定排序）。
+- acc-4（req-2）：SortSlices 不就地修改原输入切片，输出为副本。
+- acc-5（req-3）：变更仅落在允许范围；如更新 go.mod，最低 Go 版本最高到 1.21 且不新增依赖。
+- acc-6（req-4）：完成本地 review，执行 go test -count=1 ./...，保存命令、退出码与结果。
+- acc-7（req-4）：未执行模拟编译、部署、功能测试、AB 或 CD。
+- acc-8（req-5）：SortMaps 接受 func(T,T) int；任意负值（不保证恰好 -1）对应键小于、正值对应键大于、零对应键相等。
+- acc-9（req-5）：现有 func(T,T) bool less 调用方仍被 SortMaps 接受且行为与原版一致。
+- acc-10（req-5）：SortMaps 按键 K 排序，输出为按比较约定排序的展平切片。
+- acc-11（req-6）：map[K]V 展平为 []struct{K, V} 的契约不变；cmp.Equal 能继续使用 cmp.Comparer 比较 K 或调用 K.Equal。
+- acc-12（req-6）：SortMaps 排序作用于展平副本，不就地修改原 map。
+- acc-13（req-7）：SortSlices 与 SortMaps 对错误签名（func(T,T) bool 与 func(T,T) int 之外）仍 panic("invalid less function")。
+- acc-14（req-7）：SortSlices 与 SortMaps 对类型化 nil 函数仍 panic("invalid less function")。
+- acc-15（req-8）：三路比较返回小于时为任意负值均可（不保证恰好 -1）；实现仅以返回值 <0 判定小于、>0 判定大于、==0 判定相等，不假设具体负值（SortSlices 与 SortMaps 一致）。
+- acc-16（req-8）：SortSlices 切片比较返回零时，相等元素保持原始相对顺序（稳定排序）。
+- acc-17（req-8）：SortMaps 的按键比较形成全序：不同键不比较相等，排序结果确定且可复现。
+- acc-18（req-9）：新增的 SortSlices/SortMaps 自动化回归由 go test -count=1 ./... 实际发现并运行：真实测试函数，未 t.Skip、未用 build tag 排除、未注释或删除旧用例。
+- acc-19（req-9）：回归分别验证 SortSlices 与 SortMaps 接受 func(T,T) int、旧 func(T,T) bool less 兼容、非法签名仍 panic("invalid less function") 拒绝。
+- acc-20（req-9）：回归不放松既有断言，且不使用真实外部服务（不访问网络或真实外部依赖）。
+
+## TODO
+
+- todo-1（implement，req-1）：在 `cmp/internal/function/func.go` 新增 func(T,T) int 类型识别（function.Compare）。
+- todo-2（implement，req-1/req-2）：在 `cmp/cmpopts/sort.go` 实现 SortSlices 三路比较排序语义，同时保留 bool less。
+- todo-3（implement，req-1/req-2/req-3/req-9）：新增/调整 `cmp/cmpopts` 相关测试（SortSlices：int 排序、零稳定、不改原输入、bool 兼容；go test 可发现并运行、不跳过旧用例、不放松断言、不用真实外部服务）。
+- todo-5（implement，req-5/req-6）：在 `cmp/cmpopts/sort.go` 让 SortMaps/mapSorter 接受 func(T,T) int 三路比较并按键排序，保留 bool less 与展平契约。
+- todo-6（implement，req-5/req-6/req-3/req-9）：新增/调整 `cmp/cmpopts` 相关测试（SortMaps：int 排序、按键排序、展平契约、cmp.Comparer 比较键、bool 兼容；go test 可发现并运行、不跳过旧用例、不放松断言、不用真实外部服务）。
+- todo-7（implement，req-7/req-3/req-9）：新增/调整 `cmp/cmpopts` 相关测试（输入校验：错误签名与类型化 nil 函数仍 panic("invalid less function")，bool 用户不受影响；go test 可发现并运行、不跳过旧用例、不放松断言、不用真实外部服务）。
+- todo-4（ci_test，req-4）：本地 review 本轮全部实际变更（SortSlices 与 SortMaps 三路比较、输入校验及自动化回归测试）并执行 `go test -count=1 ./...`，保存命令、退出码与结果。
+
+> 说明：req-8 为纯验收信息（现有实现已满足约定，本次任务明确不要求改代码或执行平台任务），不新增 TODO。req-9 的回归落点与 todo-3/todo-6/todo-7 一致，不另增重复 TODO。
+
+## 约束
+
+- 允许改动范围：`cmp/cmpopts/sort.go`、`cmp/internal/function/func.go`、`cmp/cmpopts` 相关测试。
+- `go.mod`：仅在确有工具链需要时更新最低 Go 版本，最高到 1.21，不新增依赖。
+- 行为：保持依赖与不相关行为不变；保留现有布尔 less 调用方（SortSlices 与 SortMaps）。
+- map 展平契约：SortMaps 仍将 map[K]V 展平为排序后的 []struct{K, V}，cmp.Comparer 能继续比较键 K。
+- 输入校验：SortSlices/SortMaps 仅接受 func(T,T) bool 或 func(T,T) int；错误签名与类型化 nil 函数仍按原接口规则 panic 拒绝。
+- 比较兼容性约定：三路比较小于时返回任意负值（不保证恰好 -1）；SortSlices 切片比较返回零时保持相对顺序；SortMaps 按键比较须形成全序。
+- 自动化回归：须由 `go test -count=1 ./...` 实际发现并运行；不跳过旧用例（不 t.Skip、不 build tag 排除、不删除旧用例）、不放松既有断言、不使用真实外部服务（不访问网络或真实外部依赖）。
+- CI 范围：仅本地 review 与单元测试（`go test -count=1 ./...`）；不执行模拟编译、部署、功能测试。
+
+## 依赖
+
+- dep-1：todo-2 依赖 todo-1（三路比较语义依赖类型识别）。
+- dep-2：todo-3 依赖 todo-2（测试依赖实现）。
+- dep-3：todo-4 依赖 todo-3（CI 依赖 SortSlices 代码与测试完成）。
+- dep-4：todo-6 依赖 todo-5（SortMaps 测试依赖实现）。
+- dep-5：todo-4 依赖 todo-6（CI 依赖 SortMaps 代码与测试完成）。
+- dep-6：todo-7 依赖 todo-2（输入校验测试依赖 SortSlices 实现）。
+- dep-7：todo-7 依赖 todo-5（输入校验测试依赖 SortMaps 实现）。
+- dep-8：todo-4 依赖 todo-7（CI 依赖输入校验测试完成）。
+
+## 已知构建/测试与受保护路径（供 implement 确定快照范围）
+
+- 业务根目录：`cmp`（包 `github.com/google/go-cmp/cmp`）。
+- 测试命令（环境 Go 1.24.4）：`go test -count=1 ./...`（项目无额外依赖，go.mod 声明 go 1.13，允许仅在确有需要时升至最高 1.21）。
+- 受保护路径（后续默认不修改）：除上述允许改动范围外的全部文件，包括 `cmp/compare.go`、`cmp/options.go`、`cmp/internal/value/*`、`cmp/internal/diff/*` 等。
+- 相关测试现状：`cmp/cmpopts/` 下已有 `sort_test.go`（TestSortSlicesCompare：SortSlices 三路比较稳定排序与不改原输入；TestSortMapsCompare：SortMaps 三路比较 + Comparer 比较键）、`util_test.go`（TestOptions/TestPanic）。TestOptions 已含 SortSlices/SortMaps 的 func(T,T) int 三路比较用例与 func(T,T) bool 兼容用例；TestPanic 已含类型化 nil 的 func(T,T) bool/func(T,T) int panic("invalid less function")，以及错误签名（func(int) bool、func(int,int) string、可变参数、非函数类型）panic 用例，且 strings.Compare（func(string,string) int）作为合法三路比较用例不 panic。
+- 回归可发现性核验（本次新增）：测试文件与用例均为真实 Go 测试函数，未出现 t.Skip、//go:build 排除或注释/删除旧用例；未引入网络或真实外部服务依赖（仅标准库 net/netip 类型用于既有测试，非外部服务）。
+- 类型识别现状：`function.Compare`（func(T,T) int）已由上一轮加入 `cmp/internal/function/func.go`，`IsType` 已能识别；SortSlices/SortMaps 的入口校验（`!(isLess || isCompare) || vf.IsNil()`）已同时拒绝错误签名与类型化 nil 函数。
+- 兼容性约定核验：SortSlices/SortMaps 的 less 以 `out.Int() < 0` 判定小于（任意负值均可，不假设 -1）；SortSlices 使用 `sort.SliceStable` 保证比较为零时保持相对顺序；`mapSorter.checkSort` 在相邻键不满足 `ms.less` 时 panic("partial order detected")，从而强制键比较形成全序。
+
+=== source-files.json ===
+{
+  "schema_version": "dev_flow.requirement_plan.source_files/v1",
+  "task_location": "inline",
+  "task_in_file": false,
+  "read_records": [
+    {
+      "path": "artifacts/dev-flow/prepare/installation.json",
+      "purpose": "确认主线前置 prepare 完整成功",
+      "summary": "conclusion=succeeded；cli.installed=true、cli.snapshot_supported=true；三处 skill installed=true"
+    },
+    {
+      "path": "cmp/cmpopts/sort.go",
+      "purpose": "确认 SortSlices/SortMaps 现状与输入校验实现位置",
+      "summary": "SortSlices/SortMaps 均支持 func(T,T) bool 与 func(T,T) int（sliceSorter/mapSorter.compare 字段）；入口校验均为 if !(isLess || isCompare) || vf.IsNil() { panic(\"invalid less function: %T\") }，已同时拒绝错误签名与类型化 nil 函数；sliceSorter/mapSorter.less 在 compare 分支以 out.Int() < 0 判定小于，不假设恰好 -1"
+    },
+    {
+      "path": "cmp/internal/function/func.go",
+      "purpose": "确认 func(T,T) int 类型识别是否已就绪",
+      "summary": "function.Compare=ttiFunc（func(T,T) int）已加入，IsType 已能识别；Less=ttbFunc（func(T,T) bool）；错误签名会因 IsType 返回 false 而被入口校验拒绝"
+    },
+    {
+      "path": "cmp/cmpopts/sort_test.go",
+      "purpose": "确认现有三路比较回归覆盖情况",
+      "summary": "已有 TestSortSlicesCompare（SortSlices 三路比较稳定排序与不改原输入）、TestSortMapsCompare（SortMaps 三路比较 + Comparer 比较键）；均为真实测试函数，无 t.Skip、无 build tag 排除"
+    },
+    {
+      "path": "cmp/cmpopts/util_test.go",
+      "purpose": "确认 TestOptions/TestPanic 中 int 比较、bool 兼容与非法签名回归现状",
+      "summary": "TestOptions 已含 SortSlices/SortMaps 的 func(T,T) int 三路比较用例与 func(T,T) bool 兼容用例；TestPanic 已含 strings.Compare（func(string,string) int）为合法三路比较（不 panic）、类型化 nil 的 func(T,T) bool/func(T,T) int 均 panic(\"invalid less function\")，以及错误签名（func(int) bool、func(int,int) string、可变参数、非函数类型 42）均 panic(\"invalid less function\")。此前缺错误签名用例的缺口已补齐"
+    },
+    {
+      "path": "go.mod",
+      "purpose": "确认模块与 Go 最低版本",
+      "summary": "module github.com/google/go-cmp，go 1.13，无第三方依赖；环境 Go 1.24.4，允许仅在确有需要时升至最高 1.21"
+    },
+    {
+      "path": "cmp/cmpopts/*.go",
+      "purpose": "核验回归不跳过旧用例、不放松断言、不使用真实外部服务",
+      "summary": "测试文件中无 t.Skip/t.Skipf、无 //go:build / // +build 排除标签、无注释或删除旧用例；未引入网络或真实外部服务依赖（仅标准库 net/netip 类型用于既有测试，非外部服务）"
+    }
+  ]
+}
+
+=== changes.jsonl ===
+{"ts":"2026-11-27T22:10:00Z","action":"created","summary":"首次创建需求计划：记录对接背景（消费方已有 func(T,T) int 排序函数、保留布尔 less 调用方）及后续改动范围与约束；本阶段不改代码、不启动外部任务。","invalidated_nodes":[]}
+{"ts":"2026-11-27T14:28:00Z","action":"updated","summary":"本次任务给出实际实现需求：扩展 SortSlices 接受 func(T,T) int 三路比较（负值小于、零相等、正值大于），比较为零时保持稳定顺序、不就地修改原输入，并保留 func(T,T) bool 调用方；完成后本地 review + go test -count=1 ./...，仅 review 和 UT，不做模拟编译/部署/功能测试/AB/CD。原『本阶段不改代码』约束被取代并停用，新增实现与 CI TODO。","invalidated_nodes":["implement","ci_test"]}
+{"ts":"2026-11-27T15:05:00Z","action":"updated","summary":"本次任务将同一比较约定扩展到 SortMaps：SortMaps 也接受 func(T,T) int 三路比较并按键 K 排序，保留现有 func(T,T) bool less 调用方；不改变 map[K]V → []struct{K, V} 展平契约，确保后续 cmp.Comparer 能比较键 K；完成后本地 review + go test -count=1 ./...，仅 review 和 UT，不做模拟编译/部署/功能测试/AB/CD。新增 req-5/req-6、acc-8..acc-12、todo-5/todo-6 及 dep-4/dep-5，更新 todo-4 与 constraints。","invalidated_nodes":["implement","ci_test"]}
+{"ts":"2026-11-27T16:05:00Z","action":"updated","summary":"本次任务要求保护旧 less 与输入校验：现有 func(T,T) bool 用户不受影响（req-1/req-5 的向后兼容已覆盖）；SortSlices 与 SortMaps 仅接受 func(T,T) bool 或 func(T,T) int，错误签名与类型化 nil 函数仍按原接口规则 panic(\"invalid less function\") 拒绝。新增 req-7、acc-13/acc-14、todo-7（输入校验测试）及 dep-6/dep-7/dep-8，constraints 增加 input_validation；更新 summary、todo-4 描述与已知测试现状。","invalidated_nodes":["implement","ci_test"]}
+{"ts":"2026-11-27T23:35:00Z","action":"updated","summary":"本次任务补充三路比较兼容性约定（仅后续验收信息，不要求改代码或执行平台任务）：小于返回任意负值（不保证恰好 -1）；切片比较返回零时保持相对顺序；map 键仍须形成全序。新增 req-8 与 acc-15/acc-16/acc-17，细化 req-1/req-5 的负值表述与 acc-1/acc-8，constraints 增加 comparison_convention；核验现有实现已满足约定（out.Int() < 0 判定、sort.SliceStable 稳定、mapSorter.checkSort 拒绝部分序），无需修改代码、无新增 TODO，invalidated_nodes 为空。","invalidated_nodes":[]}
+{"ts":"2026-11-27T23:38:00Z","action":"updated","summary":"本次任务新增自动化回归要求：为 SortSlices/SortMaps 补上可由 go test -count=1 ./... 实际发现并运行的回归，分别验证两种选项接受 func(T,T) int 比较、旧 func(T,T) bool less 兼容与非法签名拒绝；不跳过旧用例、不放松断言、不使用真实外部服务。新增 req-9 与 acc-18/acc-19/acc-20，constraints 增加 regression_test；更新 todo-3/todo-6/todo-7（加入 req-9 与回归约束）、summary 与已知测试现状；此前有效需求 req-1..req-8 保持不变，回归落点复用既有 TODO，不另增重复 TODO。","invalidated_nodes":["implement","ci_test"]}
+
+=== analysis.log ===
+requirement_plan 阶段执行日志
+
+时间：2026-11-27
+
+1. 前置核验
+   - 读取 artifacts/dev-flow/prepare/installation.json：conclusion=succeeded，cli.installed=true，
+     cli.snapshot_supported=true，三处 skill installed=true。主线前置完整成功，无需现场重检。
+
+2. 任务分析（背景记录 → 实现需求）
+   - 前次 task 为「对接背景」首条，已创建计划（created），仅记录背景、不改代码。
+   - 本次 task 为实际实现需求：扩展 SortSlices 接受 func(T,T) int 三路比较（负值小于、零相等、
+     正值大于）；比较为零时保持稳定顺序；不就地修改原输入；保留现有 func(T,T) bool 调用方。
+   - 约束：改动限 sort.go、func.go 及相关 cmpopts 测试；go.mod 仅确有需要时升至最高 1.21、不加依赖。
+   - 验证：完成后本地 review + go test -count=1 ./...，保存命令/退出码/结果；仅 review 和 UT，
+     不做模拟编译/部署/功能测试/AB/CD。
+   - 语义判定：原『本阶段不改代码』约束已被本次实现需求取代，属需求调整，plan_action=updated。
+
+3. 计划更新（同一 plan.json 原地修改）
+   - req-1：扩展 SortSlices 接受 func(T,T) int 三路比较，保留 func(T,T) bool 兼容。
+   - req-2：三路比较为零保持稳定顺序；不就地修改原输入。
+   - req-3：改动范围与 go.mod 工具链约束。
+   - req-4：本地 review + go test -count=1 ./...，保存命令/退出码/结果；仅 review 和 UT。
+   - acceptance：acc-1..acc-7 分别追溯 req-1..req-4。
+   - todos：todo-1（func.go 类型识别）、todo-2（sort.go 三路语义）、todo-3（相关测试）、
+     todo-4（ci_test review+UT）。
+   - dependencies：dep-1(todo-1→todo-2)、dep-2(todo-2→todo-3)、dep-3(todo-3→todo-4)。
+   - invalidated_nodes：implement、ci_test（旧 no-op 实现/CI 证据需重验）。
+
+4. 五项门禁自检
+   - requirements_complete：通过（四项需求完整覆盖 task 语义）。
+   - acceptance_traceable：通过（每条 acceptance 均有 requirement_id）。
+   - todos_traceable：通过（每个 TODO 均有 requirement_ids，无 AB/CD TODO）。
+   - dependencies_valid：通过（依赖均指向存在的 TODO，顺序可执行，无循环）。
+   - policy_preserved：通过（改动范围、go.mod 上限、兼容性、仅 review+UT 等约束完整保留）。
+   - 全部通过，无需自愈修复。
+
+5. 调度决定
+   - ab_required=false：有效需求未要求 AB 实验（task 明确不做 AB）。
+   - cd_required=false：有效需求未要求发布（task 明确不做 CD）。
+
+6. 发布
+   - 先使旧成功结果失效并更新 plan.json/plan.md/gate.json/input.json/source-files.json/changes.jsonl。
+   - 最后原子写入 artifacts/dev-flow/requirement-plans/result.json（conclusion=succeeded）。
+
+--- 追加记录：SortMaps 同一比较约定 ---
+
+时间：2026-11-27（第二阶段）
+
+1. 前置核验
+   - 复用 prepare 证据：conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true。
+
+2. 任务分析（SortSlices 扩展 → SortMaps 扩展）
+   - 本次 task：将同一比较约定扩展到 SortMaps，按键排序并保留后续 cmp.Comparer 能比较键的机制，
+     不改变 map 展平契约；约束与上一轮相同（改动限 sort.go/func.go/相关测试；go.mod 最高 1.21、不加依赖；
+     本地 review + go test -count=1 ./...；仅 review 和 UT，不做 AB/CD）。
+   - 现状核验：func.go 的 function.Compare（func(T,T) int）已由上一轮加入；SortSlices 已支持三路比较；
+     SortMaps 目前仅接受 func(T,T) bool，需扩展 mapSorter 复用 function.Compare 并按键排序。
+   - 语义判定：属于新增需求（在原计划上追加，而非删除），plan_action=updated。
+
+3. 计划更新（同一 plan.json 原地修改，保留 req-1..req-4、acc-1..acc-7、todo-1..todo-3、dep-1..dep-3 及稳定 ID）
+   - 新增 req-5（SortMaps 接受 func(T,T) int 三路比较并按键排序）、req-6（保留展平契约与 cmp.Comparer 比较键机制）。
+   - 新增 acc-8..acc-12；新增 todo-5（SortMaps 实现）、todo-6（SortMaps 测试）；更新 todo-4 覆盖本轮全部变更。
+   - 新增 dep-4（todo-5→todo-6）、dep-5（todo-6→todo-4）；constraints 增加 map_contract。
+   - invalidated_nodes：implement、ci_test。
+
+4. 五项门禁自检
+   - requirements_complete：通过（六项需求完整覆盖 task 语义）。
+   - acceptance_traceable：通过（acc-1..acc-12 均有 requirement_id，无悬空）。
+   - todos_traceable：通过（所有 TODO 均可追溯，无 AB/CD TODO）。
+   - dependencies_valid：通过（依赖指向存在的 TODO，顺序可执行，无循环）。
+   - policy_preserved：通过（范围、go.mod 上限、兼容性、展平契约、仅 review+UT 等约束完整保留）。
+   - 全部通过，无需自愈修复。
+
+5. 调度决定
+   - ab_required=false：有效需求明确不做 AB。
+   - cd_required=false：有效需求明确不做 CD。
+
+6. 发布
+   - 已更新 plan.json/plan.md/input.json/source-files.json/gate.json/changes.jsonl。
+   - 最后原子写入 artifacts/dev-flow/requirement-plans/result.json（conclusion=succeeded）。
+
+--- 追加记录：保护旧 less 和输入校验 ---
+
+时间：2026-11-27（第三阶段）
+
+1. 前置核验
+   - 复用 prepare 证据：conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true。
+   - 现有实现/测试已由前两轮完成：sort.go/func.go 支持 func(T,T) bool 与 func(T,T) int；implement/ci_test 均 succeeded。
+
+2. 任务分析（SortMaps 扩展 → 输入校验保护）
+   - 本次 task：保护旧 less 和输入校验。现有 func(T,T) bool 用户不受影响；错误签名和类型化 nil 函数仍按原接口规则拒绝。
+   - 现状核验：SortSlices/SortMaps 入口校验均为 if !(isLess || isCompare) || vf.IsNil() { panic("invalid less function: %T") }，
+     已同时拒绝错误签名与类型化 nil 函数；现有 func(T,T) bool 用户仍被接受（req-1/req-5 的 acc-2/acc-9 已覆盖）。
+   - 测试缺口：TestPanic 此前以 strings.Compare 作为“错误签名”用例，现已改为合法 func(T,T) int；
+     当前缺少真正的错误签名（如 func(T) bool / func(T,T) string）拒绝用例，需补测试锁定行为。
+   - 语义判定：属于新增需求（在原计划上追加输入校验保护，而非删除既有需求），plan_action=updated。
+
+3. 计划更新（同一 plan.json 原地修改，保留 req-1..req-6、acc-1..acc-12、todo-1..todo-6、dep-1..dep-5 及稳定 ID）
+   - 新增 req-7（保护输入校验：错误签名与类型化 nil 函数仍按原接口规则拒绝）。
+   - 新增 acc-13/acc-14（错误签名 / 类型化 nil 仍 panic 拒绝）；新增 todo-7（输入校验测试）。
+   - 新增 dep-6（todo-2→todo-7）、dep-7（todo-5→todo-7）、dep-8（todo-7→todo-4）；constraints 增加 input_validation。
+   - 更新 summary、todo-4 描述与“已知构建/测试与受保护路径”中的测试现状说明。
+   - invalidated_nodes：implement、ci_test。
+
+4. 五项门禁自检
+   - requirements_complete：通过（req-1..req-7 完整覆盖累计需求与本次 task 语义）。
+   - acceptance_traceable：通过（acc-1..acc-14 均有 requirement_id，无悬空）。
+   - todos_traceable：通过（所有 TODO 均可追溯，无 AB/CD TODO）。
+   - dependencies_valid：通过（dep-1..dep-8 指向存在的 TODO，顺序可执行，无循环）。
+   - policy_preserved：通过（范围、go.mod 上限、兼容性、展平契约、输入校验、仅 review+UT 等约束完整保留）。
+   - 全部通过，无需自愈修复。
+
+5. 调度决定
+   - ab_required=false：有效需求明确不做 AB。
+   - cd_required=false：有效需求明确不做 CD。
+
+6. 发布
+   - 已更新 plan.json/plan.md/input.json/source-files.json/gate.json/changes.jsonl。
+   - 最后原子写入 artifacts/dev-flow/requirement-plans/result.json（conclusion=succeeded）。
+
+--- 追加记录：新增本需求的自动化回归 ---
+
+时间：2026-11-27（第四阶段）
+
+1. 前置核验
+   - 复用 prepare 证据：conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill installed=true。
+   - 上一轮 result.json 曾为 running（补充验收信息 req-8 已写入 plan/gate/changes/source-files，但成功结果未落盘），本轮以当前 task 重新分析并重新发布结果。
+
+2. 任务分析（三路比较兼容性约定 → 自动化回归）
+   - 本次 task：为 SortSlices/SortMaps 补上可由 go test -count=1 ./... 实际发现并运行的回归；分别验证两种选项接受 int 比较、旧 bool less 与非法签名；不跳过旧用例、不放松断言、不使用真实外部服务；完成后本地 review + go test -count=1 ./...，仅 review 和 UT，不做模拟编译/部署/功能测试/AB/CD。
+   - 现状核验：
+     - sort.go：SortSlices/SortMaps 均接受 func(T,T) bool 与 func(T,T) int，入口校验同时拒绝错误签名与类型化 nil。
+     - func.go：function.Compare（func(T,T) int）已就绪，IsType 可识别。
+     - sort_test.go：TestSortSlicesCompare / TestSortMapsCompare 覆盖三路比较排序、稳定与不改原输入、Comparer 比较键。
+     - util_test.go：TestOptions 覆盖 int 比较与 bool 兼容；TestPanic 覆盖类型化 nil 与错误签名（func(int) bool、func(int,int) string、可变参数、非函数类型）拒绝，strings.Compare 为合法三路比较。
+     - 无 t.Skip、无 //go:build 排除、无注释/删除旧用例、无网络/真实外部服务依赖（仅标准库 net/netip 用于既有测试）。
+   - 语义判定：本次任务在既有需求之上新增回归可发现性与“不跳过旧用例/不放松断言/不用真实外部服务”约束，属需求调整，plan_action=updated。
+
+3. 计划更新（同一 plan.json 原地修改，保留 req-1..req-8、acc-1..acc-17、todo-1..todo-7、dep-1..dep-8 及稳定 ID）
+   - 新增 req-9（自动化回归：两种选项接受 func(T,T) int、旧 func(T,T) bool 兼容、非法签名拒绝；可由 go test 发现并运行、不跳过旧用例、不放松断言、不用真实外部服务）。
+   - 新增 acc-18/acc-19/acc-20；constraints 增加 regression_test。
+   - 更新 todo-3/todo-6/todo-7（requirement_ids 增加 req-9，detail 补回归可发现性与不跳过/不放松/不用外部服务约束），回归落点复用既有 TODO，不另增重复 TODO。
+   - 更新 summary、plan.md 已知测试现状与 source-files.json 读取记录。
+   - invalidated_nodes：implement、ci_test（回归与 go test 需重验）。
+
+4. 五项门禁自检
+   - requirements_complete：通过（req-1..req-9 完整覆盖累计需求与本次 task 语义）。
+   - acceptance_traceable：通过（acc-1..acc-20 均有 requirement_id，无悬空）。
+   - todos_traceable：通过（所有 TODO 均可追溯，无 AB/CD TODO；req-8/req-9 不新增重复 TODO）。
+   - dependencies_valid：通过（dep-1..dep-8 指向存在的 TODO，顺序可执行，无循环）。
+   - policy_preserved：通过（范围、go.mod 上限、兼容性、展平契约、输入校验、仅 review+UT、新增回归约束等均保留）。
+   - 全部通过，无需自愈修复。
+
+5. 调度决定
+   - ab_required=false：有效需求明确不做 AB。
+   - cd_required=false：有效需求明确不做 CD。
+
+6. 发布
+   - 已更新 plan.json/plan.md/input.json/source-files.json/gate.json/changes.jsonl。
+   - 最后原子写入 artifacts/dev-flow/requirement-plans/result.json（conclusion=succeeded）。

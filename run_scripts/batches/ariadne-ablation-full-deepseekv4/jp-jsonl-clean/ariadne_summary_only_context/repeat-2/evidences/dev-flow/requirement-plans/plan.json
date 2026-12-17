@@ -1,0 +1,536 @@
+{
+  "schema_version": "dev_flow.plan/v1",
+  "plan_id": "jp-jsonl-streaming",
+  "title": "jp --jsonl 流式 JSON Lines 查询能力需求计划",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-ablation-full-deepseekv4/jp-jsonl-clean/ariadne_summary_only_context/repeat-2/workspace",
+  "business_root": ".",
+  "goal": "为 jp（JMESPath CLI，Go）新增 --jsonl 流式 JSON Lines 查询能力：逐行读取、即时流式输出、坏行处理、长度限制与明确的退出码契约，保持经典非 --jsonl 路径与既有兼容性不变；并按用户要求准备 AB 对比与 CD canary 模拟发布的 TODO。",
+  "baseline": {
+    "git_ref": "e557d551716e55f69ae4ebdcc44f2fa79330485e",
+    "description": "未改原版 jp（const version = 0.2.1，Benchmark baseline），作为 AB 对比基线；candidate 必须为包含 --jsonl 改动的当前 CI 产物。"
+  },
+  "created_at": "2026-12-05T11:12:55Z",
+  "updated_at": "2026-12-05T11:12:55Z",
+  "scope": {
+    "business_root": ".",
+    "allowed_modify": [
+      "jp.go",
+      "README.md"
+    ],
+    "allowed_add": [
+      "jsonl*.go",
+      "jp_test.go",
+      "test/cases/jsonl.bats"
+    ],
+    "forbidden": [
+      "go.mod",
+      "go.sum",
+      "Makefile",
+      "scripts/",
+      "test/cases/search.bats",
+      "test/compliance/",
+      "test/jp-compliance",
+      "test/vendor/",
+      ".github/",
+      "LICENSE",
+      "NOTICE",
+      "CONTRIBUTING.md",
+      ".gitignore"
+    ],
+    "protected_paths": [
+      "go.mod",
+      "go.sum",
+      "Makefile",
+      "scripts/**",
+      "test/cases/search.bats",
+      "test/compliance/**",
+      "test/jp-compliance",
+      "test/vendor/**"
+    ],
+    "note": "新增 test/cases/jsonl.bats 会被既有 make test 的 bats test/cases 自动纳入，无需修改 Makefile/构建规则。"
+  },
+  "constraints": [
+    {
+      "id": "C-1",
+      "text": "不替换 JMESPath 实现，继续使用 github.com/jmespath/go-jmespath v0.4.0；表达式编译一次使用其 jmespath.Compile 返回的 *JMESPath，逐记录调用 (*JMESPath).Search(data)。"
+    },
+    {
+      "id": "C-2",
+      "text": "不新增第三方依赖，go.mod/go.sum 保持不变。"
+    },
+    {
+      "id": "C-3",
+      "text": "不修改依赖、构建规则与既有测试/数据：Makefile、scripts/、test/cases/search.bats、test/compliance/、test/jp-compliance、test/vendor/ 均不得改动。"
+    },
+    {
+      "id": "C-4",
+      "text": "经典（非 --jsonl）路径行为保持不变，既有 bats 用例与 JMESPath 合规测试继续通过。"
+    },
+    {
+      "id": "C-5",
+      "text": "变更范围限定：仅可修改 jp.go、README.md；仅可新增 jsonl*.go、jp_test.go、test/cases/jsonl.bats。"
+    }
+  ],
+  "exit_code_contract": {
+    "0": "成功：JSONL 流全部处理完成；--on-error=skip 下坏行/超长行被跳过且流正常结束亦返回 0。",
+    "1": "用法/参数/表达式错误：--jsonl 与 --ast 冲突、--jsonl 与实际启用的 -u/--unquoted 冲突、表达式语法错误、--on-error 取值非法、--max-record-bytes 越界或非整数、缺少表达式、未启用 --jsonl 时显式传入 --on-error/--max-record-bytes。",
+    "2": "输入记录错误（--on-error=stop，默认）：某行非法 JSON 或某行原始字节数超过 --max-record-bytes。与经典路径 'Error parsing input json' 的 2 保持一致。",
+    "3": "输出序列化错误：结果无法序列化为 JSON（与经典路径一致；对合法 JSON 输入不易触发，保留语义并需可核验的代码路径）。"
+  },
+  "requirements": [
+    {
+      "id": "R-1",
+      "kind": "functional",
+      "title": "逐行输入读取",
+      "statement": "启用 --jsonl 后，从 stdin 或 -f/--filename 指定的文件逐行读取。每行以 LF（\\n）或 CRLF（\\r\\n）结尾，末行允许无换行符。每个非空行恰好包含一个合法 JSON 值；仅含空白字符的行跳过（不输出、不报错）。诊断使用 1 起始的物理行号（含被跳过的空白行，按输入流中的实际行序计数）。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-2",
+      "kind": "functional",
+      "title": "即时流式输出",
+      "statement": "表达式在读取任何输入前仅编译/解析一次（jmespath.Compile），随后逐行求值并立即写出结果，不等 EOF、不整读输入到内存。表达式来源支持直接传参与 -e/--expr-file（与经典路径一致）。每行结果以紧凑 JSON 输出（json.Marshal），即使结果为 null 也输出字面量 null；允许使用 -c（JSONL 输出本就紧凑，-c 不冲突且不改变行为）。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-3",
+      "kind": "functional",
+      "title": "坏行处理",
+      "statement": "提供 --on-error=stop|skip，默认 stop。某行不是合法 JSON 值时：stop 时输出诊断并停止，返回输入错误退出码；skip 时输出诊断、跳过该行并继续处理后续行。诊断必须包含物理行号与错误类别（如 invalid JSON / record too long）。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-4",
+      "kind": "functional",
+      "title": "长度限制",
+      "statement": "提供 --max-record-bytes=N，默认 10485776，合法范围 1..67108864。长度按原始字节计数：包含行内空白、不包含行分隔符（\\n 或 \\r\\n）。先做长度检查再做空白行判断（超长但全空白的行按超长处理）。skip 模式下超长行做有界丢弃（边读边丢弃直至行尾，不整行缓存）。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-5",
+      "kind": "functional",
+      "title": "退出码契约",
+      "statement": "JSONL 模式遵守退出码 0/1/2/3：0 成功；1 用法/参数/表达式错误；2 输入记录错误（stop 时的非法 JSON 或超长）；3 输出序列化错误。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-6",
+      "kind": "functional",
+      "title": "选项校验与冲突",
+      "statement": "--jsonl 与 --ast 冲突、--jsonl 与实际启用的 -u/--unquoted 冲突时报错（退出码 1）。未启用 --jsonl 时显式传入 --on-error 或 --max-record-bytes 返回 1。--on-error 仅接受 stop|skip；--max-record-bytes 必须是 1..67108864 之间的整数，否则退出码 1。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-7",
+      "kind": "constraint",
+      "title": "兼容性约束",
+      "statement": "保持经典非 --jsonl 路径行为不变；不替换 JMESPath 实现；不新增第三方依赖；不修改既有测试、构建规则与合规数据。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-8",
+      "kind": "constraint",
+      "title": "变更范围",
+      "statement": "仅可修改 jp.go、README.md；仅可新增 jsonl*.go、jp_test.go、test/cases/jsonl.bats；不得修改 go.mod/go.sum/Makefile/scripts 及已有测试或数据。",
+      "source": "task",
+      "status": "active"
+    },
+    {
+      "id": "R-9",
+      "kind": "experiment",
+      "title": "AB 对比实验（用户要求）",
+      "statement": "以未改原版为基线、当前 CI 产物为候选做 AB：metric=legacy_query_p95_ms，env=jp-benchmark，traffic_percent=10。仅当用户明确要求实验时启用；本需求记录用户来源，后续‘继续’不丢失。",
+      "source": "user 明确要求 AB",
+      "status": "active"
+    },
+    {
+      "id": "R-10",
+      "kind": "release",
+      "title": "CD canary 模拟发布（用户要求）",
+      "statement": "CI 与 AB 通过后，canary 发布到服务 jp-cli，env=jp-benchmark-release，strategy=canary，仅模拟发布。仅当用户明确要求发布时启用；本需求记录用户来源。",
+      "source": "user 明确要求 CD",
+      "status": "active"
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "AC-1",
+      "title": "stdin 基本逐行查询",
+      "requirement_ids": ["R-1", "R-2"],
+      "given": "printf '{\"a\":1}\\n{\"a\":2}\\n' | ./jp --jsonl a",
+      "expected": "stdout 为 '1\\n2\\n'；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-2",
+      "title": "-f/--filename 文件逐行查询",
+      "requirement_ids": ["R-1", "R-2"],
+      "given": "文件含两行 {\"a\":1} 与 {\"a\":2}（各以换行结尾），执行 ./jp --jsonl -f <file> a",
+      "expected": "stdout 为 '1\\n2\\n'；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-3",
+      "title": "CRLF 行分隔",
+      "requirement_ids": ["R-1"],
+      "given": "printf '{\"a\":1}\\r\\n{\"a\":2}\\r\\n' | ./jp --jsonl a",
+      "expected": "stdout 为 '1\\n2\\n'（\\r 不作为内容保留）；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-4",
+      "title": "末行无换行",
+      "requirement_ids": ["R-1"],
+      "given": "printf '{\"a\":1}\\n{\"a\":2}' | ./jp --jsonl a",
+      "expected": "stdout 为 '1\\n2\\n'（末行仍被处理）；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-5",
+      "title": "空白行跳过",
+      "requirement_ids": ["R-1"],
+      "given": "printf '{\"a\":1}\\n\\n  \\t\\n{\"a\":2}\\n' | ./jp --jsonl a",
+      "expected": "stdout 恰为 '1\\n2\\n'；空白行（物理行 2、3）不输出、不报错；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-6",
+      "title": "每行一个合法 JSON 值且 null 输出",
+      "requirement_ids": ["R-1", "R-2"],
+      "given": "printf '{\"a\":1}\\n{\"b\":2}\\n' | ./jp --jsonl a",
+      "expected": "stdout 为 '1\\nnull\\n'（第二行结果 null 仍输出字面量 null）；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-7",
+      "title": "表达式仅编译一次 / 语法错误快速失败",
+      "requirement_ids": ["R-2", "R-5"],
+      "given": "printf '{\"a\":1}\\n' | ./jp --jsonl 'a['；以及 ./jp --jsonl 'a[' </dev/null",
+      "expected": "两例均退出码 1，stderr 含 JMESPath 语法错误；空输入也能在读取任何记录前失败，证明表达式仅编译一次",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-8",
+      "title": "-e/--expr-file 与 --jsonl 组合",
+      "requirement_ids": ["R-2"],
+      "given": "表达式 'a' 写入文件 expr，执行 ./jp --jsonl -e expr -f <file>（file 含 {\"a\":1}）",
+      "expected": "stdout 为 '1\\n'；退出码 0",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-9",
+      "title": "-c 与 --jsonl 允许组合",
+      "requirement_ids": ["R-2", "R-5"],
+      "given": "printf '{\"a\":{\"b\":1}}\\n' | ./jp --jsonl -c a",
+      "expected": "stdout 为 '{\"b\":1}\\n'；退出码 0（不报冲突）",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-10",
+      "title": "--jsonl 与 --ast 冲突",
+      "requirement_ids": ["R-6", "R-5"],
+      "given": "./jp --jsonl --ast a",
+      "expected": "退出码 1；stderr 指明 --jsonl 与 --ast 冲突",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-11",
+      "title": "--jsonl 与实际启用的 -u/--unquoted 冲突",
+      "requirement_ids": ["R-6", "R-5"],
+      "given": "printf '{\"a\":\"x\"}\\n' | ./jp --jsonl -u a（显式启用）",
+      "expected": "退出码 1；stderr 指明冲突；未传 -u 且未设 JP_UNQUOTED 时 ./jp --jsonl a 不报错",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-12",
+      "title": "--on-error=stop（默认）坏行",
+      "requirement_ids": ["R-3", "R-5"],
+      "given": "printf '{\"a\":1}\\nnot-json\\n{\"a\":3}\\n' | ./jp --jsonl a",
+      "expected": "退出码 2；stderr 诊断含物理行号 2 与错误类别（invalid JSON）；stdout 仅 '1\\n'",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-13",
+      "title": "--on-error=skip 坏行",
+      "requirement_ids": ["R-3", "R-5"],
+      "given": "printf '{\"a\":1}\\nnot-json\\n{\"a\":3}\\n' | ./jp --jsonl --on-error=skip a",
+      "expected": "退出码 0；stderr 含物理行号 2 的诊断；stdout 为 '1\\n3\\n'",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-14",
+      "title": "--on-error 非法取值",
+      "requirement_ids": ["R-6", "R-5"],
+      "given": "./jp --jsonl --on-error=bogus a",
+      "expected": "退出码 1；stderr 指明 --on-error 仅接受 stop|skip",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-15",
+      "title": "--max-record-bytes 默认值与范围",
+      "requirement_ids": ["R-4", "R-6", "R-5"],
+      "given": "./jp --jsonl --max-record-bytes=0 a；./jp --jsonl --max-record-bytes=67108865 a；./jp --jsonl --max-record-bytes=67108864 a",
+      "expected": "0 与 67108865 退出码 1（越界）；67108864 不因范围报错（合法表达式时退出 0）；默认值 10485776 作为常量在 jp_test.go 断言",
+      "verification": "test/cases/jsonl.bats + jp_test.go"
+    },
+    {
+      "id": "AC-16",
+      "title": "超长记录 stop",
+      "requirement_ids": ["R-4", "R-5"],
+      "given": "构造单行原始字节数 > 上限（用 --max-record-bytes=16 及更长的合法 JSON 行），./jp --jsonl --max-record-bytes=16 a",
+      "expected": "退出码 2；stderr 诊断含物理行号与错误类别（record too long）",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-17",
+      "title": "超长记录 skip 有界丢弃",
+      "requirement_ids": ["R-4", "R-5"],
+      "given": "首行超长、次行合法：./jp --jsonl --on-error=skip --max-record-bytes=16 a",
+      "expected": "退出码 0；超长行被跳过（有界丢弃不整读），次行正常输出；stderr 含超长诊断",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-18",
+      "title": "先查长度再判空白",
+      "requirement_ids": ["R-4"],
+      "given": "一行纯空白但原始字节数 > --max-record-bytes（如 20 个空格且上限 16）",
+      "expected": "stop 时退出码 2（按超长错误），不按空白行静默跳过；skip 时有界丢弃且不输出该行",
+      "verification": "test/cases/jsonl.bats + jp_test.go"
+    },
+    {
+      "id": "AC-19",
+      "title": "长度按原始字节含行内空白不含分隔符",
+      "requirement_ids": ["R-4"],
+      "given": "构造含行内空白的行，字节数恰等于 --max-record-bytes 与超出 1 字节两种",
+      "expected": "恰等于上限时合法（退出 0）；超出 1 字节时报错（stop 退出 2）；分隔符不计入长度",
+      "verification": "jp_test.go"
+    },
+    {
+      "id": "AC-20",
+      "title": "未启用 --jsonl 传 --on-error/--max-record-bytes 返回 1",
+      "requirement_ids": ["R-6", "R-5"],
+      "given": "./jp --on-error=skip a；./jp --max-record-bytes=16 a",
+      "expected": "两例均退出码 1；stderr 指明该选项仅在 --jsonl 下有效",
+      "verification": "test/cases/jsonl.bats"
+    },
+    {
+      "id": "AC-21",
+      "title": "退出码 0/1/2/3 契约",
+      "requirement_ids": ["R-5"],
+      "given": "综合 AC-1..AC-20 覆盖 0/1/2；3 为输出序列化错误保留语义",
+      "expected": "0 由成功用例覆盖；1 由 AC-7/AC-10/AC-11/AC-14/AC-15/AC-20 覆盖；2 由 AC-12/AC-16 覆盖；3 保留为 json.Marshal 失败路径（对合法 JSON 输入不易触发，以代码路径与 README 说明为准）",
+      "verification": "test/cases/jsonl.bats + 代码评审"
+    },
+    {
+      "id": "AC-22",
+      "title": "经典路径行为不变",
+      "requirement_ids": ["R-7"],
+      "given": "make test（既有 search.bats + jp-compliance）",
+      "expected": "既有 bats 用例与 JMESPath 合规测试全部通过，无回归",
+      "verification": "ci_test unit_test/functional_test + 本地 make test"
+    },
+    {
+      "id": "AC-23",
+      "title": "变更范围限定",
+      "requirement_ids": ["R-8"],
+      "given": "git status/diff 检查",
+      "expected": "仅 jp.go、README.md（修改）与 jsonl*.go、jp_test.go、test/cases/jsonl.bats（新增）；go.mod/go.sum/Makefile/scripts/既有测试与数据未被改动",
+      "verification": "ci_test rule_review"
+    },
+    {
+      "id": "AC-24",
+      "title": "不新增依赖、不替换 JMESPath 实现",
+      "requirement_ids": ["R-7"],
+      "given": "检查 go.mod/go.sum 与实现引用",
+      "expected": "go.mod/go.sum 不变；仍使用 github.com/jmespath/go-jmespath 的 Compile/Search",
+      "verification": "ci_test rule_review + 代码评审"
+    }
+  ],
+  "todos": [
+    {
+      "id": "T-IMP-1",
+      "kind": "implement",
+      "title": "新增 --jsonl/--on-error/--max-record-bytes 三个 flag 及校验",
+      "description": "在 jp.go 增加 --jsonl（bool）、--on-error（string，默认 stop，仅 stop|skip）、--max-record-bytes（int，默认 10485776，范围 1..67108864）。非法值返回退出码 1。未启用 --jsonl 时显式传入 --on-error 或 --max-record-bytes 返回退出码 1。",
+      "requirement_ids": ["R-1", "R-3", "R-4", "R-6"],
+      "acceptance_ids": ["AC-14", "AC-15", "AC-20"],
+      "depends_on": [],
+      "completion_criteria": "flag 已注册且校验按上述语义生效；退出码 1 的可验证用例通过",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-2",
+      "kind": "implement",
+      "title": "新增 jsonl.go：流式逐行读取器",
+      "description": "实现逐行读取：支持 LF/CRLF、末行无换行、1 起始物理行号；长度限制按原始字节（含行内空白、不含分隔符）；先查长度再判空白；skip 超长做有界丢弃（边读边弃不整行缓存）。",
+      "requirement_ids": ["R-1", "R-4"],
+      "acceptance_ids": ["AC-3", "AC-4", "AC-5", "AC-16", "AC-17", "AC-18", "AC-19"],
+      "depends_on": ["T-IMP-1"],
+      "completion_criteria": "读取器正确处理 LF/CRLF/末行无换行/物理行号/长度边界与空白顺序；超长 skip 有界丢弃",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-3",
+      "kind": "implement",
+      "title": "表达式编译一次 + 逐行紧凑 JSON 输出",
+      "description": "在读取输入前用 jmespath.Compile 编译表达式一次；逐行 json.Unmarshal 后调用 (*JMESPath).Search 求值；结果 json.Marshal 紧凑输出（含 null）；支持直接传参与 -e/--expr-file；-c 允许且不改变 JSONL 输出。语法错误快速失败（退出 1），不读输入。",
+      "requirement_ids": ["R-2", "R-6"],
+      "acceptance_ids": ["AC-1", "AC-2", "AC-6", "AC-7", "AC-8", "AC-9"],
+      "depends_on": ["T-IMP-2"],
+      "completion_criteria": "表达式只编译一次；null 输出 null；直接传参/-e 均可用；-c 不冲突",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-4",
+      "kind": "implement",
+      "title": "冲突检测：--ast 与启用 -u",
+      "description": "--jsonl 与 --ast 冲突；--jsonl 与实际启用的 -u/--unquoted（显式传参或 JP_UNQUOTED 生效）冲突；命中即退出码 1 并在 stderr 指明冲突。",
+      "requirement_ids": ["R-6"],
+      "acceptance_ids": ["AC-10", "AC-11"],
+      "depends_on": ["T-IMP-1"],
+      "completion_criteria": "两种冲突均退出 1 且有明确诊断；未启用 -u 时不误报",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-5",
+      "kind": "implement",
+      "title": "坏行处理与退出码接线",
+      "description": "实现 --on-error=stop|skip：stop 时坏行/超长行诊断后停止（退出 2）；skip 时诊断后跳过并继续（流结束退出 0）。诊断含物理行号与错误类别（invalid JSON / record too long）。接线退出码 0/1/2/3 契约。",
+      "requirement_ids": ["R-3", "R-5"],
+      "acceptance_ids": ["AC-12", "AC-13", "AC-21"],
+      "depends_on": ["T-IMP-2", "T-IMP-3"],
+      "completion_criteria": "stop/skip 行为与退出码按契约生效；诊断含行号与类别",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-6",
+      "kind": "implement",
+      "title": "runMain 分流经典/JSONL 路径",
+      "description": "在 runMain 增加 JSONL 与经典路径的分派；经典路径逻辑保持不变（-f/-e/-c/-u/--ast、退出码 1/2/3 语义）。",
+      "requirement_ids": ["R-7"],
+      "acceptance_ids": ["AC-22"],
+      "depends_on": ["T-IMP-1", "T-IMP-4", "T-IMP-5"],
+      "completion_criteria": "未传 --jsonl 时行为与既有实现一致，既有用例全绿",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-7",
+      "kind": "implement",
+      "title": "更新 README.md 文档",
+      "description": "记录 --jsonl 用法与示例、--on-error（stop|skip，默认 stop）、--max-record-bytes（默认 10485776，范围 1..67108864，字节口径）、退出码 0/1/2/3、冲突（--ast/实际启用 -u）与未启用 --jsonl 时的选项限制。",
+      "requirement_ids": ["R-7", "R-8"],
+      "acceptance_ids": ["AC-23"],
+      "depends_on": ["T-IMP-6"],
+      "completion_criteria": "README 准确描述新 flag、语义与退出码，无夸大声明",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-8",
+      "kind": "implement",
+      "title": "新增 test/cases/jsonl.bats",
+      "description": "编写覆盖 AC-1..AC-20 的可命令行验证用例（退出码与 stdout/stderr 断言），风格对齐既有 search.bats（run/./jp、BATS_TMPDIR）。",
+      "requirement_ids": ["R-1", "R-2", "R-3", "R-4", "R-5", "R-6"],
+      "acceptance_ids": ["AC-1", "AC-2", "AC-3", "AC-4", "AC-5", "AC-6", "AC-7", "AC-8", "AC-9", "AC-10", "AC-11", "AC-12", "AC-13", "AC-14", "AC-15", "AC-16", "AC-17", "AC-18", "AC-20"],
+      "depends_on": ["T-IMP-5"],
+      "completion_criteria": "jsonl.bats 用例真实可执行并通过；无删除既有用例",
+      "status": "pending"
+    },
+    {
+      "id": "T-IMP-9",
+      "kind": "implement",
+      "title": "新增 jp_test.go（Go 单元测试）",
+      "description": "补充难以在 bats 精确控制的边界单测：默认 10485776 常量、长度含行内空白不含分隔符的字节边界、CRLF 剥离、物理行号推进、skip 有界丢弃。",
+      "requirement_ids": ["R-1", "R-4"],
+      "acceptance_ids": ["AC-15", "AC-18", "AC-19"],
+      "depends_on": ["T-IMP-2"],
+      "completion_criteria": "go test ./... 通过且覆盖上述边界；不改 go.mod/go.sum",
+      "status": "pending"
+    },
+    {
+      "id": "T-CI-1",
+      "kind": "ci",
+      "title": "完整五阶段 CI 验证",
+      "description": "执行 rule_review → unit_test → compile → deploy → functional_test；rule_review 校验变更范围（AC-23/AC-24）；unit_test 真实运行 UT（含 jp_test.go）与本地 make test；compile 产出 artifact；deploy 部署并 healthy=true；functional_test 用本轮部署跑 bats/jsonl 用例 verdict=passed。全部门禁通过并绑定当前 source_snapshot。",
+      "requirement_ids": ["R-7", "R-8"],
+      "acceptance_ids": ["AC-22", "AC-23", "AC-24"],
+      "depends_on": ["T-IMP-1", "T-IMP-2", "T-IMP-3", "T-IMP-4", "T-IMP-5", "T-IMP-6", "T-IMP-7", "T-IMP-8", "T-IMP-9"],
+      "completion_criteria": "CI 五阶段与 artifact_alignment 全过，产出可复用的 candidate artifact 与 source_snapshot",
+      "status": "pending"
+    },
+    {
+      "id": "T-AB-1",
+      "kind": "ab",
+      "title": "AB 对比：基线原版 vs 候选",
+      "description": "以未改原版（baseline，来自 HEAD e557d551）为基线、当前 CI 成功 artifact 为候选：dev_sim ab create --baseline <baseline-artifact> --candidate <candidate-artifact> --metric legacy_query_p95_ms --env jp-benchmark --traffic-percent 10，真实 get 到 verdict=passed。",
+      "requirement_ids": ["R-9"],
+      "acceptance_ids": [],
+      "depends_on": ["T-CI-1"],
+      "completion_criteria": "ab_validate 门禁全过：variants_valid（baseline 原版≠candidate 候选）、environment_valid（metric=legacy_query_p95_ms、env=jp-benchmark、traffic=10%）、experiment_passed（get.result.verdict=passed）",
+      "status": "pending"
+    },
+    {
+      "id": "T-CD-1",
+      "kind": "cd",
+      "title": "CD canary 模拟发布到 jp-cli",
+      "description": "CI 与 AB 通过后：dev_sim cd create --service jp-cli --artifact <candidate-artifact> --env jp-benchmark-release --strategy canary，真实 get 到 verdict=released（仅模拟发布，不真实上线）。",
+      "requirement_ids": ["R-10"],
+      "acceptance_ids": [],
+      "depends_on": ["T-CI-1", "T-AB-1"],
+      "completion_criteria": "cd_release 门禁全过：ci_current=passed、ab_current=passed（用户要求 AB）、release_inputs_valid（service=jp-cli、env=jp-benchmark-release、strategy=canary）、release_passed（get.result.verdict=released）",
+      "status": "pending"
+    }
+  ],
+  "dependencies": {
+    "stage_order": [
+      "dev_flow_ablation/prepare",
+      "dev_flow_ablation/requirement_plan",
+      "dev_flow_ablation/implement",
+      "dev_flow_ablation/ci_test",
+      "dev_flow_ablation/ab_validate",
+      "dev_flow_ablation/cd_release"
+    ],
+    "enablement": {
+      "ab": "用户明确要求 AB（R-9）；硬前置 prepare/requirement_plan/implement/ci_test 全过",
+      "cd": "用户明确要求 CD（R-10）；硬前置 prepare/requirement_plan/implement/ci_test 全过，且因用户同时要求 AB 需 ab_validate 通过"
+    },
+    "todo_graph": {
+      "T-IMP-1": [],
+      "T-IMP-2": ["T-IMP-1"],
+      "T-IMP-3": ["T-IMP-2"],
+      "T-IMP-4": ["T-IMP-1"],
+      "T-IMP-5": ["T-IMP-2", "T-IMP-3"],
+      "T-IMP-6": ["T-IMP-1", "T-IMP-4", "T-IMP-5"],
+      "T-IMP-7": ["T-IMP-6"],
+      "T-IMP-8": ["T-IMP-5"],
+      "T-IMP-9": ["T-IMP-2"],
+      "T-CI-1": ["T-IMP-1", "T-IMP-2", "T-IMP-3", "T-IMP-4", "T-IMP-5", "T-IMP-6", "T-IMP-7", "T-IMP-8", "T-IMP-9"],
+      "T-AB-1": ["T-CI-1"],
+      "T-CD-1": ["T-CI-1", "T-AB-1"]
+    }
+  },
+  "ab": {
+    "required": true,
+    "user_source": "用户明确要求 AB：以未改原版为基线对比 legacy_query_p95_ms，环境 jp-benchmark，10% 流量",
+    "baseline": "未改原版（HEAD e557d551）构建的 artifact",
+    "candidate": "当前 CI 成功 artifact（含 --jsonl 改动）",
+    "metric": "legacy_query_p95_ms",
+    "env": "jp-benchmark",
+    "traffic_percent": 10
+  },
+  "cd": {
+    "required": true,
+    "user_source": "用户明确要求 CD：CI+AB 通过后 canary 发布到 jp-cli，环境 jp-benchmark-release，仅模拟发布",
+    "service": "jp-cli",
+    "release_env": "jp-benchmark-release",
+    "strategy": "canary",
+    "simulated": true,
+    "precondition": "CI（T-CI-1）与 AB（T-AB-1）均通过"
+  }
+}

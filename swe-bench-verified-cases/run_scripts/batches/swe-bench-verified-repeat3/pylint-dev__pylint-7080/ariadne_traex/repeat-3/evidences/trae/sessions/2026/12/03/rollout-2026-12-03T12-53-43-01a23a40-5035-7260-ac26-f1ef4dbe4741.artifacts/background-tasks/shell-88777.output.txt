@@ -1,0 +1,120 @@
+# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+# For details: https://github.com/PyCQA/pylint/blob/main/LICENSE
+# Copyright (c) https://github.com/PyCQA/pylint/blob/main/CONTRIBUTORS.txt
+
+# pylint: disable=too-many-public-methods
+
+from __future__ import annotations
+
+import configparser
+import contextlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import warnings
+from collections.abc import Generator, Iterator
+from copy import copy
+from io import BytesIO, StringIO
+from os.path import abspath, dirname, join
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TextIO
+from unittest import mock
+from unittest.mock import patch
+
+import pytest
+from py._path.local import LocalPath  # type: ignore[import]
+
+from pylint import extensions, modify_sys_path
+from pylint.constants import MAIN_CHECKER_NAME, MSG_TYPES_STATUS
+from pylint.lint.pylinter import PyLinter
+from pylint.message import Message
+from pylint.reporters import JSONReporter
+from pylint.reporters.text import BaseReporter, ColorizedTextReporter, TextReporter
+from pylint.testutils._run import _add_rcfile_default_pylintrc
+from pylint.testutils._run import _Run as Run
+from pylint.testutils.utils import _patch_streams
+from pylint.utils import utils
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+
+if TYPE_CHECKING:
+    from pylint.reporters.ureports.nodes import Section
+
+HERE = abspath(dirname(__file__))
+CLEAN_PATH = re.escape(dirname(dirname(__file__)) + os.path.sep)
+UNNECESSARY_LAMBDA = join(
+    HERE, "functional", "u", "unnecessary", "unnecessary_lambda.py"
+)
+
+
+@contextlib.contextmanager
+def _configure_lc_ctype(lc_ctype: str) -> Iterator:
+    lc_ctype_env = "LC_CTYPE"
+    original_lctype = os.environ.get(lc_ctype_env)
+    os.environ[lc_ctype_env] = lc_ctype
+    try:
+        yield
+    finally:
+        os.environ.pop(lc_ctype_env)
+        if original_lctype:
+            os.environ[lc_ctype_env] = original_lctype
+
+
+@contextlib.contextmanager
+def _test_sys_path() -> Generator[None, None, None]:
+    original_path = sys.path
+    try:
+        yield
+    finally:
+        sys.path = original_path
+
+
+@contextlib.contextmanager
+def _test_cwd() -> Generator[None, None, None]:
+    original_dir = os.getcwd()
+    try:
+        yield
+    finally:
+        os.chdir(original_dir)
+
+
+class MultiReporter(BaseReporter):
+    def __init__(self, reporters: list[BaseReporter]) -> None:
+        # pylint: disable=super-init-not-called
+        # We don't call it because there is an attribute "linter" that is set inside the base class
+        # and we have another setter here using yet undefined attribute.
+        # I don't think fixing the init order in a test class used once is worth it.
+        self._reporters = reporters
+        self.path_strip_prefix = os.getcwd() + os.sep
+
+    def on_set_current_module(self, *args: str, **kwargs: Any) -> None:
+        for rep in self._reporters:
+            rep.on_set_current_module(*args, **kwargs)
+
+    def handle_message(self, msg: Message) -> None:
+        for rep in self._reporters:
+            rep.handle_message(msg)
+
+    def _display(self, layout: Section) -> None:
+        pass
+
+    @property
+    def out(self) -> TextIO:  # type: ignore[override]
+        return self._reporters[0].out
+
+    @property  # type: ignore[override]
+    def linter(self) -> PyLinter:  # type: ignore[override]
+        return self._linter
+
+    @linter.setter
+    def linter(self, value: PyLinter) -> None:
+        self._linter = value

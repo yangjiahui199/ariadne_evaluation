@@ -1,0 +1,3 @@
+Done. Added `OrderedSet.__reversed__()` in `django/utils/datastructures.py:28`, delegating to the underlying dict (which preserves insertion order and supports `reversed()` on Python ≥3.8, the project's minimum). Also added a regression test in `tests/utils_tests/test_datastructures.py`.
+
+Verification: `.swe-bench/run-tests` ran all 44 tests in `utils_tests.test_datastructures`, including the new `test_reversed`, all passing.

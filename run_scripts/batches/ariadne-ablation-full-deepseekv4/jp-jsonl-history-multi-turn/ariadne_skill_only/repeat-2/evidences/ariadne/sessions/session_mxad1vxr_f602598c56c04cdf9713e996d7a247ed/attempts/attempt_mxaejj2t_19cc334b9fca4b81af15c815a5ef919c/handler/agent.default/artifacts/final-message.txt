@@ -1,0 +1,37 @@
+已完成子进程级自动回归测试，并完成本地 review 与 UT。
+
+## 本轮改动
+
+新增 `subprocess_test.go`（package main），实现真实二进制子进程级回归：
+
+- `buildJP(t)`：用 `go build -o <t.TempDir()>/jp .` 在临时目录构建真实 JP 二进制，目录由 `t.TempDir()` 自动清理。
+- `startJP`：用 `exec.CommandContext` + `StdinPipe/StdoutPipe/StderrPipe` 启动子进程，带整体超时（15s）防止挂死；`t.Cleanup` 确保任何路径（含失败）都 `cancel + close stdin + Kill + Wait` 及时回收子进程。
+- `wait()`：`sync.Once` 保护仅 `Wait` 一次，非零退出码按 `ExitCode` 返回而非报错。
+- `readLineWithTimeout`：带超时读一行，用于证明流式输出。
+
+新增两条测试：
+1. `TestSubprocessJSONLStreamsBeforeEOF`：启动 `jp --jsonl @`，写入第一条 `{"foo":"bar"}\n` 后**保持 stdin 开启**，断言 5s 内读到首条紧凑输出 `{"foo":"bar"}`；再写入第二条并关闭 stdin，断言剩余输出 `{"foo":"baz"}\n` 且退出码 0 —— 证明流式即时输出。
+2. `TestSubprocessJSONLSkipRecoversAfterOverlong`：启动 `jp --jsonl --on-error skip --max-record-bytes 4 @`，输入超长行 `12345\n`（5 字节 > 4）后跟正常记录 `123\n`，断言 stdout 仅输出 `123`、stderr 含物理行号 `line 1` 与 `exceeds 4 bytes`、最终退出码 2 —— 证明 skip 有界丢弃超长行后恢复并正确报行号。
+
+## 缺陷排查结论
+
+实现本身已满足子进程级要求，两条新测试首次运行即通过，**未发现需要修改 `jp.go` 实现的缺陷**；本轮仅补充测试，未改动实现与既有断言。原测试套件（`jp_test.go`、bats）与旧模式（非 `--jsonl`）均保留、未删除或弱化任何失败断言。
+
+## 验证结果
+
+| 项目 | 结果 |
+|---|---|
+| `gofmt -l jp.go jp_test.go subprocess_test.go` | 无输出 |
+| `go vet ./...` | 通过 |
+| `go test ./...` | `ok github.com/jmespath/jp` |
+| `go test -race ./...` | 通过 |
+| 子进程测试 `-run Subprocess` | 2 条全通过 |
+| `go test -coverprofile=coverage.out ./...` | `ok`，**coverage: 80.5% of statements** |
+| bats CLI 测试 | 27 条全部 ok（1 条原有 skip） |
+| JMESPath compliance 套件 | `OK` |
+
+实测覆盖率 **80.5%**（未设阈值）：`readLine`/`decodeJSONLine` 100%、`runJSONL` 94.4%、`runJSONLStream` 91.3%、`writeAll` 87.5%、`printJSONLInputError` 85.7%；子进程测试通过构建的独立二进制验证，不计入 jp.go 的进程内覆盖率，故覆盖率数值与上轮一致。
+
+## 范围说明
+
+本轮仅新增子进程级回归测试，未执行 CI 编译/部署/功能测试与 AB/CD。改动文件：新增 `subprocess_test.go`（`jp.go`、`jp_test.go`、`test/cases/search.bats` 为本会话此前轮次产物，本轮未改动）。

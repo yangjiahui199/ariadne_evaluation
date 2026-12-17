@@ -1,0 +1,82 @@
+# CodeFlow runner uses only the Python standard library.
+=== run.py head ===
+#!/usr/bin/env python3
+"""Run the dev_flow main sequence with one TraeX process per node."""
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+FLOW = Path(__file__).resolve().parent
+ARTIFACTS = Path("artifacts/dev-flow")
+STAGES = {
+    "prepare": ("prepare", "installation.json"),
+    "requirement_plan": ("requirement-plans", "plan.json"),
+    "implement": ("implementations", "implementation.json"),
+    "ci_test": ("ci-tests", "ci.json"),
+    "ab_validate": ("experiments", "ab.json"),
+    "cd_release": ("releases", "release.json"),
+}
+OPTIONAL = {"ab_validate": "ab", "cd_release": "cd"}
+
+
+def read_object(path):
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return value
+
+
+def result_path(workspace, node):
+    return workspace / ARTIFACTS / STAGES[node][0] / "result.json"
+
+
+def passed_result(workspace, node):
+    path = result_path(workspace, node)
+    try:
+        result = read_object(path)
+        if result.get("conclusion") != "succeeded":
+            raise ValueError(f"{result.get('conclusion', 'missing conclusion')}: {result.get('reason', '')}")
+    except (OSError, ValueError) as exc:
+        raise TurnFailed(f"{node}: result.json has not passed: {path}: {exc}") from exc
+    return result
+
+
+def requested_stages(workspace):
+    result = passed_result(workspace, "requirement_plan")
+    requested = set()
+    for node, section in OPTIONAL.items():
+        flag = f"{section}_required"
+        value = result.get(flag)
+        if type(value) is not bool:
+            raise TurnFailed(f"requirement_plan: result.json must contain boolean {flag}")
+        if value:
+            requested.add(node)
+    return requested
+
+
+def check_prerequisites(node, workspace, requested):
+    for previous in STAGES:
+        if previous == node:
+            break
+        if previous not in OPTIONAL or previous in requested:
+            passed_result(workspace, previous)
+
+
+def make_prompt(node, workspace, task):
+    contract = FLOW / "contracts" / node
+    prompts = contract / "prompts"
+    stage_dir = ARTIFACTS / STAGES[node][0]
+    minimal = {"conclusion": "succeeded"}
+    if node == "requirement_plan":
+        minimal.update(ab_required=False, cd_required=False)
+    parts = [
+        f"""你是固定串行 dev_flow 的当前阶段执行者，只执行 dev_flow/{node}。不要运行其他 Node，也不要另做路由。
+项目根目录：{workspace}
+本阶段定义目录：{contract}

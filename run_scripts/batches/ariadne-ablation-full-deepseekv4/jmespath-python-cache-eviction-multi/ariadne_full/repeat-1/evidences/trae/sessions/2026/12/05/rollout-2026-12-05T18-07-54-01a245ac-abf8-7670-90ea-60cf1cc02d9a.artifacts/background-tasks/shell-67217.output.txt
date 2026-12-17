@@ -1,0 +1,149 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..7b71994 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,3 +1,12 @@
++Unreleased
++==========
++
++* Change the parser cache eviction to a FIFO single-entry policy: when the
++  bounded cache (default maximum 512) overflows, only the oldest inserted
++  entry is evicted, cache hits do not reorder entries, and eviction is
++  race-safe so concurrent eviction contention cannot affect parsed results.
++
++
+ 1.0.1
+ =====
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..560c62e 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -489,8 +487,15 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict a single entry on a FIFO basis.  ``dict`` preserves
++        # insertion order (Python >= 3.7), so ``next(iter(self._CACHE))``
++        # is the oldest inserted entry.  ``pop`` with a default is used so
++        # that concurrent parsers sharing this class-level cache cannot
++        # raise a KeyError when another executor has already removed the
++        # oldest entry.  Each overflow removes at most one entry; it never
++        # does a bulk clear.  Cache hits do not touch this method, so a hit
++        # never reorders the cache.
++        self._CACHE.pop(next(iter(self._CACHE)), None)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..dd34a03 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -304,8 +304,9 @@ class TestParserCaching(unittest.TestCase):
+         compiled2 = []
+         for i in range(parser.Parser._MAX_SIZE + 1):
+             compiled.append(p.parse('foo%s' % i))
+-        # Rerun the test and half of these entries should be from the
+-        # cache but they should still be equal to compiled.
++        # Rerun the parse.  The cache is bounded and keeps only the most
++        # recent _MAX_SIZE expressions via single-entry FIFO eviction, but
++        # every parse must still return a result equal to the first pass.
+         for i in range(parser.Parser._MAX_SIZE + 1):
+             compiled2.append(p.parse('foo%s' % i))
+         self.assertEqual(len(compiled), len(compiled2))
+@@ -313,6 +314,46 @@ class TestParserCaching(unittest.TestCase):
+             [expr.parsed for expr in compiled],
+             [expr.parsed for expr in compiled2])
+ 
++    def test_max_size_is_512(self):
++        self.assertEqual(parser.Parser._MAX_SIZE, 512)
++
++    def test_fifo_evicts_single_oldest_entry(self):
++        p = parser.Parser()
++        p.purge()
++        expressions = ['foo%s' % i for i in range(parser.Parser._MAX_SIZE)]
++        for expression in expressions:
++            p.parse(expression)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
++        # One more expression overflows the cache by exactly one entry: only
++        # the oldest inserted entry is evicted (no bulk clear).
++        p.parse('foo_overflow')
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertNotIn(expressions[0], parser.Parser._CACHE)
++        self.assertIn('foo_overflow', parser.Parser._CACHE)
++        for expression in expressions[1:]:
++            self.assertIn(expression, parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_reorder(self):
++        p = parser.Parser()
++        p.purge()
++        p.parse('a')
++        p.parse('b')
++        # Hitting 'a' must not move it behind 'b' (FIFO, not LRU).
++        p.parse('a')
++        for i in range(parser.Parser._MAX_SIZE - 2):
++            p.parse('fill%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++        self.assertIn('a', parser.Parser._CACHE)
++        self.assertIn('b', parser.Parser._CACHE)
++
++        # Overflow by one: the oldest entry 'a' must be evicted before 'b'.
++        p.parse('overflow')
++        self.assertNotIn('a', parser.Parser._CACHE)
++        self.assertIn('b', parser.Parser._CACHE)
++        self.assertIn('overflow', parser.Parser._CACHE)
++        self.assertEqual(len(parser.Parser._CACHE), parser.Parser._MAX_SIZE)
++
+     def test_cache_purge(self):
+         p = parser.Parser()
+         first = p.parse('foo')
+@@ -326,17 +367,23 @@ class TestParserCaching(unittest.TestCase):
+ 
+     def test_thread_safety_of_cache(self):
+         errors = []
++        results = {}
++        lock = threading.Lock()
+         expressions = [
+             ''.join(random.choice(string.ascii_letters) for _ in range(3))
+             for _ in range(2000)
+         ]
++
+         def worker():
+             p = parser.Parser()
+             for expression in expressions:
+                 try:
+-                    p.parse(expression)
++                    parsed = p.parse(expression)
+                 except Exception as e:
+                     errors.append(e)
++                else:
++                    with lock:
++                        results.setdefault(expression, parsed)
+ 
+         threads = []
+         for i in range(10):
+@@ -347,6 +394,12 @@ class TestParserCaching(unittest.TestCase):
+             thread.join()
+ 
+         self.assertEqual(errors, [])
++        # Cache eviction contention must not change the result: every
++        # returned result must equal a fresh parse of the same expression.
++        fresh_parser = parser.Parser()
++        for expression, parsed in results.items():
++            self.assertEqual(
++                parsed.parsed, fresh_parser._do_parse(expression).parsed)
+ 
+ 
+ class TestParserAddsExpressionAttribute(unittest.TestCase):

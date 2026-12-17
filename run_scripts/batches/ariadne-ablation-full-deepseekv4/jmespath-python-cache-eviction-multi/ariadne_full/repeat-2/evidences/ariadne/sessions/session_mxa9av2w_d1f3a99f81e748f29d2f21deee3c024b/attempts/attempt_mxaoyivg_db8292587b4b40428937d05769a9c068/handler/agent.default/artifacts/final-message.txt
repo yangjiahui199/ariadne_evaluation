@@ -1,0 +1,45 @@
+## 本地规则 review 结论
+
+已逐项核对 `jmespath/parser.py`、`tests/test_parser.py`、`CHANGELOG.rst` 与 `Parser.parse` docstring 的缓存逻辑一致性。**未发现缺陷，本轮不做任何改动。**
+
+### 关键语义 (1)：FIFO 命中不提升优先级（命中不改序）✅
+
+- `parse()` 命中路径为 `cached = self._CACHE.get(expression)` 后直接 `return cached`（`jmespath/parser.py:117-119`）。`dict.get` 不会移动插入序，命中既不删除也不重插。
+- 只有未命中才会经 `_cache_expression()` 在末尾 `self._CACHE[expression] = parsed_result` 写入新键（`jmespath/parser.py:134`），命中从不写回。
+- 淘汰取 `next(iter(self._CACHE))` 即插入序首键（最早项），`jmespath/parser.py:541`，纯 FIFO、非 LRU。
+- 回归：`test_cache_evicts_oldest_entry_in_fifo_order`（`[a,b,c]→[b,c,d]→[c,d,e]`）与 `test_cache_hit_does_not_reorder_entries`（反复命中 `a`/`b` 后顺序仍 `[a,b,c]`，且 `a` 仍为下一个被淘汰项）覆盖该语义。
+
+### 关键语义 (2)：淘汰失败直接返回、不写回、不撑大缓存 ✅
+
+- `_cache_expression()`：`len(_CACHE) >= _MAX_SIZE` 时先 `_free_cache_entries()`，返回 `False` 则 `return`，不执行 `self._CACHE[expression] = parsed_result`（`jmespath/parser.py:131-134`）；`parse()` 随后正常 `return parsed_result`。
+- `_free_cache_entries()`（`jmespath/parser.py:533-549`）三类竞态均返回 `False`：
+  - 缓存已空 → `next(iter(...))` 抛 `StopIteration`，被 `except (StopIteration, RuntimeError)` 捕获；
+  - 迭代期间缓存变更 → `RuntimeError` 同样被捕获；
+  - 键已并发删除 → `self._CACHE.pop(oldest_key, None)` 返回 `None`（缓存从不存 `None`）判为失败，无 `KeyError`。
+- 边界：因 `pop` 用默认值 `None`，且三类失败都不写回，缓存容量不会超过 `_MAX_SIZE`；`purge()` 仍为 `cls._CACHE.clear()`，整体清空只由公开 `purge()` 触发。
+- 回归：`test_eviction_ignores_empty_cache` / `test_eviction_ignores_oldest_key_already_removed` / `test_eviction_ignores_cache_mutation_during_iteration` / `test_parse_returns_result_when_eviction_races`，以及 `TestParserEvictionRaceRegression` 的三个用例（断言返回 `ast.field('c')`、`'c'` 不在 `_CACHE`、缓存仍为 `['a','b']`）。
+
+### 说明一致性
+
+`CHANGELOG.rst`（Unreleased 三条）、`parse()` docstring（FIFO 不改序 + 竞态跳过写回不撑大）与实现、测试均一一对应，无相互矛盾。`import random` 移除经全文确认无残留引用，依赖与公开 API 不变。
+
+### 一个非阻塞观察（未改动）
+
+`jmespath/parser.py:71-72` 类级注释仍写 "The _MAX_SIZE most recent expressions are cached"（"most recent" 偏 LRU 措辞）。该注释为改动前既有内容、不在本轮 diff 内，且不影响两点关键语义正确性；按「未发现缺陷则本轮不改动」的要求，本轮不修改。
+
+## 单元测试执行记录
+
+**命令**：`python3 -m unittest tests.test_parser tests.test_search`
+
+**退出码**：`0`
+
+**结果**：
+```
+...........................................................s..
+----------------------------------------------------------------------
+Ran 62 tests in 0.134s
+
+OK (skipped=1)
+```
+
+本轮仅做本地规则 review 与单元测试，未执行模拟编译、部署、功能测试、AB/CD 或覆盖率。

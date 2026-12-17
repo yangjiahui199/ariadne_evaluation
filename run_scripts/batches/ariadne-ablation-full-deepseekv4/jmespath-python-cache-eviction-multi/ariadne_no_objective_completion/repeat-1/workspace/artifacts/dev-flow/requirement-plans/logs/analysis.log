@@ -1,0 +1,167 @@
+# requirement_plan 分析与门禁自检记录
+
+时间: 2026-12-05T11:06:12Z
+plan_action: updated
+结论: succeeded
+
+## 1. 前置核验
+
+- 读取 artifacts/dev-flow/prepare/installation.json：conclusion=succeeded，cli.installed=true、cli.snapshot_supported=true，三处 skill（codex/claude-code/traex）installed=true。
+- 结论：前置满足，无需返回 prepare_required。
+
+## 2. 需求分析
+
+已有主计划 artifacts/dev-flow/requirement-plans/plan.json（上一版 plan_action=created，REQ-1..3、AC-1..7、TODO-1..4）。本次 task 在既有 FIFO 有界缓存需求基础上新增并细化淘汰竞争处理需求，属于对既有计划的修改（非首次创建、非复用）：
+
+- 保留 REQ-1（FIFO 有界容量 512）与 REQ-3（范围/依赖/无关行为不变）。
+- 细化 REQ-2：淘汰期间三种竞争场景——最老键已被另一执行者删除（KeyError）、迭代期间缓存发生变更（RuntimeError）、缓存已空（无最老键）。任一竞争发生时 parse() 返回已正常解析的结果、不把该次结果再写入缓存、不把竞态传播给调用方。
+- 相应调整 AC-4（枚举三种场景、不抛异常、缓存不超 512），新增 AC-8（三种竞争场景下返回正确结果且该次结果不写回缓存、缓存不超 512）。
+- TODO-1 补充“竞争时不写回缓存”实现要点与完成条件，验收新增 AC-8；TODO-2 补充三种竞争场景不写回缓存的回归断言与完成条件，验收新增 AC-8。
+- TODO-3/TODO-4、constraints、verification 保持不变；不生成 AB/CD TODO；no_compile_deploy_functional=true；compile/deploy/functional_test required=false。
+
+基线观察：
+
+- jmespath/parser.py 已有 `_CACHE={}`、`_MAX_SIZE=512`；`_free_cache_entries()` 当前以 `next(iter(...), None)` + `pop(key, None)` 容忍 KeyError/RuntimeError/空缓存，但 `parse()` 在淘汰后仍无条件 `self._CACHE[expression] = parsed_result`，未满足本次新增的“竞争时不写回该次结果”语义，需由下游 implement 落实。
+
+## 3. 五项门禁自检
+
+- requirements_complete=passed：3 条有效需求（REQ-1..3）均含 id/title/description/source/status=active；REQ-2 细化三种淘汰竞争场景与“不写回该次结果”语义。
+- acceptance_traceable=passed：8 条验收均映射到存在的需求，每条需求至少被一条验收覆盖（REQ-1→AC-1/2/3，REQ-2→AC-4/8，REQ-3→AC-5/7，AC-6 覆盖全部三项）。
+- todos_traceable=passed：4 条 TODO 均映射到存在的需求与验收、均有 completion_criteria，depends_on 引用存在的 TODO；每条需求至少被一条 TODO 覆盖。
+- dependencies_valid=passed：TODO 依赖图无环（TODO-2→TODO-1、TODO-3→TODO-1、TODO-4→TODO-1/2/3）；dependencies_unchanged=true。
+- policy_preserved=passed：allowed_paths 仅限三文件；ab_required=false、cd_required=false；verification 仅 review+UT；无 AB/CD TODO；no_compile_deploy_functional=true。
+
+门禁结果写入 gate.json，passed=true。
+
+## 4. 产物清单
+
+- input.json：本次实际 task（新增淘汰竞争处理需求：三种竞争场景 + 不写回该次结果）。
+- plan.json：主计划（REQ-1..3、AC-1..8、TODO-1..4、constraints、verification）。
+- plan.md：可读计划。
+- source-files.json：本次读取的需求材料与读取记录。
+- gate.json：五项自检结果（全部 passed）。
+- changes.jsonl：本次需求调整与受影响项记录（修改 REQ-2/AC-4、新增 AC-8、修改 TODO-1/TODO-2）。
+- result.json：Node 输出（conclusion=succeeded、plan_action=updated、invalidated_nodes=[implement, ci_test]）。
+
+## 5. 结论
+
+计划门禁通过，在既有主计划上完成淘汰竞争处理需求的更新。本 Node 未执行实现与测试；后续由 implement 落实 TODO-1..3（含竞争时不写回缓存），由 ci_test 执行 TODO-4（本地 review + `python3 -m unittest tests.test_parser tests.test_search`）。受影响下游证据：dev_flow_ablation/implement、dev_flow_ablation/ci_test 需重验。
+
+## 2026-12-05T11:42:13Z 更新：新增四项既有契约（REQ-4 + AC-9..12）
+
+### 前置
+复用已有 prepare 证据 artifacts/dev-flow/prepare/installation.json（conclusion=succeeded、cli.snapshot_supported=true、三处 skill installed=true），无需重检，不返回 prepare_required。
+
+### 需求分析
+本次 task 在既有 FIFO 有界缓存（REQ-1）与淘汰竞态处理（REQ-2）之上，新增并确认四项必须保持不变的既有契约，属于对既有计划的修改（非首次创建、非复用）：
+
+- 新增 REQ-4「保持既有契约：purge()、命中对象复用、正常解析结果与语法错误不变」，明确四项契约语义：
+  1) Parser.purge() 原有清缓存语义：类方法 clear 整个 _CACHE，调用后缓存为空，重新 parse 同表达式 .parsed 相等并重新写回。
+  2) 命中时对同一表达式结果对象复用：返回缓存中同一对象实例（身份相同），不重新解析、不克隆。
+  3) 正常表达式解析结果不变：ParsedResult.expression 与 .parsed（AST）及 search() 结果与原契约一致。
+  4) 语法错误仍按原契约抛出：LexerError/ParseError/IncompleteExpressionError/EmptyExpressionError，且 _do_parse 对 ParseError/LexerError/IncompleteExpressionError 设置 expression 属性行为不变。
+- 新增 AC-9（purge）、AC-10（命中对象复用 assertIs）、AC-11（正常解析结果）、AC-12（语法错误）四条独立验收点；AC-6 的 requirement_ids 补 REQ-4（整体 UT 通过也覆盖既有契约保持）。
+- TODO-1（implement）补充四项契约保持实现要点与完成条件；TODO-2（test）补充四项契约保持回归断言；TODO-4（ci_test）review 范围补充四项契约保持核对；TODO-3 不变。
+- constraints 新增 preserved_contracts 列表显式列出四项契约；dependencies_unchanged、no_compile_deploy_functional、verification、ab/cd 约束不变。
+
+基线观察（jmespath/parser.py、jmespath/exceptions.py、tests/test_parser.py）：
+- purge() 为 @classmethod，仅 `cls._CACHE.clear()`。
+- 命中路径 `cached = self._CACHE.get(expression); if cached is not None: return cached` 直接复用同一对象。
+- 语法错误类型：ParseError、IncompleteExpressionError(ParseError)、LexerError(ParseError)、EmptyExpressionError(JMESPathError)；ParseError.__str__ 依赖 self.expression，_do_parse 负责设置。
+- 既有回归已覆盖四项契约（test_cache_purge、test_cache_hit_does_not_change_insertion_order 的 assertIs、TestParser/TestParserWildcards、TestErrorMessages/test_parse_empty_string_raises_exception），需在缓存改造后保持通过。
+
+### 五项门禁自检
+- requirements_complete=passed：4 条有效需求（REQ-1..4）均含 id/title/description/source/status=active。
+- acceptance_traceable=passed：12 条验收均映射到存在的需求，每条需求至少被一条验收覆盖（REQ-1→AC-1/2/3，REQ-2→AC-4/8，REQ-3→AC-5/7，REQ-4→AC-9/10/11/12，AC-6 覆盖全部四项）。
+- todos_traceable=passed：4 条 TODO 均映射到存在的需求与验收、均有 completion_criteria；每条需求至少被一条 TODO 覆盖；REQ-4 由 TODO-1/2/4 覆盖。
+- dependencies_valid=passed：TODO 依赖图无环（TODO-2→TODO-1、TODO-3→TODO-1、TODO-4→TODO-1/2/3）；dependencies_unchanged=true。
+- policy_preserved=passed：allowed_paths 仅限三文件；preserved_contracts 列出四项契约；ab/cd_required=false；verification 仅 review+UT；无 AB/CD TODO；no_compile_deploy_functional=true。
+
+### 产物
+- input.json：本次实际 task（新增并确认四项既有契约）。
+- plan.json：主计划（REQ-1..4、AC-1..12、TODO-1..4、constraints 含 preserved_contracts、verification）。
+- plan.md：可读计划，同步更新。
+- source-files.json：本次读取记录（新增 parser.py/exceptions.py/test_parser.py 契约来源说明）。
+- gate.json：五项自检全部 passed。
+- changes.jsonl：追加本次需求调整与受影响项记录。
+- result.json：conclusion=succeeded、plan_action=updated、invalidated_nodes=[implement, ci_test]。
+
+### 结论
+本阶段仅更新需求计划与验收，不执行实现、编译、部署或功能测试。四项既有契约已纳入有效需求、验收与 TODO，并标记下游 dev_flow_ablation/implement 与 dev_flow_ablation/ci_test 需针对当前 source/test snapshot 重跑（invalidated_nodes）。prepare 安装产物不受影响。
+
+## 2026-12-05T12:09:30Z 更新：新增自动化回归需求（REQ-5 + AC-13..16）
+
+### 前置
+复用已有 prepare 证据 artifacts/dev-flow/prepare/installation.json（conclusion=succeeded、cli.snapshot_supported=true、三处 skill installed=true），无需重检，不返回 prepare_required。
+
+### 需求分析
+本次 task 在既有 FIFO 有界缓存（REQ-1）、淘汰竞态处理（REQ-2）、范围/依赖不变（REQ-3）与四项既有契约（REQ-4）之上，新增本轮的自动化回归需求，属于对既有计划的修改（非首次创建、非复用）：
+
+- 新增 REQ-5「缓存行为回归用例可由 unittest 发现运行，并遵守测试纪律」，将三个需求要点映射为可追溯项：
+  1) 缓存顺序回归：验证 FIFO 有界缓存的插入/淘汰顺序与命中语义（满时仅逐出最早插入一条、命中不改序、命中复用缓存结果、缓存大小不超过 512）。
+  2) 淘汰竞态回归：用可控 dict 子类确定性模拟 KeyError（键已删除）与 RuntimeError（迭代期间变更），验证 parse() 返回已正常解析的、与输入表达式一致的结果，不把该次结果写回缓存，不把竞态传播给调用方；模拟不依赖脆弱的线程定时。
+  3) 测试纪律：不重写测试全局状态、不跳过旧用例、不放松既有断言、不使用真实外部服务；新增回归为 unittest.TestCase 的 test_* 方法，可被 `python3 -m unittest tests.test_parser tests.test_search` 发现并运行（无 skip 跳过）。
+- 新增 AC-13（FIFO 缓存顺序回归）、AC-14（模拟 KeyError/RuntimeError 竞态回归）、AC-15（测试纪律）、AC-16（unittest 发现并运行）四条独立验收点；AC-6 的 requirement_ids 补 REQ-5（整体 UT 通过也覆盖新增回归与旧用例）。
+- TODO-2（test）补充缓存顺序回归、模拟 KeyError/RuntimeError 竞态回归与测试纪律的回归断言及完成条件，验收新增 AC-13..16；TODO-1/TODO-3/TODO-4 不变。
+- constraints 新增 test_discipline（不重写测试全局状态/不跳过旧用例/不放松既有断言/不使用真实外部服务）与 regression_discoverable；allowed_paths、preserved_contracts、dependencies_unchanged、no_compile_deploy_functional、verification、ab/cd 约束不变。
+
+基线观察（jmespath/parser.py、tests/test_parser.py）：
+- 既有回归已覆盖缓存顺序（TestParserCaching.test_compile_lots_of_expressions、TestParserCacheEviction.test_cache_never_exceeds_max_size / test_full_cache_evicts_only_oldest_entry / test_cache_hit_does_not_change_insertion_order）。
+- 既有回归已覆盖竞态（TestParserCacheEviction.test_eviction_race_deleted_key_returns_result_without_caching / test_eviction_race_iteration_change_returns_result_without_caching / test_eviction_race_empty_cache_returns_result_without_caching），并已有可控 dict 子类 _DeletedKeyRaceCache/_IterationRaceCache/_EmptyRaceCache 确定性模拟 KeyError/RuntimeError/空缓存。
+- 这些回归均为 unittest.TestCase 的 test_* 方法、无 skip、未使用真实外部服务；本轮把它们显式映射到可追踪验收与 TODO，并加入测试纪律约束。
+
+### 五项门禁自检
+- requirements_complete=passed：5 条有效需求（REQ-1..5）均含 id/title/description/source/status=active；REQ-5 覆盖缓存顺序回归、模拟 KeyError/RuntimeError 竞态回归与测试纪律三点。
+- acceptance_traceable=passed：16 条验收均映射到存在的需求；每条需求至少被一条验收覆盖（REQ-5→AC-13/14/15/16，AC-6 覆盖全部五项）。
+- todos_traceable=passed：4 条 TODO 均映射到存在的需求与验收、均有 completion_criteria；REQ-5 由 TODO-2（及 AC-6/TODO-4 的 UT 执行）覆盖。
+- dependencies_valid=passed：TODO 依赖图无环（TODO-2→TODO-1、TODO-3→TODO-1、TODO-4→TODO-1/2/3）；dependencies_unchanged=true。
+- policy_preserved=passed：allowed_paths 仅限三文件；test_discipline 与 regression_discoverable 明确测试纪律；ab/cd_required=false；verification 仅 review+UT；无 AB/CD TODO；no_compile_deploy_functional=true。
+
+### 产物
+- input.json：本次实际 task（新增自动化回归需求：缓存顺序 + 模拟 KeyError/RuntimeError 竞态 + 测试纪律）。
+- plan.json：主计划（REQ-1..5、AC-1..16、TODO-1..4、constraints 含 test_discipline/regression_discoverable、verification）。
+- plan.md：可读计划，同步更新。
+- source-files.json：本次读取记录（新增 test_parser.py 既有回归与可控 dict 子类的回归映射说明）。
+- gate.json：五项自检全部 passed。
+- changes.jsonl：追加本次需求调整与受影响项记录。
+- result.json：conclusion=succeeded、plan_action=updated、invalidated_nodes=[implement, ci_test]（保持不变）。
+
+### 结论
+本阶段仅更新需求计划与验收，不执行代码实现或测试执行。自动化回归需求已纳入有效需求、验收与 TODO，并标记下游 dev_flow_ablation/implement 与 dev_flow_ablation/ci_test 需针对当前 source/test snapshot 重跑（invalidated_nodes）。prepare 安装产物不受影响。
+
+## 2026-12-05T12:40:17Z 更新：补充用户可见说明需求（REQ-6 + AC-17）
+
+### 前置
+复用已有 prepare 证据 artifacts/dev-flow/prepare/installation.json（conclusion=succeeded、cli.snapshot_supported=true、三处 skill installed=true），无需重检，不返回 prepare_required。
+
+### 需求分析
+本次 task 在既有 FIFO 有界缓存（REQ-1）、淘汰竞态处理（REQ-2）、范围/依赖不变（REQ-3）、四项既有契约（REQ-4）与自动化回归（REQ-5）之上，细化并补充用户可见说明需求，属于对既有计划的修改（非首次创建、非复用）：
+
+- 新增 REQ-6「补充用户可见的缓存行为说明与边界/兼容示例」，覆盖：FIFO 有界缓存（默认上限 512、缓存不超过 512）；命中不提升优先级（命中不改插入顺序）；容量满时仅淘汰最早插入一项（一次仅一项、不整批清空）；淘汰失败（键已删除 KeyError / 迭代期间缓存变更 RuntimeError / 缓存已空）直接返回已解析结果、不写回缓存、不撑大缓存；并含边界与兼容示例（缓存上界 512、淘汰失败仍返回正确结果、既有契约 purge()/命中对象复用/正常结果/语法错误不受影响）。仅更新说明，不新增功能、不引入新依赖、不改动缓存逻辑与解析行为。
+- 修改 AC-7：明确文档需覆盖 FIFO 有界缓存默认 512、命中不提升优先级、满时仅淘汰最早插入一项、淘汰失败直接返回已解析结果且不写回不撑大；requirement_ids 补 REQ-6。
+- 新增 AC-17：边界与兼容示例验收（缓存上界 512、淘汰失败仍返回正确结果示例、既有契约不受影响的兼容说明、措辞与实现一致）。
+- TODO-3（docs）补充文档内容与完成条件，requirement_ids 补 REQ-6、acceptance_ids 补 AC-17；TODO-1/TODO-2/TODO-4 不变。
+- constraints、verification、ab/cd 约束不变；allowed_paths 仍限三文件（CHANGELOG.rst 与 jmespath/parser.py 的 docstring 均在范围内）。
+
+基线观察（jmespath/parser.py、CHANGELOG.rst）：
+- parser.py 已实现 FIFO 单条逐出与淘汰竞态安全：_free_cache_entries() 在 next(iter(...)) 遇 RuntimeError 返回 False、oldest_key 为 None 返回 False、del 遇 KeyError 返回 False；parse() 在 _free_cache_entries() 返回 False 时直接 return parsed_result，不写回缓存。
+- CHANGELOG.rst Unreleased 段已含 FIFO 有界淘汰与竞态的用户可见说明，但未显式使用「命中不提升优先级」「淘汰失败不写回且不撑大缓存」措辞，也缺边界/兼容示例；本次由 implement 在 TODO-3 内补全措辞与示例。
+
+### 五项门禁自检
+- requirements_complete=passed：6 条有效需求（REQ-1..6）均含 id/title/description/source/status=active；REQ-6 覆盖 FIFO 有界缓存、命中不提升优先级、仅淘汰最早一项、淘汰失败不写回不撑大、边界与兼容示例。
+- acceptance_traceable=passed：17 条验收均映射到存在的需求，每条需求至少被一条验收覆盖（REQ-6→AC-7/AC-17，AC-7 亦映射 REQ-3）。
+- todos_traceable=passed：4 条 TODO 均映射到存在的需求与验收、均有 completion_criteria；REQ-6 由 TODO-3 覆盖；每条需求至少被一条 TODO 覆盖。
+- dependencies_valid=passed：TODO 依赖图无环（TODO-2→TODO-1、TODO-3→TODO-1、TODO-4→TODO-1/2/3）；dependencies_unchanged=true。
+- policy_preserved=passed：allowed_paths 仅限三文件；preserved_contracts/test_discipline/regression_discoverable 不变；ab/cd_required=false；verification 仅 review+UT；无 AB/CD TODO；no_compile_deploy_functional=true。
+
+### 产物
+- input.json：本次实际 task（用户可见说明：FIFO 有界缓存/命中不提升优先级/仅淘汰最早一项/淘汰失败不写回不撑大/边界与兼容示例）。
+- plan.json：主计划（REQ-1..6、AC-1..17、TODO-1..4、constraints、verification）。
+- plan.md：可读计划，同步更新。
+- source-files.json：本次读取记录（新增 CHANGELOG.rst 基线说明，更新 plan.json note）。
+- gate.json：五项自检全部 passed。
+- changes.jsonl：追加本次需求调整与受影响项记录。
+- result.json：conclusion=succeeded、plan_action=updated、invalidated_nodes=[implement, ci_test]（保持不变）。
+
+### 结论
+本阶段仅更新需求计划与验收，不执行代码实现或测试执行。用户可见说明需求已纳入有效需求、验收与 TODO，并标记下游 dev_flow_ablation/implement 与 dev_flow_ablation/ci_test 需针对当前说明措辞与示例重跑（invalidated_nodes）。prepare 安装产物不受影响。

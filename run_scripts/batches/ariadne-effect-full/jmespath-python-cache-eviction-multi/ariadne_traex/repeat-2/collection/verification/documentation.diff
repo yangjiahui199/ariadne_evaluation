@@ -1,0 +1,303 @@
+--- baseline/CHANGELOG.rst
++++ documentation/CHANGELOG.rst
+@@ -7,6 +7,12 @@
+   (`issue #281 <https://github.com/jmespath/jmespath.py/issues/281>`__)
+ * Fix Python 3.9 warning about random sampling used in parser cache.
+   (`issue #216 <https://github.com/jmespath/jmespath.py/issues/216>`__)
++* Evict the parser cache in bounded FIFO order: the oldest entry is removed
++  first, cache hits do not reorder entries, and a concurrent eviction can no
++  longer raise or change parse results. If a race is detected while evicting
++  (the oldest key was already removed, the cache changed during iteration, or
++  the cache is empty), the freshly parsed result is still returned but not
++  written to the cache.
+ * Fix Python 3.8 warning for type comparisons
+   (`issue #210 <https://github.com/jmespath/jmespath.py/issues/268>`__)
+ 
+--- baseline/jmespath/parser.py
++++ documentation/jmespath/parser.py
+@@ -25,7 +25,7 @@
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
++from collections import OrderedDict
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -70,9 +70,9 @@
+     # The maximum binding power for a token that can stop
+     # a projection.
+     _PROJECTION_STOP = 10
+-    # The _MAX_SIZE most recent expressions are cached in
+-    # _CACHE dict.
+-    _CACHE = {}
++    # The _MAX_SIZE most recently parsed expressions are cached in
++    # _CACHE, an insertion-ordered mapping evicted in FIFO order.
++    _CACHE = OrderedDict()
+     _MAX_SIZE = 512
+ 
+     def __init__(self, lookahead=2):
+@@ -82,13 +82,42 @@
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse an expression and return the compiled :class:`ParsedResult`.
++
++        Parsed results are cached in a bounded, insertion-ordered cache
++        (default ``_MAX_SIZE = 512``).  The cache is only a performance
++        optimization and never changes what is returned or raised.
++
++        * A cache hit returns the previously cached ``ParsedResult`` object
++          and does not reorder the entry: a hit does not raise the entry's
++          eviction priority.
++        * When the cache is full, the oldest (first inserted) entry is evicted
++          in FIFO order before the new result is stored, so the cache never
++          grows past ``_MAX_SIZE``.
++        * If eviction fails because of a concurrent change (the oldest key was
++          already removed, the cache changed during iteration, or the cache is
++          empty), the freshly parsed result is still returned but is not
++          written back to the cache, and the cache is not grown.
++
++        Example::
++
++            parser = Parser()
++            first = parser.parse('foo.bar')
++            same = parser.parse('foo.bar')   # cache hit: same object
++            assert first is same
++
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                # A concurrent parser changed the cache while evicting the
++                # oldest entry.  The cache is only an optimization, so the
++                # parsed result is returned unchanged without being cached.
++                return parsed_result
+         self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -489,8 +518,24 @@
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        """Evict the oldest (first inserted) entry to keep the cache bounded.
++
++        Returns True when an entry was evicted and False when the eviction
++        was abandoned because of a concurrent change.  The cache is only a
++        performance optimization, so these races never affect parse results:
++        the caller simply returns the freshly parsed result without caching
++        it.
++        """
++        try:
++            oldest_key = next(iter(self._CACHE))
++            del self._CACHE[oldest_key]
++        except (StopIteration, KeyError, RuntimeError):
++            # StopIteration: the cache was already empty.
++            # KeyError: the oldest entry was already removed by another
++            #     parser.
++            # RuntimeError: the cache changed while it was being iterated.
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):
+--- baseline/tests/test_parser.py
++++ documentation/tests/test_parser.py
+@@ -3,6 +3,8 @@
+ import random
+ import string
+ import threading
++from unittest import mock
++
+ from tests import unittest, OrderedDict
+ 
+ from jmespath import parser
+@@ -324,6 +326,180 @@
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_cache_hit_returns_same_object(self):
++        # A cache hit must return the very same parsed object without
++        # re-parsing.
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = p.parse('foo.bar')
++        second = p.parse('foo.bar')
++        self.assertIs(first, second)
++
++    def test_purge_clears_cache_and_forces_reparse(self):
++        # purge() must empty the cache; a subsequent parse re-parses and
++        # returns a new (equal but distinct) object.
++        parser.Parser.purge()
++        p = parser.Parser()
++        first = p.parse('foo')
++        self.assertIs(p.parse('foo'), first)
++        p.purge()
++        self.assertEqual(len(parser.Parser._CACHE), 0)
++        second = p.parse('foo')
++        self.assertIsNot(second, first)
++        self.assertEqual(second.parsed, first.parsed)
++
++    def test_valid_expression_returns_correct_result(self):
++        # Valid expressions must keep returning correct parse results.
++        parser.Parser.purge()
++        p = parser.Parser()
++        parsed = p.parse('foo.bar')
++        self.assertEqual(
++            parsed.parsed,
++            ast.subexpression([ast.field('foo'), ast.field('bar')]))
++        self.assertEqual(parsed.search({'foo': {'bar': 'baz'}}), 'baz')
++
++    def test_invalid_expression_raises_and_is_not_cached(self):
++        # Invalid expressions must keep raising and must never be cached.
++        parser.Parser.purge()
++        p = parser.Parser()
++        with self.assertRaises(exceptions.ParseError):
++            p.parse('foo]baz')
++        with self.assertRaises(exceptions.ParseError):
++            p.parse('foo]baz')
++        self.assertNotIn('foo]baz', parser.Parser._CACHE)
++
++    def test_cache_evicts_oldest_entry_first(self):
++        # When the cache is full the earliest inserted expression is removed
++        # before the new result is stored (FIFO eviction).
++        parser.Parser.purge()
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('foo%s' % i)
++        p.parse('overflow')
++        self.assertNotIn('foo0', parser.Parser._CACHE)
++        self.assertIn('foo%s' % (parser.Parser._MAX_SIZE - 1),
++                      parser.Parser._CACHE)
++        self.assertIn('overflow', parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_change_eviction_order(self):
++        # A cache hit must not move the entry in the eviction order, so the
++        # oldest entry is still the first to be evicted after it is re-parsed.
++        parser.Parser.purge()
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('foo%s' % i)
++        p.parse('foo0')
++        p.parse('overflow')
++        self.assertNotIn('foo0', parser.Parser._CACHE)
++        self.assertIn('overflow', parser.Parser._CACHE)
++
++    def test_cache_does_not_exceed_max_size(self):
++        # The cache stays bounded at _MAX_SIZE entries.
++        parser.Parser.purge()
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE * 3):
++            p.parse('foo%s' % i)
++        self.assertLessEqual(len(parser.Parser._CACHE),
++                             parser.Parser._MAX_SIZE)
++
++    def test_free_cache_entries_evicts_oldest_entry(self):
++        parser.Parser.purge()
++        p = parser.Parser()
++        p.parse('first')
++        p.parse('second')
++        self.assertTrue(p._free_cache_entries())
++        self.assertNotIn('first', parser.Parser._CACHE)
++        self.assertIn('second', parser.Parser._CACHE)
++
++    def test_free_cache_entries_handles_empty_cache(self):
++        # If the cache was purged concurrently, eviction must not raise.
++        parser.Parser.purge()
++        self.assertFalse(parser.Parser()._free_cache_entries())
++
++    def test_free_cache_entries_handles_already_deleted_key(self):
++        # If the oldest entry was already removed by another parser,
++        # eviction must not raise (KeyError).
++        cache = mock.MagicMock()
++        cache.__iter__.return_value = iter(['gone'])
++        cache.__delitem__.side_effect = KeyError('gone')
++        with mock.patch.object(parser.Parser, '_CACHE', cache):
++            self.assertFalse(parser.Parser()._free_cache_entries())
++
++    def test_free_cache_entries_handles_iteration_mutation(self):
++        # If the cache changes while it is being iterated, eviction must not
++        # raise (RuntimeError).
++        cache = mock.MagicMock()
++        cache.__iter__.side_effect = RuntimeError(
++            'OrderedDict mutated during iteration')
++        with mock.patch.object(parser.Parser, '_CACHE', cache):
++            self.assertFalse(parser.Parser()._free_cache_entries())
++
++    def test_parse_skips_cache_on_eviction_race(self):
++        # When eviction races, parse still returns the freshly parsed result
++        # but does not store it in the cache.
++        parser.Parser.purge()
++        p = parser.Parser()
++        for i in range(parser.Parser._MAX_SIZE):
++            p.parse('foo%s' % i)
++        with mock.patch.object(
++                parser.Parser, '_free_cache_entries', return_value=False):
++            result = p.parse('raceresult')
++        self.assertEqual(result.expression, 'raceresult')
++        self.assertNotIn('raceresult', parser.Parser._CACHE)
++
++    def test_cache_fifo_eviction_with_small_cache(self):
++        # Use a small fixed cache and a controlled mapping to verify FIFO
++        # eviction deterministically, without thread timing.
++        with mock.patch.object(parser.Parser, '_MAX_SIZE', 2), \
++                mock.patch.object(parser.Parser, '_CACHE', OrderedDict()):
++            p = parser.Parser()
++            p.parse('foo0')
++            p.parse('foo1')
++            p.parse('foo2')  # evicts the oldest entry (foo0)
++            self.assertEqual(list(parser.Parser._CACHE.keys()),
++                             ['foo1', 'foo2'])
++
++    def test_cache_hit_does_not_reorder_with_small_cache(self):
++        # A cache hit must not move the entry, so the oldest entry is still
++        # evicted first even after being re-parsed.
++        with mock.patch.object(parser.Parser, '_MAX_SIZE', 2), \
++                mock.patch.object(parser.Parser, '_CACHE', OrderedDict()):
++            p = parser.Parser()
++            p.parse('foo0')
++            p.parse('foo1')
++            p.parse('foo0')  # hit: does not reorder foo0
++            p.parse('foo2')  # evicts foo0 (still the oldest)
++            self.assertEqual(list(parser.Parser._CACHE.keys()),
++                             ['foo1', 'foo2'])
++
++    def test_parse_keyerror_race_returns_result_and_skips_cache(self):
++        # Simulate the oldest key already being removed by another parser
++        # (KeyError) during eviction: parse must return the result, must not
++        # write it to the cache, and must not propagate the exception.
++        cache = mock.MagicMock()
++        cache.get.return_value = None
++        cache.__iter__.return_value = iter(['gone'])
++        cache.__delitem__.side_effect = KeyError('gone')
++        with mock.patch.object(parser.Parser, '_MAX_SIZE', 0), \
++                mock.patch.object(parser.Parser, '_CACHE', cache):
++            result = parser.Parser().parse('raceresult')
++        self.assertEqual(result.expression, 'raceresult')
++        cache.__setitem__.assert_not_called()
++
++    def test_parse_runtimeerror_race_returns_result_and_skips_cache(self):
++        # Simulate the cache changing during iteration (RuntimeError) during
++        # eviction: parse must return the result, must not write it to the
++        # cache, and must not propagate the exception.
++        cache = mock.MagicMock()
++        cache.get.return_value = None
++        cache.__iter__.side_effect = RuntimeError(
++            'OrderedDict mutated during iteration')
++        with mock.patch.object(parser.Parser, '_MAX_SIZE', 0), \
++                mock.patch.object(parser.Parser, '_CACHE', cache):
++            result = parser.Parser().parse('raceresult')
++        self.assertEqual(result.expression, 'raceresult')
++        cache.__setitem__.assert_not_called()
++
+     def test_thread_safety_of_cache(self):
+         errors = []
+         expressions = [

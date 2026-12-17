@@ -1,0 +1,121 @@
+=== run.py (head 120) ===
+#!/usr/bin/env python3
+"""Run one isolated workspace for each case, mode and repeat in an experiment."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import sys
+import uuid
+
+
+RUN_SCRIPTS = Path(__file__).resolve().parents[1]
+ROOT = RUN_SCRIPTS.parent
+DEPENDS = RUN_SCRIPTS / 'depends'
+MODES = {'ariadne_traex', 'traex_skill', 'native_traex', 'code_traex'}
+FINISHED = 'finished.json'
+DIRECTORY_GENERATION = '.benchmark-generation'
+PROCESS_GUARD = Path(__file__).with_name('process_guard.py').resolve()
+PROGRESS_INTERVAL = 30
+RESCAN_INTERVAL = 30
+HOME_POOL_INTERVAL = 30
+CPU_LAUNCH_INTERVAL = 5 * 60
+CLEANUP_WAIT_SECONDS = 30
+CURRENT_JOB = ContextVar('current_job', default=None)
+ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]*')
+HOME_LIMIT_ERROR = re.compile(
+    r'too[\s_-]+many[\s_-]+requests?\b|rate[\s_-]*limit(?:ed|ing|[\s_-]*exceeded)?\b|'
+    r'(?:insufficient|exceeded|exhausted)[\s_-]+quota\b|'
+    r'quota[\s_-]+(?:exceeded|exhausted|limit|reached)\b|resource[\s_-]+exhausted\b|'
+    r'(?:HTTP(?:/\d(?:\.\d)?)?\s*|status(?:[\s_-]*code)?[\s:=]+)429\b|'
+    r'请求过多|请求频率.{0,8}(?:限制|超限)|(?:配额|额度).{0,8}(?:不足|耗尽|用尽|超限)', re.I)
+ARCHIVE_EXCLUDES = {'.git', '.trae', '.ariadne', '.claude', '.codex', '.code_flow',
+                    '.dev_sim_data', 'artifacts', 'coverage.out', '.pytest_cache', '__pycache__', 'build', 'dist'}
+
+
+class RunError(Exception):
+    pass
+
+
+class BatchBusy(RunError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise RunError(message)
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+@dataclass
+class ActiveJob:
+    stage: str
+    label: str
+    path: Path
+    started: float
+    step: str = 'prepare'
+    log: Path | None = None
+    child: dict | None = None
+    output_stamp: tuple | None = None
+
+
+class BatchProgress:
+    def __init__(self, stage, batch, total, concurrency, home_pool=None):
+        self.stage = stage
+        self.batch = batch
+        self.total = total
+        self.concurrency = concurrency
+        self.home_pool = home_pool
+        self.active = {}
+        self.done = 0
+
+    async def __aenter__(self):
+        self.started = asyncio.get_running_loop().time()
+        self.task = asyncio.create_task(self.heartbeat())
+        capacity = f'homes={self.home_pool.status()}' if self.home_pool else f'concurrency={self.concurrency}'
+        print(f'[{self.stage}] batch={self.batch} queued={self.total} {capacity}', flush=True)
+        return self
+
+    async def __aexit__(self, *_exc):
+        self.task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self.task
+
+    @contextmanager
+    def job(self, label, path):
+        job = ActiveJob(self.stage, label, path, asyncio.get_running_loop().time())
+        self.active[label] = job
+        token = CURRENT_JOB.set(job)
+        print(f'[{self.stage}] start {label} path={path}', flush=True)
+        try:
+            yield job
+        except asyncio.CancelledError:
+            print(f'[{self.stage}] interrupted {label}; see {job.log or job.path}', flush=True)
+            raise
+        finally:
+            CURRENT_JOB.reset(token)
+            del self.active[label]
+            self.done += 1
+
+    async def heartbeat(self):
+        while True:
+            await asyncio.sleep(PROGRESS_INTERVAL)
+            now = asyncio.get_running_loop().time()
+            pending = self.total - self.done - len(self.active)

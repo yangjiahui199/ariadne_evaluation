@@ -1,0 +1,285 @@
+<<< BEGIN context-054 >>>
+Source: tests/test_options.py, lines 2241-2520 (baseline 06b2a678741131fd577ce170e23e5ca0aeba0309)
+
+        # Enum choices allow defaults strings that are their names.
+        (HashType, HashType.SHA256, "SHA256"),
+        (HashType, "SHA256", "SHA256"),
+        (Number, Number.TWO, "TWO"),
+        (Number, "TWO", "TWO"),
+        (Letter, Letter.NAME_1, "NAME_1"),
+        (Letter, Letter.NAME_2, "NAME_2"),
+        (Letter, Letter.NAME_3, "NAME_3"),
+        (Letter, "NAME_1", "NAME_1"),
+        (Letter, "NAME_2", "NAME_2"),
+        (Letter, "NAME_3", "NAME_3"),
+        (Color, Color.GREEN, "GREEN"),
+        (Color, "GREEN", "GREEN"),
+        (ColorInt, ColorInt.GREEN, "GREEN"),
+        (ColorInt, "GREEN", "GREEN"),
+    ],
+)
+def test_choice_default_rendering(runner, choices, default, default_string):
+    @click.command()
+    @click.option("-g", type=click.Choice(choices), default=default, show_default=True)
+    def cli_with_choices(g):
+        pass
+
+    # Check that the default value is kept normalized to the type of the choice.
+    assert cli_with_choices.params[0].default == default
+
+    result = runner.invoke(cli_with_choices, ["--help"])
+    extra_usage = f"[default: {default_string}]"
+    if default_string is None:
+        assert extra_usage not in result.output
+    else:
+        assert extra_usage in result.output
+
+
+@pytest.mark.parametrize(
+    "opts_one,opts_two",
+    [
+        # No duplicate shortnames
+        (
+            ("-a", "--aardvark"),
+            ("-a", "--avocado"),
+        ),
+        # No duplicate long names
+        (
+            ("-a", "--aardvark"),
+            ("-b", "--aardvark"),
+        ),
+    ],
+)
+def test_duplicate_names_warning(runner, opts_one, opts_two):
+    @click.command()
+    @click.option(*opts_one)
+    @click.option(*opts_two)
+    def cli(one, two):
+        pass
+
+    with pytest.warns(UserWarning):
+        runner.invoke(cli, [])
+
+
+OBJECT_SENTINEL = object()
+"""An object-based sentinel value."""
+
+
+class EnumSentinel(enum.Enum):
+    FALSY_SENTINEL = object()
+
+    def __bool__(self) -> Literal[False]:
+        """Force the sentinel to be falsy to make sure it is not caught by Click
+        internal implementation.
+
+        Falsy sentinels have been discussed in:
+        https://github.com/pallets/click/pull/3030#pullrequestreview-3106604795
+        https://github.com/pallets/click/pull/3030#pullrequestreview-3108471552
+        """
+        return False
+
+
+# Any kind of sentinel value is recognized by Click as a valid flag value.
+@pytest.mark.parametrize("sentinel", (OBJECT_SENTINEL, EnumSentinel.FALSY_SENTINEL))
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    (
+        # Option default to None.
+        ([], None),
+        # Config has no default value, and no flag value, so it requires an argument.
+        (
+            ["--config"],
+            re.compile(re.escape("Error: Option '--config' requires an argument.\n")),
+        ),
+        (
+            ["--no-config", "--config"],
+            re.compile(re.escape("Error: Option '--config' requires an argument.\n")),
+        ),
+        # Passing --no-config defaults to the sentinel value because of the flag_value,
+        # and then the custom type receives that sentinel and returns a message.
+        (["--no-config"], "No configuration file provided."),
+        # Passing --config with an argument returns the file path.
+        (["--config", "foo.conf"], "foo.conf"),
+        # An argument is not allowed for --no-config, so it raises an error.
+        (
+            ["--no-config", "foo.conf"],
+            re.compile(
+                r"Usage: main \[OPTIONS\]\n"
+                r"Try 'main --help' for help.\n"
+                r"\n"
+                r"Error: Got unexpected extra argument (.+)\n"
+            ),
+        ),
+        # Passing --config with an argument that does not exist raises an error.
+        (
+            ["--config", "random-file.conf"],
+            re.compile(
+                r"Usage: main \[OPTIONS\]\n"
+                r"Try 'main --help' for help.\n"
+                r"\n"
+                r"Error: Invalid value for '-c' / '--config': "
+                r"File 'random-file.conf' does not exist.\n"
+            ),
+        ),
+        (
+            ["--config", "--no-config"],
+            re.compile(
+                r"Usage: main \[OPTIONS\]\n"
+                r"Try 'main --help' for help.\n"
+                r"\n"
+                r"Error: Invalid value for '-c' / '--config': "
+                r"File '--no-config' does not exist.\n"
+            ),
+        ),
+        (
+            ["--config", "--no-config", "foo.conf"],
+            re.compile(
+                r"Usage: main \[OPTIONS\]\n"
+                r"Try 'main --help' for help.\n"
+                r"\n"
+                r"Error: Invalid value for '-c' / '--config': "
+                r"File '--no-config' does not exist.\n"
+            ),
+        ),
+        # --config is passed last and overrides the --no-config option.
+        (["--no-config", "--config", "foo.conf"], "foo.conf"),
+    ),
+)
+def test_dual_options_custom_type_sentinel_flag_value(runner, sentinel, args, expected):
+    """Check that an object-based sentinel, used as a flag value, is returned as-is
+    to a custom type that is shared by two options, competing for the same variable
+    name.
+
+    A reproduction of
+    https://github.com/pallets/click/issues/3024#issuecomment-3146511356
+    """
+
+    class ConfigParamType(click.ParamType):
+        """A custom type that accepts a file path or a sentinel value."""
+
+        def convert(self, value, param, ctx):
+            if value is sentinel:
+                return "No configuration file provided."
+            else:
+                return click.Path(exists=True, dir_okay=False).convert(
+                    value, param, ctx
+                )
+
+    @click.command()
+    @click.option("-c", "--config", type=ConfigParamType())
+    @click.option("--no-config", "config", flag_value=sentinel, type=ConfigParamType())
+    def main(config):
+        click.echo(repr(config), nl=False)
+
+    with tempfile.NamedTemporaryFile(mode="w") as named_tempfile:
+        if "foo.conf" in args:
+            named_tempfile.write("Blah blah")
+            named_tempfile.flush()
+            args = [named_tempfile.name if a == "foo.conf" else a for a in args]
+
+        result = runner.invoke(main, args)
+
+        if isinstance(expected, re.Pattern):
+            assert re.match(expected, result.output)
+        else:
+            assert result.output == repr(
+                named_tempfile.name if expected == "foo.conf" else expected
+            )
+
+
+class EngineType(enum.Enum):
+    OSS = enum.auto()
+    PRO = enum.auto()
+    MAX = enum.auto()
+
+
+class Class1:
+    pass
+
+
+class Class2:
+    pass
+
+
+@pytest.mark.parametrize(
+    ("opt_params", "args", "expected"),
+    [
+        # Check that the flag value is returned as-is when the option is passed, and
+        # not normalized to a boolean, even if it is explicitly declared as a flag.
+        ({"type": EngineType, "flag_value": None}, ["--pro"], None),
+        (
+            {"type": EngineType, "is_flag": True, "flag_value": None},
+            ["--pro"],
+            None,
+        ),
+        ({"type": EngineType, "flag_value": EngineType.OSS}, ["--pro"], EngineType.OSS),
+        (
+            {"type": EngineType, "is_flag": True, "flag_value": EngineType.OSS},
+            ["--pro"],
+            EngineType.OSS,
+        ),
+        (
+            {"type": EngineType, "is_flag": True, "default": EngineType.OSS},
+            ["--pro"],
+            EngineType.OSS,
+        ),
+        # The default value is returned as-is when the option is not passed, whatever
+        # the flag value.
+        ({"type": EngineType, "flag_value": None}, [], None),
+        ({"type": EngineType, "is_flag": True, "flag_value": None}, [], None),
+        ({"type": EngineType, "flag_value": EngineType.OSS}, [], None),
+        (
+            {"type": EngineType, "is_flag": True, "flag_value": EngineType.OSS},
+            [],
+            None,
+        ),
+        (
+            {"type": EngineType, "is_flag": True, "default": EngineType.OSS},
+            [],
+            EngineType.OSS,
+        ),
+        # The option has not enough parameters to be detected as flag-like, so it
+        # requires an argument.
+        (
+            {"type": EngineType, "default": EngineType.OSS},
+            ["--pro"],
+            re.compile(re.escape("Error: Option '--pro' requires an argument.\n")),
+        ),
+        ({"type": EngineType, "default": EngineType.OSS}, [], EngineType.OSS),
+        # If a flag value is set, it is returned instead of the default value.
+        (
+            {"type": EngineType, "flag_value": EngineType.OSS, "default": True},
+            ["--pro"],
+            EngineType.OSS,
+        ),
+        (
+            {"type": EngineType, "flag_value": EngineType.OSS, "default": True},
+            [],
+            EngineType.OSS,
+        ),
+        # Type is not specified. For string flag_value, STRING type is used and
+        # the default value is converted to string. For non-basic types (like
+        # enums), UNPROCESSED is used and values pass through unchanged.
+        ({"flag_value": "1", "default": True}, [], "1"),
+        ({"flag_value": "1", "default": 42}, [], "42"),
+        ({"flag_value": EngineType.OSS, "default": True}, [], EngineType.OSS),
+        ({"flag_value": EngineType.OSS, "default": 42}, [], 42),
+        # See: the result is the same if we force the type to be str.
+        ({"type": str, "flag_value": 1, "default": True}, [], "1"),
+        ({"type": str, "flag_value": 1, "default": 42}, [], "42"),
+        ({"type": str, "flag_value": "1", "default": True}, [], "1"),
+        ({"type": str, "flag_value": "1", "default": 42}, [], "42"),
+        (
+            {"type": str, "flag_value": EngineType.OSS, "default": True},
+            [],
+            "EngineType.OSS",
+        ),
+        ({"type": str, "flag_value": EngineType.OSS, "default": 42}, [], "42"),
+        # But having the flag value set to integer is automaticcally recognized by
+        # Click.
+        ({"flag_value": 1, "default": True}, [], 1),
+        ({"flag_value": 1, "default": 42}, [], 42),
+        ({"type": int, "flag_value": 1, "default": True}, [], 1),
+        ({"type": int, "flag_value": 1, "default": 42}, [], 42),
+
+<<< END context-054 >>>

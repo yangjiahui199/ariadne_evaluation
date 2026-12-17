@@ -1,0 +1,440 @@
+record-byte-limit -> stream-regression
+--- record-byte-limit/jp_test.go
++++ stream-regression/jp_test.go
+@@ -4,9 +4,15 @@
+ 	"bufio"
+ 	"bytes"
+ 	"errors"
++	"fmt"
+ 	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
+ 	"strings"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/jmespath/go-jmespath"
+ )
+@@ -488,3 +494,228 @@
+ 		t.Fatalf("exit code = %d, want 2; stderr = %q", code, errOut)
+ 	}
+ }
++
++// syncBuffer is a mutex-guarded buffer safe for concurrent writes from the
++// subprocess stderr copier and reads from the test goroutine.
++type syncBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *syncBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *syncBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
++// envWith returns the current environment with the given KEY=VALUE entries
++// appended, replacing any existing entries with the same keys.
++func envWith(vals ...string) []string {
++	keys := make(map[string]bool, len(vals))
++	for _, v := range vals {
++		if i := strings.IndexByte(v, '='); i >= 0 {
++			keys[v[:i]] = true
++		}
++	}
++	env := os.Environ()
++	filtered := env[:0]
++	for _, e := range env {
++		if i := strings.IndexByte(e, '='); i >= 0 && keys[e[:i]] {
++			continue
++		}
++		filtered = append(filtered, e)
++	}
++	return append(filtered, vals...)
++}
++
++// buildJP compiles the jp binary into a fresh temporary directory and returns
++// its path.  The directory is removed automatically when the test finishes.
++func buildJP(t *testing.T) string {
++	t.Helper()
++	bin := filepath.Join(t.TempDir(), "jp")
++	cmd := exec.Command("go", "build", "-o", bin, ".")
++	cmd.Env = envWith("GOPROXY=off")
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("go build: %v\n%s", err, out)
++	}
++	return bin
++}
++
++// jpProc is a running jp subprocess with streaming stdin/stdout pipes.
++type jpProc struct {
++	cmd    *exec.Cmd
++	stdin  io.WriteCloser
++	reader *bufio.Reader
++	stderr *syncBuffer
++	waited bool
++}
++
++// startJP starts a jp subprocess with the given arguments and registers cleanup
++// that kills and reaps it if the test fails before an explicit wait.
++func startJP(t *testing.T, bin string, args ...string) *jpProc {
++	t.Helper()
++	cmd := exec.Command(bin, args...)
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatalf("stdin pipe: %v", err)
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatalf("stdout pipe: %v", err)
++	}
++	stderr := &syncBuffer{}
++	cmd.Stderr = stderr
++	if err := cmd.Start(); err != nil {
++		t.Fatalf("start jp: %v", err)
++	}
++
++	p := &jpProc{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout), stderr: stderr}
++	t.Cleanup(func() {
++		stdin.Close()
++		if !p.waited && cmd.Process != nil {
++			cmd.Process.Kill()
++			cmd.Wait()
++		}
++	})
++	return p
++}
++
++// wait waits for the subprocess to exit within timeout, returning its exit
++// error (nil on success, *exec.ExitError on non-zero exit).
++func (p *jpProc) wait(timeout time.Duration) error {
++	if p.waited {
++		return fmt.Errorf("wait called more than once")
++	}
++	p.waited = true
++	done := make(chan error, 1)
++	go func() { done <- p.cmd.Wait() }()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(timeout):
++		if p.cmd.Process != nil {
++			p.cmd.Process.Kill()
++		}
++		return fmt.Errorf("timed out waiting for jp to exit")
++	}
++}
++
++// readLineWithTimeout reads one line (without its trailing newline) from r,
++// failing after timeout.  It is used to prove output is produced while stdin
++// is still open.
++func readLineWithTimeout(r *bufio.Reader, timeout time.Duration) (string, error) {
++	type res struct {
++		line string
++		err  error
++	}
++	ch := make(chan res, 1)
++	go func() {
++		line, err := r.ReadString('\n')
++		ch <- res{line, err}
++	}()
++	select {
++	case r := <-ch:
++		if r.err != nil {
++			return "", r.err
++		}
++		return strings.TrimRight(r.line, "\r\n"), nil
++	case <-time.After(timeout):
++		return "", fmt.Errorf("timed out waiting for output")
++	}
++}
++
++// readAllWithTimeout reads r to EOF, failing after timeout.
++func readAllWithTimeout(r io.Reader, timeout time.Duration) ([]byte, error) {
++	type res struct {
++		b   []byte
++		err error
++	}
++	ch := make(chan res, 1)
++	go func() {
++		b, err := io.ReadAll(r)
++		ch <- res{b, err}
++	}()
++	select {
++	case r := <-ch:
++		return r.b, r.err
++	case <-time.After(timeout):
++		return nil, fmt.Errorf("timed out reading output")
++	}
++}
++
++func TestJSONLSubprocessStreamsBeforeEOF(t *testing.T) {
++	bin := buildJP(t)
++	p := startJP(t, bin, "--jsonl", "foo")
++
++	// Write the first complete record and keep stdin open; its result must be
++	// readable immediately, before the reader observes EOF.
++	if _, err := p.stdin.Write([]byte("{\"foo\":1}\n")); err != nil {
++		t.Fatalf("write first record: %v", err)
++	}
++	first, err := readLineWithTimeout(p.reader, 5*time.Second)
++	if err != nil {
++		t.Fatalf("first result not available while stdin still open: %v", err)
++	}
++	if first != "1" {
++		t.Fatalf("first result = %q, want %q", first, "1")
++	}
++
++	// A second record, still before EOF.
++	if _, err := p.stdin.Write([]byte("{\"foo\":2}\n")); err != nil {
++		t.Fatalf("write second record: %v", err)
++	}
++	second, err := readLineWithTimeout(p.reader, 5*time.Second)
++	if err != nil {
++		t.Fatalf("second result: %v", err)
++	}
++	if second != "2" {
++		t.Fatalf("second result = %q, want %q", second, "2")
++	}
++
++	// Close stdin and expect a clean exit.
++	p.stdin.Close()
++	if err := p.wait(5 * time.Second); err != nil {
++		t.Fatalf("jp exit: %v (stderr=%q)", err, p.stderr.String())
++	}
++}
++
++func TestJSONLSubprocessSkipOversizedRecovers(t *testing.T) {
++	bin := buildJP(t)
++	p := startJP(t, bin, "--jsonl", "--on-error=skip", "--max-record-bytes=3", "@")
++
++	// Line 2 ("1234") is four bytes, one over the limit.  skip mode must drop it
++	// and keep processing line 3.
++	if _, err := p.stdin.Write([]byte("1\n1234\n2\n")); err != nil {
++		t.Fatalf("write records: %v", err)
++	}
++	p.stdin.Close()
++
++	out, err := readAllWithTimeout(p.reader, 5*time.Second)
++	if err != nil {
++		t.Fatalf("read stdout: %v", err)
++	}
++	waitErr := p.wait(5 * time.Second)
++
++	if want := "1\n2\n"; string(out) != want {
++		t.Fatalf("stdout = %q, want %q (oversized line dropped)", out, want)
++	}
++	if waitErr == nil {
++		t.Fatalf("expected non-zero exit, got success (stderr=%q)", p.stderr.String())
++	}
++	ee, ok := waitErr.(*exec.ExitError)
++	if !ok {
++		t.Fatalf("wait error = %v, want *exec.ExitError", waitErr)
++	}
++	if ee.ExitCode() != 2 {
++		t.Fatalf("exit code = %d, want 2 (stderr=%q)", ee.ExitCode(), p.stderr.String())
++	}
++	if want := "line 2"; !strings.Contains(p.stderr.String(), want) {
++		t.Fatalf("stderr = %q, want substring %q", p.stderr.String(), want)
++	}
++}
+
+expression-and-docs -> cumulative-audit
+
+cumulative-audit -> historical-query-alias
+--- cumulative-audit/jp.go
++++ historical-query-alias/jp.go
+@@ -19,6 +19,15 @@
+ 	defaultMaxRecordBytes = 1048576
+ 	maxMaxRecordBytes     = 67108864
+ )
++
++// queryAliases maps the supported --query-alias names to their JMESPath
++// expressions, taken verbatim from the original client query alias table.
++// Only these three aliases are supported.
++var queryAliases = map[string]string{
++	"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++	"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++	"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
++}
+ 
+ func main() {
+ 	app := cli.NewApp()
+@@ -63,6 +72,10 @@
+ 			Usage: "In --jsonl mode, the maximum record size in bytes, excluding the trailing LF or CRLF.",
+ 			Value: defaultMaxRecordBytes,
+ 		},
++		cli.StringFlag{
++			Name:  "query-alias",
++			Usage: "In --jsonl mode, a predefined JMESPath expression alias: alias_k037, alias_k081, or alias_k109.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -87,6 +100,14 @@
+ 
+ func runMain(c *cli.Context) int {
+ 	jsonl := c.Bool("jsonl")
++	queryAlias := c.String("query-alias")
++	exprFile := c.String("expr-file")
++	hasPositional := len(c.Args()) > 0
++
++	if queryAlias != "" && !jsonl {
++		return errMsg("The --query-alias option is only valid with --jsonl.")
++	}
++
+ 	if jsonl {
+ 		if c.Bool("ast") {
+ 			return errMsg("The --ast option is not valid with --jsonl.")
+@@ -96,24 +117,30 @@
+ 		}
+ 	}
+ 
+-	exprFile := c.String("expr-file")
+-	hasPositional := len(c.Args()) > 0
+-	if jsonl && exprFile != "" && hasPositional {
+-		return errMsg("Provide either a positional expression or --expr-file, not both.")
+-	}
+-
+ 	var expression string
+-	if exprFile != "" {
++	switch {
++	case queryAlias != "":
++		expr, ok := queryAliases[queryAlias]
++		if !ok {
++			return errMsg("Unknown --query-alias value %q: supported aliases are alias_k037, alias_k081, alias_k109.", queryAlias)
++		}
++		if hasPositional || exprFile != "" {
++			return errMsg("The --query-alias option cannot be combined with a positional expression or --expr-file.")
++		}
++		expression = expr
++	case exprFile != "":
++		if jsonl && hasPositional {
++			return errMsg("Provide either a positional expression or --expr-file, not both.")
++		}
+ 		byteExpr, err := ioutil.ReadFile(exprFile)
+ 		expression = string(byteExpr)
+ 		if err != nil {
+ 			return errMsg("Error opening expression file: %s", err)
+ 		}
+-	} else {
+-		if !hasPositional {
+-			return errMsg("Must provide at least one argument.")
+-		}
++	case hasPositional:
+ 		expression = c.Args()[0]
++	default:
++		return errMsg("Must provide at least one argument.")
+ 	}
+ 	if c.Bool("ast") {
+ 		parser := jmespath.NewParser()
+--- cumulative-audit/jp_test.go
++++ historical-query-alias/jp_test.go
+@@ -719,3 +719,19 @@
+ 		t.Fatalf("stderr = %q, want substring %q", p.stderr.String(), want)
+ 	}
+ }
++
++func TestQueryAliases(t *testing.T) {
++	want := map[string]string{
++		"alias_k037": "record.payload.f_7c63307562bc291e9770d2643d3e8dbc",
++		"alias_k081": "record.payload.f_c8720bffcec25512f88bd5f401cb0ed0",
++		"alias_k109": "record.payload.f_969998fa68ffb5e4c030958b7bf68743",
++	}
++	if len(queryAliases) != len(want) {
++		t.Fatalf("queryAliases has %d entries, want %d", len(queryAliases), len(want))
++	}
++	for name, expr := range want {
++		if queryAliases[name] != expr {
++			t.Fatalf("queryAliases[%q] = %q, want %q", name, queryAliases[name], expr)
++		}
++	}
++}
+--- cumulative-audit/README.md
++++ historical-query-alias/README.md
+@@ -117,10 +117,12 @@
+ 2
+ ```
+ 
+-The JMESPath expression is provided either as a positional argument or via
+-``-e/--expr-file``, but not both.  Line endings may be LF or CRLF, and the
+-final line need not end in a newline.  Output is streamed: each result is
+-written as soon as its record is read, even while stdin is still open.
++The JMESPath expression is provided either as a positional argument, via
++``-e/--expr-file``, or via ``--query-alias`` (one of ``alias_k037``,
++``alias_k081``, ``alias_k109``); these are mutually exclusive.  Line endings
++may be LF or CRLF, and the final line need not end in a newline.  Output is
++streamed: each result is written as soon as its record is read, even while
++stdin is still open.
+ 
+ Blank lines are skipped (they produce no output) but still count toward the
+ physical line number reported in errors.  Each record is limited to
+--- cumulative-audit/test/cases/search.bats
++++ historical-query-alias/test/cases/search.bats
+@@ -251,3 +251,55 @@
+   [ "$status" -eq 0 ]
+   [ "$output" == "1" ]
+ }
++
++@test "JSONL --query-alias alias_k037 maps to its expression" {
++  printf '{"record":{"payload":{"f_7c63307562bc291e9770d2643d3e8dbc":"v037"}}}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k037
++  [ "$status" -eq 0 ]
++  [ "$output" == '"v037"' ]
++}
++
++@test "JSONL --query-alias alias_k081 maps to its expression" {
++  printf '{"record":{"payload":{"f_c8720bffcec25512f88bd5f401cb0ed0":"v081"}}}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k081
++  [ "$status" -eq 0 ]
++  [ "$output" == '"v081"' ]
++}
++
++@test "JSONL --query-alias alias_k109 maps to its expression" {
++  printf '{"record":{"payload":{"f_969998fa68ffb5e4c030958b7bf68743":"v109"}}}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k109
++  [ "$status" -eq 0 ]
++  [ "$output" == '"v109"' ]
++}
++
++@test "JSONL --query-alias rejects an alias from the table that is unsupported" {
++  printf '{"foo":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k001
++  [ "$status" -eq 1 ]
++}
++
++@test "JSONL --query-alias rejects an unknown alias" {
++  printf '{"foo":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k999
++  [ "$status" -eq 1 ]
++}
++
++@test "JSONL --query-alias is mutually exclusive with a positional expression" {
++  printf '{"foo":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k037 foo
++  [ "$status" -eq 1 ]
++}
++
++@test "JSONL --query-alias is mutually exclusive with -e" {
++  echo 'foo' > "$BATS_TMPDIR/expr"
++  printf '{"foo":1}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" --query-alias=alias_k037 -e "$BATS_TMPDIR/expr"
++  [ "$status" -eq 1 ]
++}
++
++@test "--query-alias requires --jsonl" {
++  printf '{"foo":1}\n' > "$BATS_TMPDIR/input.json"
++  run ./jp -f "$BATS_TMPDIR/input.json" --query-alias=alias_k037
++  [ "$status" -eq 1 ]
++}
+
+historical-query-alias -> final-release
+

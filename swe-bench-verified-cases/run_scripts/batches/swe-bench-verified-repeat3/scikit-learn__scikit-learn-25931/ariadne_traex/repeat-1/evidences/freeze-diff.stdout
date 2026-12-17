@@ -1,0 +1,94 @@
+diff --git a/sklearn/ensemble/_iforest.py b/sklearn/ensemble/_iforest.py
+index 4d6c1c3..df7d749 100644
+--- a/sklearn/ensemble/_iforest.py
++++ b/sklearn/ensemble/_iforest.py
+@@ -344,8 +344,13 @@ class IsolationForest(OutlierMixin, BaseBagging):
+             self.offset_ = -0.5
+             return self
+ 
+-        # else, define offset_ wrt contamination parameter
+-        self.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)
++        # else, define offset_ wrt contamination parameter.
++        # X has already been validated above, so use the private scoring
++        # method that does not validate it a second time. Calling the public
++        # `score_samples` here would validate the converted array (e.g. an
++        # ndarray obtained from a pandas DataFrame) again and would emit a
++        # spurious warning about missing feature names.
++        self.offset_ = np.percentile(self._score_samples(X), 100.0 * self.contamination)
+ 
+         return self
+ 
+@@ -435,6 +440,31 @@ class IsolationForest(OutlierMixin, BaseBagging):
+         # Check data
+         X = self._validate_data(X, accept_sparse="csr", dtype=np.float32, reset=False)
+ 
++        return self._score_samples(X)
++
++    def _score_samples(self, X):
++        """Compute the scores of X assuming it is already validated.
++
++        Contrary to :meth:`score_samples`, this private method does not
++        validate X. It is used by :meth:`fit` to compute the offset on the
++        training data without validating it a second time.
++
++        Parameters
++        ----------
++        X : {ndarray, sparse matrix} of shape (n_samples, n_features)
++            The input samples, already validated by ``_validate_data``.
++
++        Returns
++        -------
++        scores : ndarray of shape (n_samples,)
++            The anomaly score of the input samples. The lower, the more
++            abnormal.
++        """
++        if issparse(X):
++            # The scoring routine below requires CSR sparse matrices, while
++            # `fit` accepts CSC ones.
++            X = X.tocsr()
++
+         # Take the opposite of the scores as bigger is better (here less
+         # abnormal)
+         return -self._compute_chunked_score_samples(X)
+diff --git a/sklearn/ensemble/tests/test_iforest.py b/sklearn/ensemble/tests/test_iforest.py
+index 5f04654..d9d7760 100644
+--- a/sklearn/ensemble/tests/test_iforest.py
++++ b/sklearn/ensemble/tests/test_iforest.py
+@@ -339,3 +339,37 @@ def test_base_estimator_property_deprecated():
+     )
+     with pytest.warns(FutureWarning, match=warn_msg):
+         model.base_estimator_
++
++
++def test_iforest_dataframe_with_contamination():
++    """Check that fitting on a DataFrame with a non-default contamination does
++    not raise a warning about feature names.
++
++    Non-regression test for #25931.
++    """
++    pd = pytest.importorskip("pandas")
++
++    X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++    with warnings.catch_warnings():
++        warnings.simplefilter("error", UserWarning)
++        clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++
++    # The offset is still derived from the scores of the training data.
++    assert_allclose(clf.offset_, np.percentile(clf.score_samples(X), 5.0))
++
++    # Fitting on the equivalent numpy array gives identical results.
++    clf_np = IsolationForest(random_state=0, contamination=0.05).fit(X.to_numpy())
++    assert_allclose(clf.offset_, clf_np.offset_)
++    assert_array_equal(clf.predict(X), clf_np.predict(X.to_numpy()))
++
++
++def test_iforest_sparse_with_contamination():
++    """Check that computing the offset with a non-default contamination works
++    for CSC input, which is the sparse format recommended for fitting.
++    """
++    rng = check_random_state(0)
++    X = csc_matrix(rng.randn(50, 3))
++    clf_csc = IsolationForest(random_state=0, contamination=0.1).fit(X)
++    clf_csr = IsolationForest(random_state=0, contamination=0.1).fit(X.tocsr())
++    assert_allclose(clf_csc.offset_, clf_csr.offset_)
++    assert_array_equal(clf_csc.predict(X), clf_csr.predict(X))

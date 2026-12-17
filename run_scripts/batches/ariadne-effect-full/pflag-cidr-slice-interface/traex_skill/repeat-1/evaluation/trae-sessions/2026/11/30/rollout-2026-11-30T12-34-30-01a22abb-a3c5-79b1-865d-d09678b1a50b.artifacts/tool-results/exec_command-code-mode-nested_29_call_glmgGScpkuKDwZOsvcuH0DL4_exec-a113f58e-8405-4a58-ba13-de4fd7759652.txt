@@ -1,0 +1,230 @@
+def combined_stage_verdict(dimensions):
+    verdicts = {item['verdict'] for item in dimensions}
+    if 'failed' in verdicts:
+        return 'failed'
+    if 'incomplete' in verdicts or 'not_reached' in verdicts:
+        return 'incomplete'
+    return 'unknown' if 'unknown' in verdicts else 'passed'
+
+
+def stage_points(item, weights):
+    dimensions = indexed(item['dimensions'], 'id')
+    require(dimensions.keys() == weights.keys(), f'{item["id"]}: dimensions do not match configured weights')
+    earned = []
+    for key, row in dimensions.items():
+        admissible = {'passed', 'failed', 'unknown', 'incomplete' if key == 'completion' else 'not_reached'}
+        require(row['verdict'] in admissible, f'{item["id"]}/{key}: invalid dimension verdict')
+        points = weights[key] if row['verdict'] == 'passed' else 0
+        require(close(row['points'], points) and close(row['max_points'], weights[key]), f'{item["id"]}/{key}: incorrect dimension points')
+        earned.append(points)
+    require(item['verdict'] == combined_stage_verdict(dimensions.values()), f'{item["id"]}: incorrect overall stage verdict')
+    return math.fsum(earned)
+
+
+def score_groups(scope, result, points, rules, stage_catalog, weights):
+    groups = {}
+    for kind, (scope_key, result_key, verdicts) in CATEGORIES.items():
+        ids = scope[scope_key]
+        valid_ids = stage_catalog if kind == 'prohibitions' else points[kind]
+        require(len(set(ids)) == len(ids) and all(key in valid_ids for key in ids), f'invalid scope: {scope_key}')
+        rows = indexed(result[result_key], 'id')
+        require(rows.keys() == set(ids), f'{scope["delivery_id"]}/{result_key}: expected only {ids}')
+        groups[kind] = []
+        for item_id in ids:
+            item = rows[item_id]
+            verdict = item['verdict']
+            require(verdict in verdicts, f'invalid verdict for {item_id}: {verdict}')
+            maximum = 0 if kind == 'prohibitions' else points[kind][item_id]
+            earned = stage_points(item, weights[item_id]) if kind == 'stages' else maximum if verdict == 'passed' else 0
+            if kind != 'prohibitions':
+                require(close(item['max_points'], maximum) and close(item['points'], earned),
+                        f'incorrect points for {scope["delivery_id"]}/{item_id}')
+            groups[kind].append((verdict, earned, maximum))
+    gated_stages = {stage for key in scope['order_rule_ids'] for stage in [rules[key]['after'], *rules[key]['before']]}
+    reuse, prohibited = scope['reuse_stages'], set(scope['prohibited_stages'])
+    required = set(scope['required_stages'])
+    require(len(set(reuse)) == len(reuse) and set(reuse) <= (required | gated_stages) & set(stage_catalog), 'invalid reuse_stages')
+    require(not prohibited & (required | {rules[key]['after'] for key in scope['order_rule_ids']}),
+            'a stage cannot be both expected to run and prohibited in the same window')
+    require(any(groups.values()), f'{scope["delivery_id"]}: checkpoint has no applicable items')
+    return groups
+
+
+def summarize(groups):
+    scores = {}
+    for kind in ('requirements', 'stages', 'order'):
+        scores[kind] = math.fsum(row[1] for row in groups[kind])
+        scores['max_' + kind] = math.fsum(row[2] for row in groups[kind])
+    scores['total'] = math.fsum(scores[k] for k in ('requirements', 'stages', 'order'))
+    scores['max_total'] = math.fsum(scores['max_' + k] for k in ('requirements', 'stages', 'order'))
+    scores['normalized_total'] = 100 * (scores['total'] / scores['max_total']) if scores['max_total'] else None
+    verdicts = [row[0] for rows in groups.values() for row in rows]
+    unknown = verdicts.count('unknown')
+    metrics = {
+        'requirement_pass_rate': ratio(sum(r[0] == 'passed' for r in groups['requirements']), len(groups['requirements'])),
+        'weighted_stage_completion_rate': ratio(scores['stages'], scores['max_stages']),
+        'order_compliance_rate': ratio(scores['order'], scores['max_order']),
+        'prohibition_compliance_rate': ratio(sum(r[0] == 'passed' for r in groups['prohibitions']), len(groups['prohibitions'])),
+        'evidence_coverage_rate': ratio(len(verdicts) - unknown, len(verdicts)),
+        'evaluated_item_count': len(verdicts),
+        'unknown_item_count': unknown,
+    }
+    reliable = False if any(v not in {'passed', 'unknown'} for v in verdicts) else None if unknown else True
+    return {'scores': scores, 'metrics': metrics, 'reliable_complete': reliable}
+
+
+def long_task_allocations(scopes, points, weights):
+def check_links(config, collected, score):
+    scopes = indexed(config['deliveries'], 'delivery_id')
+    results = indexed(score['deliveries'], 'delivery_id')
+    records = indexed(collected['deliveries'], 'delivery_id')
+    require(records.keys() == scopes.keys(), 'collection must include every configured delivery exactly once')
+    for key in ('run_id', 'case_id', 'mode', 'repeat'):
+        require(score['run'][key] == collected['run'][key], f'run mismatch: {key}')
+    messages = indexed(collected['messages'], 'message_order')
+    if 'sequential_message_orders' in config:
+        orders = config['sequential_message_orders']
+        require(orders == sorted(messages), 'missing or unexpected sequential messages')
+        for index, number in enumerate(orders):
+            message = messages[number]
+            sent, received, ended = (instant(message[k]) for k in ('sent_at', 'received_at', 'turn_ended_at'))
+            known = [t for t in (sent, received, ended) if t is not None]
+            require(known == sorted(known), f'message {number}: inconsistent delivery times')
+            strict_dispatch = config.get('require_proven_dispatch', False)
+            if strict_dispatch and (received is not None or ended is not None):
+                require(sent is not None, f'message {number}: missing recorded send time')
+            if index and sent is not None:
+                previous = instant(messages[orders[index - 1]]['turn_ended_at'])
+                if strict_dispatch:
+                    require(previous is not None, f'message {number}: previous turn ending is not proven')
+                require(previous is None or previous <= sent, f'message {number} sent before the previous turn ended')
+    if 'release_source_from' in config:
+        link = config['release_source_from']
+        final_id, prior_id = link['target_delivery_id'], link['source_delivery_id']
+        require(final_id != prior_id and final_id in records and prior_id in records, 'invalid release candidate link')
+        final = results[final_id]
+        if any(row['points'] > 0 for kind in ('stages', 'order_rules') for row in final[kind]):
+            prior_snapshot = records[prior_id]['source_snapshot']
+            require(prior_snapshot is not None and records[final_id]['source_snapshot'] == prior_snapshot,
+                    'release credit requires the previous audited candidate snapshot')
+    attempts = indexed(collected['stage_attempts'], 'attempt_id')
+    indexed([a for a in attempts.values() if a['task_id'] is not None], 'task_id')
+    rules = indexed(config['order_rules'], 'id')
+    checks = {(r['delivery_id'], r['requirement_id']): r for r in collected['requirement_checks']}
+    require(len(checks) == len(collected['requirement_checks']) and checks.keys() == {
+        (key, item) for key, scope in scopes.items() for item in scope['requirement_ids']
+    }, 'collection requirement checks must match the configured delivery scopes')
+    for attempt in attempts.values():
+        require(attempt['delivery_id'] is None or attempt['delivery_id'] in scopes, 'unknown attempt delivery')
+        require(attempt['message_order'] is None or attempt['message_order'] in messages, 'unknown attempt message')
+    for key, scope in scopes.items():
+        record, result = records[key], results[key]
+        orders = scope['message_orders']
+        require(orders and len(set(orders)) == len(orders) and set(orders) <= messages.keys(), f'{key}: invalid message_orders')
+        run = collected['run']
+        opened = resolve_event(scope['window_start'], True, orders, messages, run)
+        cutoff = resolve_event(scope['deadline'], False, orders, messages, run)
+        run_start, run_end = instant(run['started_at']), instant(run['ended_at'])
+        require(opened is None or ((run_start is None or run_start <= opened) and (run_end is None or opened <= run_end)),
+                f'{key}: opening is outside run')
+        require(opened is None or cutoff is None or opened <= cutoff, f'{key}: checkpoint ends before it opens')
+        require((instant(record['window_opened_at']), instant(record['cutoff_at'])) == (opened, cutoff), f'{key}: wrong checkpoint times')
+        for field in ('source_snapshot', 'artifact_id', 'window_opened_at', 'cutoff_at'):
+            require(result[field] == record[field], f'{key}: score {field} does not match collection')
+        refs = indexed(record['stage_refs'], 'attempt_id')
+        for attempt_id, ref in refs.items():
+            require(attempt_id in attempts, f'{key}: missing attempt {attempt_id}')
+            require((attempts[attempt_id]['delivery_id'] == key) == (ref['use'] == 'current'),
+                    f'{key}: incorrect origin of {attempt_id}')
+        for item in result['requirements']:
+            check = checks[key, item['id']]
+            if item['verdict'] != 'unknown':
+                require(record['source_snapshot'] and check['source_snapshot'] == record['source_snapshot'] and
+                        in_window(instant(record['snapshot_at']), opened, cutoff), f'{key}/{item["id"]}: unverified checkpoint snapshot')
+        for item in result['stages']:
+            ids = item['attempt_ids']
+            require(len(ids) == len(set(ids)) and all(i in refs and attempts[i]['stage'] == item['id'] for i in ids),
+                    f'{key}/{item["id"]}: invalid stage references')
+            dimensions = indexed(item['dimensions'], 'id')
+            completion = dimensions['completion']['verdict']
+            if completion == 'passed':
+                require(any(supports_stage(record, scope, refs[i], attempts[i], opened, cutoff,
+                                           allow_missing_timing='minimum_duration' in dimensions) for i in ids),
+                        f'{key}/{item["id"]}: no eligible in-window stage evidence')
+            if completion == 'incomplete' and not ids:
+                require(None not in (opened, cutoff) and record['activity_coverage'] == 'complete',
+                        f'{key}/{item["id"]}: insufficient activity coverage to confirm absence')
+        for item in result['order_rules']:
+            expected, reason = order_verdict(rules[item['id']], record, scope, records, scopes, attempts)
+            actual = item['verdict']
+            require(actual == expected or (actual == 'unknown' and expected != 'violated'),
+                    f'{key}/{item["id"]}: incorrect order verdict {actual}, expected {expected} ({reason})')
+        for item in result['prohibitions']:
+            candidates = [a for a in attempts.values() if a['stage'] == item['id']]
+            violations = {a['attempt_id'] for a in candidates if in_window(attempt_start(a), opened, cutoff)}
+            # A platform task observed running before the window cannot have been submitted inside it.
+            complete = (None not in (opened, cutoff) and record['activity_coverage'] == 'complete' and all(
+                attempt_start(a) is not None or (a['started_at'] is not None and instant(a['started_at']) < opened)
+                for a in candidates))
+            expected = 'violated' if violations else 'passed' if complete else 'unknown'
+            require(item['verdict'] == expected and set(item['attempt_ids']) == violations,
+                    f'{key}/{item["id"]}: incorrect prohibition result')
+
+
+def verify_score(config, collected, score):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score)
+    check_operational_metrics(config, collected, score)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+
+    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=no_duplicates, parse_constant=reject_constant)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config')
+    parser.add_argument('collected')
+    parser.add_argument('score')
+    args = parser.parse_args()
+    try:
+        verify_score(*(load(getattr(args, name)) for name in ('config', 'collected', 'score')))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f'score check failed: {error}\n')
+    print('Score scope, checkpoint links and arithmetic are valid.')
+
+
+if __name__ == '__main__':
+    main()

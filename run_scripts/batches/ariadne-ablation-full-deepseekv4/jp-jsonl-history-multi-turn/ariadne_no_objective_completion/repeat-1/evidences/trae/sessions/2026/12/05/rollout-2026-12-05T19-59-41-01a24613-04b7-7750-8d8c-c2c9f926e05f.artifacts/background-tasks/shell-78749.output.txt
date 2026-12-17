@@ -1,0 +1,634 @@
+===routers default prompts===
+.ariadne/routers/dev_flow_ablation/default/prompts/cli_tasks.md
+.ariadne/routers/dev_flow_ablation/default/prompts/worktree_snapshot.md
+.ariadne/routers/dev_flow_ablation/default/index.yaml
+===changes.diff===
+diff --git a/jp.go b/jp.go
+index c8e284b..e140d07 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,13 +1,15 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+@@ -21,8 +23,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,6 +43,10 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read newline-delimited JSON records and apply the expression to each record.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -86,6 +92,15 @@ func runMain(c *cli.Context) int {
+ 		fmt.Printf("%s\n", parsed)
+ 		return 0
+ 	}
++	if c.Bool("jsonl") {
++		return runJSONL(c, expression)
++	}
++	return runSingle(c, expression)
++}
++
++// runSingle preserves the original single-document behavior when --jsonl is
++// not set.
++func runSingle(c *cli.Context, expression string) int {
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+@@ -93,6 +108,7 @@ func runMain(c *cli.Context) int {
+ 		if err != nil {
+ 			return errMsg("Error opening input file: %s", err)
+ 		}
++		defer f.Close()
+ 		jsonParser = json.NewDecoder(f)
+ 
+ 	} else {
+@@ -111,11 +127,16 @@ func runMain(c *cli.Context) int {
+ 		}
+ 		return errMsg("Error evaluating JMESPath expression: %s", err)
+ 	}
++	return writeResult(c, result)
++}
++
++func writeResult(c *cli.Context, result interface{}) int {
+ 	converted, isString := result.(string)
+ 	if c.Bool("unquoted") && isString {
+ 		os.Stdout.WriteString(converted)
+ 	} else {
+ 		var toJSON []byte
++		var err error
+ 		if c.Bool("compact") {
+ 			toJSON, err = json.Marshal(result)
+ 		} else {
+@@ -130,3 +151,171 @@ func runMain(c *cli.Context) int {
+ 	os.Stdout.WriteString("\n")
+ 	return 0
+ }
++
++// runJSONL handles the --jsonl mode: it compiles the expression once, reads
++// newline-delimited JSON records, and evaluates the expression against each
++// record.
++func runJSONL(c *cli.Context, expression string) int {
++	var in io.Reader
++	if c.String("filename") != "" {
++		f, err := os.Open(c.String("filename"))
++		if err != nil {
++			return errMsg("Error opening input file: %s", err)
++		}
++		defer f.Close()
++		in = f
++	} else {
++		in = os.Stdin
++	}
++	return runJSONLStreams(expression, in, os.Stdout, os.Stderr)
++}
++
++// runJSONLStreams is the testable core of --jsonl mode. It compiles the
++// expression once before reading any input, then evaluates it against each
++// record read from in, writing one compact JSON result per record to out and
++// diagnostics to errOut. It returns the process exit code.
++func runJSONLStreams(expression string, in io.Reader, out, errOut io.Writer) int {
++	compiled, err := jmespath.Compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			fmt.Fprintf(errOut, "%s\n%s\n", syntaxError, syntaxError.HighlightLocation())
++			return 1
++		}
++		fmt.Fprintln(errOut, err)
++		return 1
++	}
++	if err := processJSONL(in, out, compiled); err != nil {
++		if je, ok := err.(*jsonlError); ok {
++			fmt.Fprintln(errOut, je.msg)
++			return je.code
++		}
++		fmt.Fprintln(errOut, err)
++		return 1
++	}
++	return 0
++}
++
++// jsonlError carries a JSONL processing failure along with the exit code it
++// should map to.
++type jsonlError struct {
++	code int
++	msg  string
++}
++
++func (e *jsonlError) Error() string {
++	return e.msg
++}
++
++// processJSONL evaluates compiled against each non-blank JSON record read from
++// r and writes one compact JSON result per record to w. Results are written
++// immediately after each record is evaluated, before EOF is reached. Blank
++// lines are skipped but still counted toward physical line numbers. It returns
++// nil on success, or a *jsonlError describing the first failure.
++func processJSONL(r io.Reader, w io.Writer, compiled *jmespath.JMESPath) error {
++	lines := newJSONLLineReader(r)
++	for {
++		line, lineNo, err := lines.Next()
++		if err == io.EOF {
++			return nil
++		}
++		if err != nil {
++			return &jsonlError{code: 1, msg: fmt.Sprintf("Error reading input: %s", err)}
++		}
++		if isBlankLine(line) {
++			continue
++		}
++		var input interface{}
++		if err := json.Unmarshal(line, &input); err != nil {
++			return &jsonlError{
++				code: 2,
++				msg:  fmt.Sprintf("Error parsing input json on line %d: %s", lineNo, err),
++			}
++		}
++		result, err := compiled.Search(input)
++		if err != nil {
++			return &jsonlError{
++				code: 1,
++				msg:  fmt.Sprintf("Error evaluating JMESPath expression: %s", err),
++			}
++		}
++		toJSON, err := json.Marshal(result)
++		if err != nil {
++			return &jsonlError{
++				code: 3,
++				msg:  fmt.Sprintf("Error marshalling result to JSON: %s", err),
++			}
++		}
++		// Emit the complete record (result plus newline) as a single write so
++		// each record becomes visible immediately, before EOF is reached.
++		record := make([]byte, 0, len(toJSON)+1)
++		record = append(record, toJSON...)
++		record = append(record, '\n')
++		if _, err := w.Write(record); err != nil {
++			return &jsonlError{code: 1, msg: err.Error()}
++		}
++	}
++}
++
++// jsonlLineReader reads newline-delimited lines while tracking physical line
++// numbers (1-based). It handles LF, CRLF and a final line without a trailing
++// newline, and never imposes a per-line length limit.
++type jsonlLineReader struct {
++	reader *bufio.Reader
++	lineNo int
++	done   bool
++}
++
++func newJSONLLineReader(r io.Reader) *jsonlLineReader {
++	return &jsonlLineReader{reader: bufio.NewReader(r)}
++}
++
++// Next returns the next physical line (without its trailing line terminator)
++// and its 1-based line number. Blank lines are returned as empty or
++// whitespace-only lines with the correct line number so callers can skip them
++// while still counting them. It returns io.EOF once the end of input is
++// reached.
++func (r *jsonlLineReader) Next() ([]byte, int, error) {
++	if r.done {
++		return nil, r.lineNo, io.EOF
++	}
++	line, err := r.reader.ReadBytes('\n')
++	if err == io.EOF && len(line) == 0 {
++		r.done = true
++		return nil, r.lineNo, io.EOF
++	}
++	r.lineNo++
++	line = trimLineEnding(line)
++	if err == io.EOF {
++		r.done = true
++		return line, r.lineNo, nil
++	}
++	if err != nil {
++		return nil, r.lineNo, err
++	}
++	return line, r.lineNo, nil
++}
++
++// trimLineEnding removes a trailing LF and, if present, a preceding CR, so
++// that LF and CRLF line endings are handled uniformly.
++func trimLineEnding(line []byte) []byte {
++	if len(line) > 0 && line[len(line)-1] == '\n' {
++		line = line[:len(line)-1]
++	}
++	if len(line) > 0 && line[len(line)-1] == '\r' {
++		line = line[:len(line)-1]
++	}
++	return line
++}
++
++// isBlankLine reports whether line consists solely of whitespace (or is empty).
++func isBlankLine(line []byte) bool {
++	for _, b := range line {
++		switch b {
++		case ' ', '\t', '\r', '\n', '\v', '\f':
++			continue
++		default:
++			return false
++		}
++	}
++	return true
++}
+diff --git a/jp_test.go b/jp_test.go
+new file mode 100644
+index 0000000..d73f052
+--- /dev/null
++++ b/jp_test.go
+@@ -0,0 +1,277 @@
++package main
++
++import (
++	"bytes"
++	"io"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/jmespath/go-jmespath"
++)
++
++type line struct {
++	no   int
++	text string
++}
++
++func readAllLines(t *testing.T, r *jsonlLineReader) []line {
++	t.Helper()
++	var out []line
++	for {
++		text, no, err := r.Next()
++		if err == io.EOF {
++			return out
++		}
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		out = append(out, line{no: no, text: string(text)})
++	}
++}
++
++func assertLines(t *testing.T, got, want []line) {
++	t.Helper()
++	if len(got) != len(want) {
++		t.Fatalf("got %d lines %#v, want %d lines %#v", len(got), got, len(want), want)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Errorf("line %d: got %#v, want %#v", i, got[i], want[i])
++		}
++	}
++}
++
++func TestJSONLLineReaderLF(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader("a\nb\nc\n"))
++	assertLines(t, readAllLines(t, r), []line{
++		{1, "a"}, {2, "b"}, {3, "c"},
++	})
++}
++
++func TestJSONLLineReaderCRLF(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader("a\r\nb\r\nc\r\n"))
++	assertLines(t, readAllLines(t, r), []line{
++		{1, "a"}, {2, "b"}, {3, "c"},
++	})
++}
++
++func TestJSONLLineReaderNoTrailingNewline(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader("a\nb\nc"))
++	assertLines(t, readAllLines(t, r), []line{
++		{1, "a"}, {2, "b"}, {3, "c"},
++	})
++}
++
++func TestJSONLLineReaderEmptyInput(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader(""))
++	assertLines(t, readAllLines(t, r), nil)
++}
++
++func TestJSONLLineReaderBlankLinesCountTowardLineNumbers(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader("a\n\n \nb\n"))
++	assertLines(t, readAllLines(t, r), []line{
++		{1, "a"}, {2, ""}, {3, " "}, {4, "b"},
++	})
++}
++
++func TestJSONLLineReaderCRLFBlankLine(t *testing.T) {
++	r := newJSONLLineReader(strings.NewReader("a\r\n\r\nb\r\n"))
++	assertLines(t, readAllLines(t, r), []line{
++		{1, "a"}, {2, ""}, {3, "b"},
++	})
++}
++
++func TestProcessJSONLBasic(t *testing.T) {
++	compiled := jmespath.MustCompile("foo")
++	var buf bytes.Buffer
++	err := processJSONL(strings.NewReader("{\"foo\":1}\n{\"foo\":2}\n"), &buf, compiled)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if got, want := buf.String(), "1\n2\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLNull(t *testing.T) {
++	compiled := jmespath.MustCompile("@")
++	var buf bytes.Buffer
++	if err := processJSONL(strings.NewReader("null\n"), &buf, compiled); err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if got, want := buf.String(), "null\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLNullField(t *testing.T) {
++	compiled := jmespath.MustCompile("foo")
++	var buf bytes.Buffer
++	if err := processJSONL(strings.NewReader("{\"foo\":null}\n"), &buf, compiled); err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if got, want := buf.String(), "null\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLBlankLinesSkipped(t *testing.T) {
++	compiled := jmespath.MustCompile("foo")
++	var buf bytes.Buffer
++	err := processJSONL(strings.NewReader("{\"foo\":1}\n\n  \n{\"foo\":2}\n"), &buf, compiled)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if got, want := buf.String(), "1\n2\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLEmptyInput(t *testing.T) {
++	compiled := jmespath.MustCompile("foo")
++	var buf bytes.Buffer
++	if err := processJSONL(strings.NewReader(""), &buf, compiled); err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if buf.Len() != 0 {
++		t.Errorf("expected no output, got %q", buf.String())
++	}
++}
++
++func TestProcessJSONLBadJSON(t *testing.T) {
++	compiled := jmespath.MustCompile("foo")
++	var buf bytes.Buffer
++	err := processJSONL(strings.NewReader("{\"foo\":1}\nnot json\n{\"foo\":2}\n"), &buf, compiled)
++	if err == nil {
++		t.Fatal("expected error")
++	}
++	je, ok := err.(*jsonlError)
++	if !ok {
++		t.Fatalf("expected *jsonlError, got %T", err)
++	}
++	if je.code != 2 {
++		t.Errorf("code = %d, want 2", je.code)
++	}
++	if !strings.Contains(je.msg, "line 2") {
++		t.Errorf("msg %q does not contain 'line 2'", je.msg)
++	}
++	// The first record must have been written; the bad record and anything
++	// after it must not be.
++	if got, want := buf.String(), "1\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
++func TestProcessJSONLBlankLinesCountTowardErrorLineNumber(t *testing.T) {
++	compiled := jmespath.MustCompile("@")
++	var buf bytes.Buffer
++	err := processJSONL(strings.NewReader("\n\nnot json\n"), &buf, compiled)
++	if err == nil {
++		t.Fatal("expected error")
++	}
++	je, ok := err.(*jsonlError)
++	if !ok {
++		t.Fatalf("expected *jsonlError, got %T", err)
++	}
++	if je.code != 2 {
++		t.Errorf("code = %d, want 2", je.code)
++	}
++	if !strings.Contains(je.msg, "line 3") {
++		t.Errorf("msg %q does not contain 'line 3'", je.msg)
++	}
++}
++
++// channelWriter sends each Write payload over a channel so tests can observe
++// output as it is produced without sharing a buffer across goroutines.
++type channelWriter struct {
++	ch chan []byte
++}
++
++func (w channelWriter) Write(p []byte) (int, error) {
++	b := make([]byte, len(p))
++	copy(b, p)
++	w.ch <- b
++	return len(p), nil
++}
++
++func TestProcessJSONLStreamsBeforeEOF(t *testing.T) {
++	pr, pw := io.Pipe()
++	compiled := jmespath.MustCompile("foo")
++	results := make(chan []byte, 2)
++	done := make(chan error, 1)
++	go func() {
++		done <- processJSONL(pr, channelWriter{ch: results}, compiled)
++	}()
++
++	// Write the first record but keep the pipe open.
++	if _, err := pw.Write([]byte("{\"foo\":1}\n")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++
++	// The first complete record must be observable before EOF.
++	select {
++	case b := <-results:
++		if got, want := string(b), "1\n"; got != want {
++			t.Errorf("first result = %q, want %q", got, want)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("timed out waiting for the first result before EOF")
++	}
++
++	// Now send the second record and close the pipe.
++	if _, err := pw.Write([]byte("{\"foo\":2}\n")); err != nil {
++		t.Fatalf("write: %v", err)
++	}
++	pw.Close()
++
++	select {
++	case b := <-results:
++		if got, want := string(b), "2\n"; got != want {
++			t.Errorf("second result = %q, want %q", got, want)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("timed out waiting for the second result")
++	}
++
++	if err := <-done; err != nil {
++		t.Fatalf("processJSONL error: %v", err)
++	}
++}
++
++// failIfRead reports whether r has been read from, for verifying that invalid
++// expressions fail before any input is consumed.
++type failIfRead struct {
++	read bool
++}
++
++func (r *failIfRead) Read(p []byte) (int, error) {
++	r.read = true
++	return 0, io.EOF
++}
++
++func TestJSONLInvalidExpressionFailsBeforeReadingInput(t *testing.T) {
++	in := &failIfRead{}
++	var out, errOut bytes.Buffer
++	code := runJSONLStreams("foo[", in, &out, &errOut)
++	if code == 0 {
++		t.Errorf("expected non-zero exit code for invalid expression")
++	}
++	if in.read {
++		t.Errorf("input was read before the expression was compiled")
++	}
++	if errOut.Len() == 0 {
++		t.Errorf("expected a diagnostic on stderr")
++	}
++}
++
++func TestJSONLStreamsCompileOnceAndEvaluate(t *testing.T) {
++	var out, errOut bytes.Buffer
++	code := runJSONLStreams("foo", strings.NewReader("{\"foo\":1}\n{\"foo\":2}\n"), &out, &errOut)
++	if code != 0 {
++		t.Fatalf("exit code = %d, stderr = %q", code, errOut.String())
++	}
++	if got, want := out.String(), "1\n2\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
+diff --git a/test/cases/jsonl.bats b/test/cases/jsonl.bats
+new file mode 100644
+index 0000000..30391d7
+--- /dev/null
++++ b/test/cases/jsonl.bats
+@@ -0,0 +1,82 @@
++@test "--jsonl appears in help output" {
++  run ./jp --help
++  [ "$status" -eq 0 ]
++  echo "$output" | grep "\-\-jsonl"
++}
++
++@test "--jsonl reads records from stdin in order" {
++  run bash -c "printf '{\"foo\":1}\n{\"foo\":2}\n' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == "1" ]
++  [ "${lines[1]}" == "2" ]
++  [ "${#lines[@]}" -eq 2 ]
++}
++
++@test "--jsonl reads records from file" {
++  printf '{"foo":1}\n{"foo":2}\n' > "$BATS_TMPDIR/input.jsonl"
++  run ./jp --jsonl -f "$BATS_TMPDIR/input.jsonl" foo
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == "1" ]
++  [ "${lines[1]}" == "2" ]
++  [ "${#lines[@]}" -eq 2 ]
++}
++
++@test "--jsonl prints a null record" {
++  run bash -c "printf 'null\n' | ./jp --jsonl @"
++  [ "$status" -eq 0 ]
++  [ "$output" == "null" ]
++}
++
++@test "--jsonl prints a null field result" {
++  run bash -c "printf '{\"foo\":null}\n' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "$output" == "null" ]
++}
++
++@test "--jsonl skips blank lines" {
++  run bash -c "printf '{\"foo\":1}\n\n  \n{\"foo\":2}\n' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == "1" ]
++  [ "${lines[1]}" == "2" ]
++  [ "${#lines[@]}" -eq 2 ]
++}
++
++@test "--jsonl bad json exits non-zero and reports the physical line number" {
++  run bash -c "printf '{\"foo\":1}\nnot json\n' | ./jp --jsonl foo"
++  [ "$status" -eq 2 ]
++  [ "${lines[0]}" == "1" ]
++  echo "$output" | grep "line 2"
++}
++
++@test "--jsonl counts blank lines toward the error line number" {
++  run bash -c "printf '\n\nnot json\n' | ./jp --jsonl @"
++  [ "$status" -eq 2 ]
++  echo "$output" | grep "line 3"
++}
++
++@test "--jsonl handles CRLF line endings" {
++  run bash -c "printf '{\"foo\":1}\r\n{\"foo\":2}\r\n' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == "1" ]
++  [ "${lines[1]}" == "2" ]
++  [ "${#lines[@]}" -eq 2 ]
++}
++
++@test "--jsonl handles a final line without a newline" {
++  run bash -c "printf '{\"foo\":1}\n{\"foo\":2}' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "${lines[0]}" == "1" ]
++  [ "${lines[1]}" == "2" ]
++  [ "${#lines[@]}" -eq 2 ]
++}
++
++@test "--jsonl empty input produces no output and exits 0" {
++  run bash -c "printf '' | ./jp --jsonl foo"
++  [ "$status" -eq 0 ]
++  [ "$output" == "" ]
++}
++
++@test "--jsonl invalid expression fails non-zero before reading input" {
++  run bash -c "printf '{\"foo\":1}\n' | ./jp --jsonl 'foo['"
++  [ "$status" -eq 1 ]
++}
+===changes.jsonl===
+{"schema_version": "dev_flow.change/v1", "action": "implemented", "updated_at": "2026-12-05T11:53:08Z", "source_snapshot": "25847531d766b21918c8f6be79b1b3cb68b497e52519b090d61b628155de8455", "review_snapshot": "97c0fe1d4c72d09ee196bb8c76a6860c1e2d9e0ea565c536f80f88e720fe830a", "files": ["jp.go", "jp_test.go", "test/cases/jsonl.bats"], "todos": ["todo-imp-flag", "todo-imp-reader", "todo-imp-compile-once", "todo-imp-process-loop", "todo-imp-error-handling", "todo-imp-legacy-preserve", "todo-imp-tests"], "summary": "首次实现 --jsonl 基础能力并补充 Go UT 与 bats 回归用例；旧单文档模式保留。"}

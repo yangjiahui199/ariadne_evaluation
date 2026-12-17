@@ -1,0 +1,1 @@
+The `wait` tool is only for `exec` cells, not Bash background tasks — the background `sleep 300` (task `96270`) will notify me automatically when it finishes. I'll stop here and resume monitoring when that notification arrives.

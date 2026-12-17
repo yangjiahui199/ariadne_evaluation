@@ -1,0 +1,238 @@
+--- baseline/color_test.go
++++ regression-tests/color_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,227 @@
+ 	}
+ }
+ 
++func TestColor_Fprint_ByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		body    string
++		wantN   int
++		want    string
++	}{
++		{
++			name:  "counts prefix and reset when color is enabled",
++			body:  "foo",
++			wantN: len("\x1b[31mfoo\x1b[0m"),
++			want:  "\x1b[31mfoo\x1b[0m",
++		},
++		{
++			name:    "counts body only when color is disabled",
++			disable: true,
++			body:    "foo",
++			wantN:   len("foo"),
++			want:    "foo",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprint(&buf, tt.body)
++			if err != nil {
++				t.Fatalf("Fprint() error = %v", err)
++			}
++			if n != tt.wantN {
++				t.Errorf("Fprint() n = %d, want %d", n, tt.wantN)
++			}
++			if got := buf.String(); got != tt.want {
++				t.Errorf("Fprint() wrote %q, want %q", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestColor_Fprintf_ByteCount(t *testing.T) {
++	tests := []struct {
++		name    string
++		disable bool
++		format  string
++		args    []interface{}
++	}{
++		{
++			name:   "counts prefix and reset when color is enabled",
++			format: "%s: %d / %.2f",
++			args:   []interface{}{"héllo", 42, 3.14159},
++		},
++		{
++			name:    "counts body only when color is disabled",
++			disable: true,
++			format:  "%s: %d / %.2f",
++			args:    []interface{}{"héllo", 42, 3.14159},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New(FgRed)
++			if tt.disable {
++				c.DisableColor()
++			} else {
++				c.EnableColor()
++			}
++
++			body := fmt.Sprintf(tt.format, tt.args...)
++			want := body
++			if !tt.disable {
++				want = "\x1b[31m" + body + "\x1b[0m"
++			}
++
++			var buf bytes.Buffer
++			n, err := c.Fprintf(&buf, tt.format, tt.args...)
++			if err != nil {
++				t.Fatalf("Fprintf() error = %v", err)
++			}
++			if n != len(want) {
++				t.Errorf("Fprintf() n = %d, want %d", n, len(want))
++			}
++			if got := buf.String(); got != want {
++				t.Errorf("Fprintf() wrote %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++// errorWriter writes full buffers until the configured failing call, on which
++// it accepts only a partial buffer before returning an error. It records the
++// number of Write calls and the bytes it accepted.
++type errorWriter struct {
++	failOn   int // 1-based Write call index that fails; 0 means never fail
++	partialN int // bytes accepted by the failing call
++	err      error
++
++	writes int
++	buf    bytes.Buffer
++}
++
++func (w *errorWriter) Write(p []byte) (int, error) {
++	w.writes++
++	if w.failOn == w.writes {
++		if w.partialN > len(p) {
++			w.partialN = len(p)
++		}
++		w.buf.Write(p[:w.partialN])
++		return w.partialN, w.err
++	}
++	w.buf.Write(p)
++	return len(p), nil
++}
++
++var errTestWrite = errors.New("test write error")
++
++func TestColor_FprintFprintf_WriteErrorRegression(t *testing.T) {
++	const (
++		prefix = "\x1b[31m"
++		reset  = "\x1b[0m"
++	)
++
++	entryPoints := []struct {
++		name string
++		body string
++		call func(c *Color, w io.Writer) (int, error)
++	}{
++		{
++			name: "Fprint",
++			body: "héllo42",
++			call: func(c *Color, w io.Writer) (int, error) {
++				return c.Fprint(w, "héllo", 42)
++			},
++		},
++		{
++			name: "Fprintf",
++			body: "héllo 42",
++			call: func(c *Color, w io.Writer) (int, error) {
++				return c.Fprintf(w, "%s %d", "héllo", 42)
++			},
++		},
++	}
++
++	for _, ep := range entryPoints {
++		t.Run(ep.name, func(t *testing.T) {
++			stages := []struct {
++				name       string
++				disable    bool
++				failOn     int
++				wantN      int
++				wantWrites int
++				wantOut    string
++			}{
++				{
++					name:       "prefix error stops before body and reset",
++					failOn:     1,
++					wantN:      2,
++					wantWrites: 1,
++					wantOut:    prefix[:2],
++				},
++				{
++					name:       "body error stops before reset",
++					failOn:     2,
++					wantN:      len(prefix) + 2,
++					wantWrites: 2,
++					wantOut:    prefix + ep.body[:2],
++				},
++				{
++					name:       "reset error returns accumulated bytes",
++					failOn:     3,
++					wantN:      len(prefix) + len(ep.body) + 2,
++					wantWrites: 3,
++					wantOut:    prefix + ep.body + reset[:2],
++				},
++				{
++					name:       "body error when color is disabled",
++					disable:    true,
++					failOn:     1,
++					wantN:      2,
++					wantWrites: 1,
++					wantOut:    ep.body[:2],
++				},
++			}
++
++			for _, tt := range stages {
++				t.Run(tt.name, func(t *testing.T) {
++					ew := &errorWriter{failOn: tt.failOn, partialN: 2, err: errTestWrite}
++					c := New(FgRed)
++					if tt.disable {
++						c.DisableColor()
++					} else {
++						c.EnableColor()
++					}
++
++					n, err := ep.call(c, ew)
++					if !errors.Is(err, errTestWrite) {
++						t.Fatalf("%s() error = %v, want %v", ep.name, err, errTestWrite)
++					}
++					if n != tt.wantN {
++						t.Errorf("%s() n = %d, want %d", ep.name, n, tt.wantN)
++					}
++					if ew.writes != tt.wantWrites {
++						t.Errorf("%s() Write calls = %d, want %d", ep.name, ew.writes, tt.wantWrites)
++					}
++					if got := ew.buf.String(); got != tt.wantOut {
++						t.Errorf("%s() wrote %q, want %q", ep.name, got, tt.wantOut)
++					}
++				})
++			}
++		})
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

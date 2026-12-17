@@ -1,0 +1,406 @@
+--- baseline/CHANGES.md
++++ candidate/CHANGES.md
+@@ -6,6 +6,15 @@
+   keyword, is deprecated and raises `TypeError` in Click 9.0. {pr}`3866`
+ - An {class}`Option` name written as a Python identifier is deprecated when it
+   is not already lower-cased. {pr}`3866`
++- Add {attr}`Parameter.spec`, the read-only canonical display spelling of a
++  parameter. An option's spec is the primary declaration with the longest
++  prefix (first declared on ties), an argument's spec is its explicit metavar
++  or upper-cased name. It is used for deprecation hints and error messages.
++  `Parameter.human_readable_name` is deprecated and will be removed in Click
++  9.0; use `spec` instead. {pr}`3885`
++- Add {meth}`Argument.get_help_spec`, which returns the argument's help page
++  left column (its formatted metavar). `Argument.get_help_record` now uses it,
++  matching `Option.get_help_spec`. {pr}`3885`
+ 
+ ## Version 8.5.1
+ 
+--- baseline/docs/parameters.md
++++ candidate/docs/parameters.md
+@@ -38,6 +38,34 @@
+ In the example, the argument's name is `filename`. The name must match the python arg name. To provide a different name for use in help text, see {ref}`doc-meta-variables`.
+ The option's names are `-t` and `--times`. More names are available for options and are covered in {ref}`options`.
+ 
++## Display Spec
++
++Every parameter exposes a read-only {attr}`Parameter.spec` attribute: the
++single canonical spelling Click uses when it needs a display name for a
++parameter. It is separate from the Python argument name used to bind the
++parameter to a callback.
++
++- For an option, `spec` is the primary declaration with the longest prefix
++  (`--verbose` wins over `-v`); when prefixes tie, the first declared
++  spelling is kept. Boolean flags with distinct on/off spellings use the
++  positive spelling, and an explicit callback name never participates in
++  the selection. Without a primary declaration, it falls back to the
++  internal name.
++- For an argument, `spec` is the explicit {attr}`Parameter.metavar` if set,
++  otherwise the upper-cased internal name. It carries no optional, repeat,
++  or deprecation markers.
++
++`spec` is the bare spelling used in error messages and deprecation hints.
++The help page left column is provided by {meth}`Parameter.get_help_spec`,
++which renders the full display: options keep their aliases, value
++placeholder, and double-flag format, while arguments render the formatted
++metavar with any applicable markers.
++
++```{versionchanged} 8.6.0
++`Parameter.human_readable_name` is deprecated and will be removed in Click 9.0.
++Use {attr}`Parameter.spec` instead.
++```
++
+ ```{eval-rst}
+ .. click:example::
+ 
+--- baseline/docs/upgrade-guides.md
++++ candidate/docs/upgrade-guides.md
+@@ -15,6 +15,7 @@
+ For each deprecation, provide a brief explanation, and direct users to new function / class if available.
+ - A parameter name that is not a valid Python identifier, or that is a [Python keyword](https://docs.python.org/3/reference/lexical_analysis.html#keywords), is deprecated and raises `TypeError` in 9.0. [`str.isidentifier()`](https://docs.python.org/3/library/stdtypes.html#str.isidentifier) decides the first case, so `click.argument("0foo")` fails it. It accepts a keyword, so `click.option("--from")` names a parameter `from`, which no callback can declare. [Soft keywords](https://docs.python.org/3/reference/lexical_analysis.html#soft-keywords) such as `match` and `type` are contextual and unaffected, and `--True` and `--None` lower case out of the keyword set. To migrate, pass an explicit name (`click.option("--from", "source")`, `click.option("--0-file", "zero_file")`). An argument takes one declaration and has no explicit-name channel, so rename it and pass `metavar` to keep its old display (`click.argument("zero_file", metavar="0-FILE")`). See [#3827](https://github.com/pallets/click/pull/3827) and [#3866](https://github.com/pallets/click/pull/3866).
+ - An option name written as a Python identifier is deprecated when it is not already lower cased: `click.option("--x", "Foo_Bar")` names `foo_bar` rather than `Foo_Bar`. To migrate, spell the name the way the callback declares it. See [#3827](https://github.com/pallets/click/pull/3827).
++- `Parameter.human_readable_name` is deprecated and will be removed in Click 9.0. It mixed the binding name, the canonical flag spelling, and the help metavar in a single attribute. Use the read-only [`Parameter.spec`](parameters.md#display-spec) for the bare canonical display spelling, or `Parameter.get_help_spec(ctx)` for the help page left column. A subclass that overrides `human_readable_name` should override `spec` instead.
+ - `CliRunner.isolated_filesystem()` is deprecated and will be removed in Click 9.0. The helper predates Python 3 and modern pytest, and it relies on `os.chdir`, which mutates process-global state and is therefore not thread-safe. Replace it with a temporary directory (`tempfile.TemporaryDirectory`, or pytest's `tmp_path` fixture) and pass absolute paths to the command instead of relying on the current working directory. To run commands in parallel, use process-based isolation (such as `pytest-xdist`) rather than threads, since `CliRunner.invoke()` also redirects the process-global standard streams and other interpreter-wide state. See [#3700](https://github.com/pallets/click/issues/3700), [#3501](https://github.com/pallets/click/issues/3501) and the [testing guide](testing.md#running-tests-in-parallel).
+ 
+ ### Removals with prior deprecation
+--- baseline/src/click/core.py
++++ candidate/src/click/core.py
+@@ -2353,6 +2353,25 @@
+     deprecated: bool | str
+     help: str | None
+ 
++    def __init_subclass__(cls, **kwargs: t.Any) -> None:
++        """Warn subclasses that still override the deprecated
++        :attr:`human_readable_name` attribute instead of :attr:`spec`.
++
++        .. versionadded:: 8.6.0
++        """
++        super().__init_subclass__(**kwargs)
++
++        if "human_readable_name" in cls.__dict__:
++            import warnings
++
++            warnings.warn(
++                f"{cls.__name__} overrides 'human_readable_name'. Override"
++                " 'spec' instead; 'human_readable_name' is deprecated and"
++                " will be removed in Click 9.0.",
++                DeprecationWarning,
++                stacklevel=2,
++            )
++
+     def __init__(
+         self,
+         param_decls: cabc.Sequence[str] | None = None,
+@@ -2432,7 +2451,7 @@
+ 
+             if required and deprecated:
+                 raise ValueError(
+-                    f"The {self.param_type_name} '{self.human_readable_name}' "
++                    f"The {self.param_type_name} '{self.spec}' "
+                     "is deprecated and still required. A deprecated "
+                     f"{self.param_type_name} cannot be required."
+                 )
+@@ -2517,11 +2536,36 @@
+         )
+ 
+     @property
++    def spec(self) -> str:
++        """The canonical display spelling of this parameter.
++
++        This is a single bare spelling: an :class:`Option` returns the
++        flag with the longest prefix among its primary declarations, an
++        :class:`Argument` returns its metavar or upper-cased name. Unlike
++        :meth:`get_help_spec`, it carries no aliases, value placeholder,
++        or optional/repeat/deprecated markers. The base implementation
++        returns the internal :attr:`name`.
++
++        .. versionadded:: 8.6.0
++        """
++        return self.name
++
++    @property
+     def human_readable_name(self) -> str:
+-        """Returns the human readable name of this parameter.  This is the
+-        same as the name for options, but the metavar for arguments.
+-        """
+-        return self.name
++        """Returns the human readable name of this parameter.
++
++        .. deprecated:: 8.6.0
++            Will be removed in Click 9.0. Use :attr:`spec` instead.
++        """
++        import warnings
++
++        warnings.warn(
++            "'human_readable_name' is deprecated and will be removed in"
++            " Click 9.0. Use 'spec' instead.",
++            DeprecationWarning,
++            stacklevel=2,
++        )
++        return self.spec
+ 
+     def make_metavar(self, ctx: Context) -> str:
+         if self.metavar is not None:
+@@ -2873,7 +2917,7 @@
+                     "{extra_message}"
+                 ).format(
+                     param_type=self.param_type_name,
+-                    name=self.human_readable_name,
++                    name=self.spec,
+                     extra_message=_format_deprecated_suffix(self.deprecated),
+                 )
+                 echo(style(message, fg="red"), err=True)
+@@ -2933,7 +2977,7 @@
+         .. versionchanged:: 8.4.0
+             ``ctx`` can be ``None``.
+         """
+-        hint_list = self.opts or [self.human_readable_name]
++        hint_list = self.opts or [self.spec]
+         return " / ".join(f"'{x}'" for x in hint_list)
+ 
+     def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
+@@ -3140,6 +3184,23 @@
+         return self.is_flag and isinstance(self.type, types.BoolParamType)
+ 
+     @property
++    def spec(self) -> str:
++        """The canonical flag spelling of this option.
++
++        Picks the primary declaration with the longest prefix, keeping the
++        first declared spelling when prefixes tie. Boolean flags with
++        distinct on/off spellings use the positive (primary) spelling.
++        Falls back to the internal name when the option has no primary
++        declaration. The explicit callback name never participates in this
++        selection.
++
++        .. versionadded:: 8.6.0
++        """
++        if self.opts:
++            return max(self.opts, key=lambda opt: len(_split_opt(opt)[0]))
++        return self.name
++
++    @property
+     def flag_activation_value(self) -> t.Any:
+         """Value the function receives when this flag is activated on the command line.
+ 
+@@ -3835,7 +3896,15 @@
+         super().__init__(param_decls, required=required, help=help, **attrs)
+ 
+     @property
+-    def human_readable_name(self) -> str:
++    def spec(self) -> str:
++        """The canonical display spelling of this argument.
++
++        This is the explicit :attr:`metavar` if set, otherwise the
++        upper-cased internal name. Unlike :meth:`get_help_spec`, this bare
++        spec carries no optional, repeat, or deprecation markers.
++
++        .. versionadded:: 8.6.0
++        """
+         if self.metavar is not None:
+             return self.metavar
+         return self.name.upper()
+@@ -3883,6 +3952,18 @@
+     def get_usage_pieces(self, ctx: Context) -> list[str]:
+         return [self.make_metavar(ctx)]
+ 
++    def get_help_spec(self, ctx: Context) -> str:
++        """Returns the left column of the argument's help record: its
++        formatted metavar, like ``NAME``, ``[NAME]``, or ``NAME...``.
++
++        The default format carries the applicable optional, repeat, and
++        deprecation markers; an explicit :attr:`metavar` is kept as-is.
++        This matches the left column returned by :meth:`get_help_record`.
++
++        .. versionadded:: 8.6.0
++        """
++        return self.make_metavar(ctx)
++
+     def get_help_record(self, ctx: Context) -> tuple[str, str]:
+         """Returns the argument's help row: its metavar and its help text.
+ 
+@@ -3894,12 +3975,12 @@
+             Always returns a tuple. It used to return ``None`` when ``help`` was
+             not set.
+         """
+-        return self.make_metavar(ctx), self.help or ""
++        return self.get_help_spec(ctx), self.help or ""
+ 
+     def get_error_hint(self, ctx: Context | None) -> str:
+         if ctx is not None:
+             return f"'{self.make_metavar(ctx)}'"
+-        return f"'{self.human_readable_name}'"
++        return f"'{self.spec}'"
+ 
+     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
+         parser.add_argument(dest=self.name, nargs=self.nargs, obj=self)
+--- baseline/tests/test_arguments.py
++++ candidate/tests/test_arguments.py
+@@ -830,6 +830,37 @@
+     result = runner.invoke(cli, ["--help"])
+     assert result.exit_code == 0
+     assert result.output.splitlines()[0] == f"Usage: cli [OPTIONS] {expected}"
++
++
++@pytest.mark.parametrize(
++    ("kwargs", "expected_spec"),
++    [
++        ({}, "FOO"),
++        ({"required": True}, "FOO"),
++        ({"required": False}, "FOO"),
++        ({"nargs": -1}, "FOO"),
++        ({"nargs": 2}, "FOO"),
++        ({"required": False, "deprecated": True}, "FOO"),
++        ({"metavar": "0FOO"}, "0FOO"),
++    ],
++)
++def test_argument_spec_is_bare(kwargs, expected_spec):
++    """``spec`` never carries optional, repeat, or deprecation markers."""
++    arg = click.Argument(["foo"], **kwargs)
++    assert arg.spec == expected_spec
++
++
++def test_argument_get_help_spec_matches_help_record():
++    """The help record left column comes from ``get_help_spec()``."""
++    ctx = click.Context(click.Command("cli"))
++
++    arg = click.Argument(["foo"], required=False, nargs=-1)
++    assert arg.get_help_spec(ctx) == "[FOO]..."
++    assert arg.get_help_record(ctx)[0] == arg.get_help_spec(ctx)
++
++    arg = click.Argument(["foo"], metavar="0FOO")
++    assert arg.get_help_spec(ctx) == "0FOO"
++    assert arg.get_help_record(ctx)[0] == "0FOO"
+ 
+ 
+ @pytest.mark.parametrize(
+--- baseline/tests/test_deprecations.py
++++ candidate/tests/test_deprecations.py
+@@ -217,3 +217,38 @@
+         with warnings.catch_warnings():
+             warnings.simplefilter("error", DeprecationWarning)
+             click.Option(["Foo_Bar"])
++
++
++@pytest.mark.parametrize(
++    "make_param",
++    [
++        pytest.param(lambda: click.Option(["-v", "--verbose"]), id="option"),
++        pytest.param(lambda: click.Argument(["foo"]), id="argument"),
++    ],
++)
++def test_human_readable_name_deprecated(make_param):
++    """Reading ``human_readable_name`` warns and returns the new ``spec``."""
++    param = make_param()
++
++    with pytest.warns(DeprecationWarning, match="'human_readable_name' is deprecated"):
++        assert param.human_readable_name == param.spec
++
++
++def test_human_readable_name_override_deprecated():
++    """A subclass overriding the old attribute warns at definition time."""
++
++    with pytest.warns(DeprecationWarning, match="Override 'spec' instead"):
++
++        class CustomOption(click.Option):
++            @property
++            def human_readable_name(self):
++                return "custom"
++
++
++def test_human_readable_name_not_override_not_deprecated(recwarn):
++    """A subclass that does not override the old attribute stays silent."""
++
++    class CustomOption(click.Option):
++        pass
++
++    assert [w for w in recwarn if issubclass(w.category, DeprecationWarning)] == []
+--- baseline/tests/test_options.py
++++ candidate/tests/test_options.py
+@@ -98,6 +98,61 @@
+         assert opt.get_help_record(ctx)[0] == expected
+ 
+ 
++@pytest.mark.parametrize(
++    ("param_decls", "expected"),
++    [
++        # Longest prefix wins.
++        (["-v", "--verbose"], "--verbose"),
++        (["--verbose", "-v"], "--verbose"),
++        (["-c", "--config"], "--config"),
++        # Equal prefixes keep the first declared spelling.
++        (["-a", "-b", "-c"], "-a"),
++        (["--first", "--second"], "--first"),
++        # Boolean pairs use the positive (primary) spelling.
++        (["--flag/--no-flag"], "--flag"),
++        (["--cache/--no-cache", "--c/--nc"], "--cache"),
++        # The explicit callback name never participates in the spec.
++        (["--foo-bar", "-f", "explicit_name"], "--foo-bar"),
++    ],
++)
++def test_option_spec(param_decls, expected):
++    opt = click.Option(param_decls, is_flag=True)
++    assert opt.spec == expected
++
++
++def test_option_spec_falls_back_to_internal_name():
++    with pytest.warns(DeprecationWarning, match="not a valid Python identifier"):
++        opt = click.Option([], expose_value=False)
++
++    assert opt.opts == []
++    assert opt.spec == opt.name
++
++
++def test_human_readable_name_deprecated():
++    opt = click.Option(["-v", "--verbose"], is_flag=True)
++
++    with pytest.warns(DeprecationWarning, match="'human_readable_name' is deprecated"):
++        assert opt.human_readable_name == opt.spec
++
++
++def test_human_readable_name_override_deprecated():
++    with pytest.warns(DeprecationWarning, match="Override 'spec' instead"):
++
++        class CustomOption(click.Option):
++            @property
++            def human_readable_name(self):
++                return "custom"
++
++
++def test_human_readable_name_inherited_is_silent(recwarn):
++    class CustomOption(click.Option):
++        pass
++
++    assert not [
++        w for w in recwarn if issubclass(w.category, DeprecationWarning)
++    ]
++
++
+ @pytest.mark.parametrize("deprecated", [True, "USE B INSTEAD"])
+ def test_deprecated_warning(runner, deprecated):
+     @click.command()
+@@ -114,10 +169,23 @@
+ 
+     result = runner.invoke(cli, ["--my-option", "hello"])
+     assert result.exit_code == 0, result.output
+-    assert "option 'my_option' is deprecated" in result.output
++    assert "option '--my-option' is deprecated" in result.output
+ 
+     if isinstance(deprecated, str):
+         assert deprecated in result.output
++
++
++def test_deprecated_warning_uses_canonical_spec_even_with_short_alias(runner):
++    """The deprecation hint names the canonical flag spelling, not the
++    internal name, and stays the same when a short alias is used."""
++    @click.command()
++    @click.option("-m", "--my-option", deprecated=True, default="default")
++    def cli(my_option):
++        click.echo(my_option)
++
++    result = runner.invoke(cli, ["-m", "hello"])
++    assert result.exit_code == 0, result.output
++    assert "option '--my-option' is deprecated" in result.output
+ 
+ 
+ def test_deprecated_required(runner):

@@ -1,0 +1,224 @@
+--- baseline/README.md
++++ candidate/README.md
+@@ -154,6 +154,9 @@
+ result.Map() map[string]gjson.Result
+ result.Get(path string) Result
+ result.ForEach(iterator func(key, value Result) bool)
++result.All() iter.Seq2[Result, Result]
++result.Keys() iter.Seq[Result]
++result.Values() iter.Seq[Result]
+ result.Less(token Result, caseSensitive bool) bool
+ ```
+ 
+@@ -349,6 +352,25 @@
+ 	println(value.String()) 
+ 	return true // keep iterating
+ })
++```
++
++`All` (requires Go 1.23 or higher) returns a key/value iterator with the same
++semantics as `ForEach`, so it can be used directly with a `range` statement.
++`Keys` and `Values` project only the keys or values without reordering or
++deduplicating. Breaking out of the loop stops iteration.
++
++```go
++for key, value := range result.All() {
++	println(key.String(), value.String())
++}
++
++for key := range result.Keys() {
++	println(key.String())
++}
++
++for value := range result.Values() {
++	println(value.String())
++}
+ ```
+ 
+ ## Simple Parse and Get
+--- baseline/gjson.go
++++ candidate/gjson.go
+@@ -8,6 +8,7 @@
+ package gjson
+ 
+ import (
++	"iter"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -231,11 +232,51 @@
+ // the value of each item. If the result is not a JSON array or object, the
+ // iterator will pass back one value equal to the result.
+ func (t Result) ForEach(iterator func(key, value Result) bool) {
++	t.forEach(iterator)
++}
++
++// All returns an iterator over the key and value of each item in the result,
++// which can be used directly in a Go range statement. It has the same
++// semantics as ForEach: a non-existent value iterates nothing, an Object
++// iterates each key and value in order, an Array iterates each numeric index
++// and value, and any other value iterates a single item with an empty key and
++// the value itself. Iteration stops early when the range loop breaks or the
++// yield function returns false.
++func (t Result) All() iter.Seq2[Result, Result] {
++	return t.forEach
++}
++
++// Keys returns an iterator over only the keys of each item. It has the same
++// order and semantics as All and does not modify the underlying Result.
++func (t Result) Keys() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		for key := range t.All() {
++			if !yield(key) {
++				return
++			}
++		}
++	}
++}
++
++// Values returns an iterator over only the values of each item. It has the
++// same order and semantics as All and does not modify the underlying Result.
++func (t Result) Values() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		for _, value := range t.All() {
++			if !yield(value) {
++				return
++			}
++		}
++	}
++}
++
++// forEach iterates through values and calls yield for each key/value pair.
++func (t Result) forEach(yield func(key, value Result) bool) {
+ 	if !t.Exists() {
+ 		return
+ 	}
+ 	if t.Type != JSON {
+-		iterator(Result{}, t)
++		yield(Result{}, t)
+ 		return
+ 	}
+ 	json := t.Raw
+@@ -300,7 +341,7 @@
+ 		} else {
+ 			value.Index = s + t.Index
+ 		}
+-		if !iterator(key, value) {
++		if !yield(key, value) {
+ 			return
+ 		}
+ 		idx++
+--- baseline/gjson_test.go
++++ candidate/gjson_test.go
+@@ -7,6 +7,7 @@
+ 	"fmt"
+ 	"math"
+ 	"math/rand"
++	"reflect"
+ 	"strconv"
+ 	"strings"
+ 	"testing"
+@@ -422,6 +423,93 @@
+ 	assert(t, count == 3)
+ 	ParseBytes([]byte(`{"bad`)).ForEach(nil)
+ 	ParseBytes([]byte(`{"ok":"bad`)).ForEach(nil)
++}
++func TestResultIterators(t *testing.T) {
++	// Object: keys and values are yielded in original traversal order.
++	obj := Parse(`{"z":1,"a":2,"m":3}`)
++	var keys, values []string
++	for key, value := range obj.All() {
++		keys = append(keys, key.String())
++		values = append(values, value.String())
++	}
++	assert(t, reflect.DeepEqual(keys, []string{"z", "a", "m"}))
++	assert(t, reflect.DeepEqual(values, []string{"1", "2", "3"}))
++
++	// Keys and Values project the same order without reordering or dedup.
++	var projectedKeys, projectedValues []string
++	for key := range obj.Keys() {
++		projectedKeys = append(projectedKeys, key.String())
++	}
++	for value := range obj.Values() {
++		projectedValues = append(projectedValues, value.String())
++	}
++	assert(t, reflect.DeepEqual(projectedKeys, keys))
++	assert(t, reflect.DeepEqual(projectedValues, values))
++
++	// Array: numeric indices are yielded in order.
++	arr := Parse(`["x","y","z"]`)
++	var indices []string
++	for key := range arr.Keys() {
++		indices = append(indices, key.String())
++	}
++	assert(t, reflect.DeepEqual(indices, []string{"0", "1", "2"}))
++	var arrValues []string
++	for value := range arr.Values() {
++		arrValues = append(arrValues, value.String())
++	}
++	assert(t, reflect.DeepEqual(arrValues, []string{"x", "y", "z"}))
++
++	// Scalar: a single item with an empty key and the value itself.
++	var scalarCount int
++	for key, value := range Parse(`"hello"`).All() {
++		scalarCount++
++		assert(t, key.Type == Null && key.Raw == "")
++		assert(t, value.String() == "hello")
++	}
++	assert(t, scalarCount == 1)
++
++	// Missing/non-existent value: nothing is yielded.
++	var missingCount int
++	for range (Result{}).All() {
++		missingCount++
++	}
++	assert(t, missingCount == 0)
++
++	// Empty containers: nothing is yielded.
++	var emptyCount int
++	for range Parse(`{}`).All() {
++		emptyCount++
++	}
++	for range Parse(`[]`).All() {
++		emptyCount++
++	}
++	assert(t, emptyCount == 0)
++
++	// Breaking out of the loop stops iteration immediately.
++	var broke int
++	for range Parse(`[1,2,3,4]`).All() {
++		broke++
++		break
++	}
++	assert(t, broke == 1)
++
++	// All matches ForEach semantics.
++	var fkeys, fvalues []string
++	obj.ForEach(func(key, value Result) bool {
++		fkeys = append(fkeys, key.String())
++		fvalues = append(fvalues, value.String())
++		return true
++	})
++	assert(t, reflect.DeepEqual(fkeys, keys))
++	assert(t, reflect.DeepEqual(fvalues, values))
++
++	// Duplicate object keys are preserved, not deduplicated.
++	dup := Parse(`{"a":1,"a":2,"b":3}`)
++	var dupKeys []string
++	for key := range dup.Keys() {
++		dupKeys = append(dupKeys, key.String())
++	}
++	assert(t, reflect.DeepEqual(dupKeys, []string{"a", "a", "b"}))
+ }
+ func TestMap(t *testing.T) {
+ 	assert(t, len(ParseBytes([]byte(`"asdf"`)).Map()) == 0)
+--- baseline/go.mod
++++ candidate/go.mod
+@@ -1,6 +1,6 @@
+ module github.com/tidwall/gjson
+ 
+-go 1.12
++go 1.23
+ 
+ require (
+ 	github.com/tidwall/match v1.1.1

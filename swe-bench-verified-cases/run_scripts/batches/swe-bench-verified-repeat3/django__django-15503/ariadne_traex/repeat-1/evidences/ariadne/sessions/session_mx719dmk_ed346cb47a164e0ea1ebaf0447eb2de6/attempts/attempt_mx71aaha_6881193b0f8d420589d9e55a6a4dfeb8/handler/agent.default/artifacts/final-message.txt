@@ -1,0 +1,28 @@
+修复完成，改动保留在工作区中（未提交、未 push）。
+
+## 根因
+
+`django/db/models/fields/json.py` 中 `HasKeyLookup.as_sql()` 用 `compile_json_path()` 生成 has_key 的 JSON 路径。该函数会把形如 `"1111"` 的键当作数组下标处理，生成 `$[1111]`，因此 `{'1111': 'bar'}` 这类对象键在 SQLite/MySQL/Oracle 上永远匹配不到。PostgreSQL 走 `?` 操作符，不经过该路径，所以本来正常。
+
+## 源码改动
+
+`django/db/models/fields/json.py`：
+
+1. `HasKeyLookup` 新增 `compile_json_path_final_key()`：把路径最后一段编译为对象键语法 `."1111"`（用 `json.dumps` 加引号），不再解释为数组下标。`as_sql()` 对 `has_key` / `has_keys` / `has_any_keys` 的每个键都使用它，中间路径段仍沿用原有规则（数组下标语义），因此 `value__d__1__has_key="f"` 等行为不变。
+2. `KeyTransformIsNull`（SQLite/Oracle 上 `key__isnull` 复用 `HasKey`）覆盖最终键编译为原 `compile_json_path` 语义，保证 `value__d__0__isnull=False` 等数字数组下标行为不被破坏。
+3. PostgreSQL 的 `as_postgresql` 直接生成 `lhs ? rhs`，完全不经过 `as_sql`，行为零改动。
+
+生成的 SQLite SQL 已验证：`JSON_TYPE(value, '$."1111"') IS NOT NULL`；数组场景仍为 `JSON_TYPE(value, '$."d"[0]') IS NOT NULL`。
+
+## 测试
+
+`tests/model_fields/test_jsonfield.py` 新增 3 个回归测试（`test_has_key_numeric_key`、`test_has_keys_numeric_key`、`test_has_any_keys_numeric_key`），并确认它们在未打源码补丁时失败、修复后通过。
+
+验证结果（本地 SQLite）：
+
+- `./.swe-bench/run-tests`：90 tests OK（skipped=8）
+- `model_fields` 全量：431 tests OK
+- `queries` 全量：441 tests OK
+- `db_functions`、`expressions`、`annotations`：589 tests OK
+
+仅 `django/db/models/fields/json.py` 与 `tests/model_fields/test_jsonfield.py` 两个文件被修改。

@@ -1,0 +1,107 @@
+diff --git a/astropy/io/fits/diff.py b/astropy/io/fits/diff.py
+index 100cdf1..0dc5baf 100644
+--- a/astropy/io/fits/diff.py
++++ b/astropy/io/fits/diff.py
+@@ -1224,6 +1224,29 @@ class RawDataDiff(ImageDataDiff):
+         )
+ 
+ 
++def _is_vla_column(column):
++    """Return whether a table column holds variable-length array data."""
++    # Variable-length arrays are indicated by a "P" (32-bit descriptor) or
++    # "Q" (64-bit descriptor) format code, e.g. "PJ" or "QD".
++    return "P" in column.format or "Q" in column.format
++
++
++def _vla_values_equal(a, b, rtol=0.0, atol=0.0):
++    """Compare two variable-length array values, honoring the tolerances.
++
++    Numeric arrays are compared with `numpy.allclose` so that ``rtol`` and
++    ``atol`` are applied, while other arrays (e.g. character arrays) are
++    compared exactly.  The shapes must match in all cases; otherwise
++    `numpy.allclose` could consider arrays of different lengths equal due to
++    broadcasting.
++    """
++    if a.shape != b.shape:
++        return False
++    if np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number):
++        return np.allclose(a, b, rtol=rtol, atol=atol)
++    return np.array_equal(a, b)
++
++
+ class TableDataDiff(_BaseDiff):
+     """
+     Diff two table data arrays. It doesn't matter whether the data originally
+@@ -1449,12 +1472,15 @@ class TableDataDiff(_BaseDiff):
+                 arrb.dtype, np.floating
+             ):
+                 diffs = where_not_allclose(arra, arrb, rtol=self.rtol, atol=self.atol)
+-            elif "P" in col.format:
++            elif _is_vla_column(col):
++                # Variable-length array columns store one array per row and
++                # those arrays may have different lengths and shapes, so they
++                # cannot be compared as a whole; compare them row by row.
+                 diffs = (
+                     [
+                         idx
+                         for idx in range(len(arra))
+-                        if not np.allclose(
++                        if not _vla_values_equal(
+                             arra[idx], arrb[idx], rtol=self.rtol, atol=self.atol
+                         )
+                     ],
+diff --git a/astropy/io/fits/tests/test_diff.py b/astropy/io/fits/tests/test_diff.py
+index adfebe6..97f0771 100644
+--- a/astropy/io/fits/tests/test_diff.py
++++ b/astropy/io/fits/tests/test_diff.py
+@@ -923,3 +923,50 @@ def test_rawdatadiff_diff_with_rtol(tmp_path):
+ 
+     assert "...and at 1 more indices." in str1
+     assert "...and at 1 more indices." not in str2
++
++
++def test_fitsdiff_vla_identical(tmp_path):
++    """Regression test for https://github.com/astropy/astropy/issues/14539
++
++    Diffing a file containing variable-length array columns against itself
++    should not report any differences.
++    """
++    path = tmp_path / "vla.fits"
++    columns = [
++        Column("a", format="QD", array=[[0], [0, 0]]),
++        Column("b", format="PA", array=["ab", "cde"]),
++    ]
++    BinTableHDU.from_columns(columns).writeto(path)
++
++    diff = FITSDiff(path, path)
++    assert diff.identical
++    assert "No differences found." in diff.report()
++
++
++def test_fitsdiff_vla_different(tmp_path):
++    """Differences in variable-length array data must still be reported."""
++    path1 = tmp_path / "vla1.fits"
++    path2 = tmp_path / "vla2.fits"
++    BinTableHDU.from_columns([Column("a", format="QD", array=[[0], [0, 0]])]).writeto(
++        path1
++    )
++    BinTableHDU.from_columns([Column("a", format="QD", array=[[0, 0], [0]])]).writeto(
++        path2
++    )
++
++    diff = FITSDiff(path1, path2)
++    assert not diff.identical
++    report = diff.report()
++    assert "Column a data differs in row 0:" in report
++    assert "Column a data differs in row 1:" in report
++    assert "2 different table data element(s) found" in report
++
++    # Values within the requested tolerances are not differences.
++    BinTableHDU.from_columns([Column("a", format="QD", array=[[1.0], [0.0, 0.0]])]).writeto(
++        path1, overwrite=True
++    )
++    BinTableHDU.from_columns(
++        [Column("a", format="QD", array=[[1.001], [0.0, 0.0]])]
++    ).writeto(path2, overwrite=True)
++    assert FITSDiff(path1, path2, rtol=0.01).identical
++    assert not FITSDiff(path1, path2, rtol=0.0).identical

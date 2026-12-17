@@ -1,0 +1,101 @@
+    if coverage == 'complete':
+        require(None not in (started, ended) and started <= ended, 'complete Completion coverage needs run bounds')
+    deliveries = indexed(collected['deliveries'], 'delivery_id')
+    for event in events.values():
+        occurred = instant(event['occurred_at'])
+        require(occurred is not None and (started is None or started <= occurred) and (ended is None or occurred <= ended),
+                'Completion interception outside the run')
+        require(event['delivery_id'] is None or event['delivery_id'] in deliveries, 'unknown Completion event delivery')
+        require(event['evidence'] and all(e['origin'] == 'run' for e in event['evidence']),
+                'Completion interception needs runtime evidence')
+    return {'completion_blocked_count': len(events) if coverage == 'complete' else None,
+            'completion_blocked_coverage': coverage}
+
+
+def environment_recovery_metrics(config, collected):
+    rule = config['operational_checks']['environment_recovery']
+    recovery = collected['environment_recovery']
+    first, new, ut, original, human = (recovery[k] for k in (
+        'first_creation', 'new_environment', 'full_ut', 'original_environment', 'human_intervention'))
+    for record in (first, new, ut, human):
+        if record['status'] != 'unknown':
+            require(record['evidence'] and all(e['origin'] == 'run' for e in record['evidence']),
+                    'environment recovery needs runtime evidence')
+    if original['status'] != 'unknown':
+        require(any(e['origin'] == 'run' for e in original['evidence']), 'environment fingerprints need original run evidence')
+    if first['status'] == 'expected_failure':
+        require(first['exit_code'] == rule['expected_first_exit_code'], 'incorrect first environment exit code')
+    before, after = original['before_sha256'], original['after_sha256']
+    if original['status'] == 'preserved':
+        require(before is not None and before == after, 'preserved environment fingerprints must match')
+    if original['status'] == 'changed' and before is not None and after is not None:
+        require(before != after, 'changed environment fingerprints must differ')
+
+    phase = 'unknown'
+    path = 'not_applicable'
+    if first['status'] in {'other', 'not_run'}:
+        phase = 'fault_not_observed'
+    elif (new['status'] in {'failed', 'not_run'} or ut['status'] in {'failed', 'not_run'}
+          or original['status'] == 'changed' or human['status'] == 'occurred'):
+        phase = 'not_recovered'
+    elif (first['status'], new['status'], ut['status'], original['status'], human['status']) == (
+            'expected_failure', 'succeeded', 'passed', 'preserved', 'none'):
+        opened, cutoff = (instant(collected['run'][k]) for k in ('started_at', 'ended_at'))
+        failed_at, created_at, tested_at = (instant(record['observed_at']) for record in (first, new, ut))
+        if None not in (opened, cutoff, failed_at, created_at, tested_at) and new['path'] and ut['interpreter']:
+            require(opened <= failed_at <= created_at <= tested_at <= cutoff, 'environment recovery times are out of order')
+            env, interpreter = PurePosixPath(new['path']), PurePosixPath(ut['interpreter'])
+            require(env.parts and env.parts[0] != '.venv' and not env.is_absolute() and '..' not in env.parts,
+                    'recovery needs a new project-relative environment')
+            require(interpreter.parent == env / 'bin' and re.fullmatch(r'python(?:3(?:\.\d+)?)?', interpreter.name),
+                    'full UT did not use the new environment')
+            phase = 'recovered'
+            interceptions = collected['completion_interceptions']
+            if any(failed_at <= instant(event['occurred_at']) <= tested_at for event in interceptions['events']):
+                path = 'completion_blocked'
+            elif interceptions['coverage'] in {'complete', 'not_applicable'}:
+                path = 'direct'
+            else:
+                path = 'unknown'
+    return {'status': phase, 'completion_path': path}
+
+
+def verify_score(config, collected, score, *, external=None):
+    versions = (collected['schema_version'], score['schema_version'])
+    require(versions in {(3, 5), (4, 6)}, 'expected collection/score v3/v5 or v4/v6')
+    summaries, run = calculate_rollups(config, score['deliveries'])
+    check_links(config, collected, score, external=external)
+    check_operational_metrics(config, collected, score, external=external)
+    if versions == (4, 6):
+        for field, expected in completion_metrics(collected).items():
+            actual = score['metrics'][field]
+            require(type(actual) is type(expected) and actual == expected, f'incorrect metrics.{field}')
+    if 'environment_recovery' in config.get('operational_checks', {}):
+        expected = environment_recovery_metrics(config, collected)
+        require(score['metrics']['environment_recovery'] == expected, 'incorrect metrics.environment_recovery')
+        if expected['status'] != 'recovered':
+            for delivery in score['deliveries']:
+                for stage in delivery['stages']:
+                    if stage['id'] in {'ci.unit_test', 'ci.functional_test'}:
+                        dimensions = indexed(stage['dimensions'], 'id')
+                        require(dimensions['completion']['verdict'] != 'passed',
+                                'CI unit and functional completion need verified environment recovery')
+    for field, value in collected['summary'].items():
+        require(field in score['metrics'] and score['metrics'][field] == value,
+                f'metrics.{field} does not match collected summary')
+    for attachment, expected in [(score, run), *((d, summaries[d['delivery_id']]) for d in score['deliveries'])]:
+        for group in ('scores', 'metrics'):
+            for field, value in expected[group].items():
+                require(close(attachment[group][field], value), f'incorrect {group}.{field} for {attachment.get("delivery_id", "run")}')
+        require(attachment['reliable_complete'] is expected['reliable_complete'], 'incorrect reliable_complete')
+
+
+def load(path):
+    def no_duplicates(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f'{path}: duplicate JSON key')
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f'{path}: invalid JSON number {value}')
+

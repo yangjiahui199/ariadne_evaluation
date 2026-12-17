@@ -1,0 +1,91 @@
+ CHANGELOG.rst        |  17 +++
+ jmespath/parser.py   |  63 ++++++++++-
+ tests/test_parser.py | 288 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 364 insertions(+), 4 deletions(-)
+=====FULL DIFF parser.py=====
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..b68756d 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -82,13 +82,50 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse a JMESPath expression, caching the result in a bounded
++        first-in-first-out (FIFO) cache.
++
++        The cache holds up to ``_MAX_SIZE`` parsed results keyed by
++        expression.  Behavior and boundaries:
++
++        * A cache hit returns the exact same ``ParsedResult`` object as the
++          first parse and does not change the entry's insertion order: a FIFO
++          cache hit does not promote (does not reorder) priority.
++        * On a cache miss the expression is parsed first, then -- if the
++          cache is already at capacity -- the single oldest inserted entry is
++          evicted before the new result is inserted, so the cache never grows
++          past ``_MAX_SIZE``.
++        * If eviction fails because of a concurrent cache change (the oldest
++          key was already removed, the cache changed during iteration, or the
++          cache was emptied), the already-parsed result is returned directly
++          and is not written back to the cache, so the cache is not grown;
++          the race is never propagated to the caller.
++
++        Compatibility: the cache is only an optimization, so the result is
++        always identical to a cold parse.  For example, parsing the same
++        expression twice returns the same object and ``search()`` behaves
++        exactly as a fresh parse; ``Parser.purge()`` still clears the cache;
++        and invalid expressions still raise their usual parse exceptions
++        without being cached.
++
++        :param expression: The JMESPath expression to parse.
++        :return: A ``ParsedResult`` for ``expression``.
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                # A concurrent cache change interrupted eviction (the oldest
++                # entry was already removed, the cache changed during
++                # iteration, or the cache was emptied).  The cache is only an
++                # optimization and its state is no longer reliable, so return
++                # the already-parsed result directly without writing it back
++                # (the cache is not grown) and without letting the race
++                # propagate to the caller.
++                return parsed_result
+         self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -489,8 +526,26 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        """Evict the single oldest inserted entry (FIFO) to make room for a
++        new parse result.
++
++        Returns True when an entry was evicted.  Returns False when eviction
++        was skipped because of a concurrent cache change, so the caller can
++        skip the write-back: the oldest entry was already removed by another
++        parser (KeyError), the cache changed size while the iterator was being
++        read (RuntimeError), or the cache was emptied by a concurrent purge
++        (StopIteration).  The cache is only an optimization, so these races
++        must never affect the result returned to the caller.
++
++        Plain dicts preserve insertion order, so next(iter(_CACHE)) yields
++        the first-inserted key.
++        """
++        try:
++            oldest_key = next(iter(self._CACHE))
++            del self._CACHE[oldest_key]
++        except (KeyError, StopIteration, RuntimeError):
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):

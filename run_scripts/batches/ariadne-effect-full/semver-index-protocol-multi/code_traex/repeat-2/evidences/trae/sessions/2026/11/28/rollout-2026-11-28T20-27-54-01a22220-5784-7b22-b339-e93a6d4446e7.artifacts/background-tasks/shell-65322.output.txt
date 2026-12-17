@@ -1,0 +1,887 @@
+     1	"""Version handling by a semver compatible version class."""
+     2	
+     3	import operator
+     4	import re
+     5	from functools import wraps
+     6	from typing import (
+     7	    Any,
+     8	    ClassVar,
+     9	    Dict,
+    10	    Iterable,
+    11	    Optional,
+    12	    Pattern,
+    13	    SupportsInt,
+    14	    Tuple,
+    15	    Union,
+    16	    cast,
+    17	    Callable,
+    18	    Collection,
+    19	    Type,
+    20	    TypeVar,
+    21	)
+    22	
+    23	from ._types import (
+    24	    VersionTuple,
+    25	    VersionDict,
+    26	    VersionIterator,
+    27	    String,
+    28	    VersionPart,
+    29	)
+    30	
+    31	try:
+    32	    from fast_semver_rs_backend import parse_parts as _native_parse_parts
+    33	except ImportError:  # optional backend is deliberately absent on the default path
+    34	    _native_parse_parts = None
+    35	
+    36	# These types are required here because of circular imports
+    37	Comparable = Union["Version", Dict[str, VersionPart], Collection[VersionPart], str]
+    38	Comparator = Callable[["Version", Comparable], bool]
+    39	
+    40	T = TypeVar("T", bound="Version")
+    41	T_cmp = TypeVar("T_cmp", tuple, str, int)
+    42	
+    43	
+    44	def _comparator(operator: Comparator) -> Comparator:
+    45	    """Wrap a Version binary op method in a type-check."""
+    46	
+    47	    @wraps(operator)
+    48	    def wrapper(self: "Version", other: Comparable) -> bool:
+    49	        cls = type(self)
+    50	        comparable_types = (
+    51	            cls,
+    52	            dict,
+    53	            tuple,
+    54	            list,
+    55	            *String.__args__,  # type: ignore
+    56	        )
+    57	        if not isinstance(other, comparable_types):
+    58	            return NotImplemented
+    59	        if isinstance(other, (dict, tuple, list)):
+    60	            # A collection that cannot construct a comparable version is
+    61	            # not a valid comparison operand.  Return NotImplemented
+    62	            # instead of leaking conversion errors from __init__.
+    63	            try:
+    64	                other = cls(**other) if isinstance(other, dict) else cls(*other)
+    65	            except (TypeError, ValueError):
+    66	                return NotImplemented
+    67	        return operator(self, other)
+    68	
+    69	    return wrapper
+    70	
+    71	
+    72	def _cmp(a: T_cmp, b: T_cmp) -> int:
+    73	    """Return negative if a<b, zero if a==b, positive if a>b."""
+    74	    return (a > b) - (a < b)
+    75	
+    76	
+    77	class Version:
+    78	    """
+    79	    A semver compatible version class.
+    80	
+    81	    See specification at https://semver.org.
+    82	
+    83	    :param major: version when you make incompatible API changes.
+    84	    :param minor: version when you add functionality in a backwards-compatible manner.
+    85	    :param patch: version when you make backwards-compatible bug fixes.
+    86	    :param prerelease: an optional prerelease string
+    87	    :param build: an optional build string
+    88	    """
+    89	
+    90	    __slots__ = ("_major", "_minor", "_patch", "_prerelease", "_build")
+    91	
+    92	    #: The names of the different parts of a version
+    93	    NAMES: ClassVar[Tuple[str, ...]] = tuple([item[1:] for item in __slots__])
+    94	
+    95	    #: Regex for number in a build
+    96	    _LAST_NUMBER: ClassVar[Pattern[str]] = re.compile(r"(?:[^\d]*(\d+)[^\d]*)+")
+    97	    #: Regex for number in a prerelease
+    98	    _LAST_PRERELEASE: ClassVar[Pattern[str]] = re.compile(r"^(.*\.)?(\d+)$")
+    99	    #: Regex for a single valid alphanumeric prerelease identifier
+   100	    _PRERELEASE_IDENTIFIER: ClassVar[Pattern[str]] = re.compile(
+   101	        r"0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*", re.ASCII
+   102	    )
+   103	    #: Regex for a single valid build identifier
+   104	    _BUILD_IDENTIFIER: ClassVar[Pattern[str]] = re.compile(
+   105	        r"[0-9a-zA-Z-]+", re.ASCII
+   106	    )
+   107	    #: Regex template for a semver version
+   108	    _REGEX_TEMPLATE: ClassVar[
+   109	        str
+   110	    ] = rf"""
+   111	            ^
+   112	            (?P<major>0|[1-9]\d*)
+   113	            (?:
+   114	                \.
+   115	                (?P<minor>0|[1-9]\d*)
+   116	                (?:
+   117	                    \.
+   118	                    (?P<patch>0|[1-9]\d*)
+   119	                ){{opt_patch}}
+   120	            ){{opt_minor}}
+   121	            (?:-(?P<prerelease>
+   122	                (?:{_PRERELEASE_IDENTIFIER.pattern})
+   123	                (?:\.(?:{_PRERELEASE_IDENTIFIER.pattern}))*
+   124	            ))?
+   125	            (?:\+(?P<build>
+   126	                (?:{_BUILD_IDENTIFIER.pattern})
+   127	                (?:\.(?:{_BUILD_IDENTIFIER.pattern}))*
+   128	            ))?
+   129	            \Z
+   130	        """
+   131	    #: Regex for a semver version
+   132	    _REGEX: ClassVar[Pattern[str]] = re.compile(
+   133	        _REGEX_TEMPLATE.format(opt_patch="", opt_minor=""),
+   134	        re.VERBOSE | re.ASCII,
+   135	    )
+   136	    #: Regex for a semver version that might be shorter
+   137	    _REGEX_OPTIONAL_MINOR_AND_PATCH: ClassVar[Pattern[str]] = re.compile(
+   138	        _REGEX_TEMPLATE.format(opt_patch="?", opt_minor="?"),
+   139	        re.VERBOSE | re.ASCII,
+   140	    )
+   141	
+   142	    def __init__(
+   143	        self,
+   144	        major: SupportsInt,
+   145	        minor: SupportsInt = 0,
+   146	        patch: SupportsInt = 0,
+   147	        prerelease: Optional[Union[String, int]] = None,
+   148	        build: Optional[Union[String, int]] = None,
+   149	    ):
+   150	        # Build a dictionary of the arguments except prerelease and build
+   151	        version_parts = {"major": int(major), "minor": int(minor), "patch": int(patch)}
+   152	
+   153	        for name, value in version_parts.items():
+   154	            if value < 0:
+   155	                raise ValueError(
+   156	                    "{!r} is negative. A version can only be positive.".format(name)
+   157	                )
+   158	
+   159	        self._major = version_parts["major"]
+   160	        self._minor = version_parts["minor"]
+   161	        self._patch = version_parts["patch"]
+   162	        self._prerelease = None if prerelease is None else str(prerelease)
+   163	        self._build = None if build is None else str(build)
+   164	
+   165	    @classmethod
+   166	    def _validate_identifiers(
+   167	        cls, value: str, pattern: Pattern[str], what: str
+   168	    ) -> None:
+   169	        """
+   170	        Check that a dot-separated identifier string consists only of
+   171	        identifiers allowed by the SemVer grammar.
+   172	
+   173	        :param value: the identifier string to check
+   174	        :param pattern: the regex a single identifier must match
+   175	        :param what: human readable name of the checked part,
+   176	            used for the error message
+   177	        :raises ValueError: if any dot-separated part is not a valid identifier
+   178	        """
+   179	        for identifier in value.split("."):
+   180	            if not pattern.fullmatch(identifier):
+   181	                raise ValueError(
+   182	                    f"{value!r} is not a valid {what}. It may only consist of "
+   183	                    "dot-separated identifiers, made of alphanumerics and "
+   184	                    "hyphens."
+   185	                )
+   186	
+   187	    @classmethod
+   188	    def _nat_cmp(cls, a: Optional[str], b: Optional[str]) -> int:
+   189	        def prerelease_key(identifier: str) -> tuple[int, int, str]:
+   190	            if not identifier.isdigit():
+   191	                return (1, 0, identifier)
+   192	
+   193	            if not identifier.isascii():
+   194	                identifier = str(int(identifier))
+   195	
+   196	            # Compare decimal values without converting arbitrarily long
+   197	            # ASCII identifiers to integers. Keep constructor leading zeros.
+   198	            normalized = identifier.lstrip("0") or "0"
+   199	            return (0, len(normalized), normalized)
+   200	
+   201	        a_parts = [prerelease_key(x) for x in (a or "").split(".")]
+   202	        b_parts = [prerelease_key(x) for x in (b or "").split(".")]
+   203	
+   204	        for sub_a, sub_b in zip(a_parts, b_parts):
+   205	            cmp_result = _cmp(sub_a, sub_b)
+   206	            if cmp_result != 0:
+   207	                return cmp_result
+   208	
+   209	        return _cmp(len(a_parts), len(b_parts))
+   210	
+   211	    @property
+   212	    def major(self) -> int:
+   213	        """The major part of a version (read-only)."""
+   214	        return self._major
+   215	
+   216	    @major.setter
+   217	    def major(self, value):
+   218	        raise AttributeError("attribute 'major' is readonly")
+   219	
+   220	    @property
+   221	    def minor(self) -> int:
+   222	        """The minor part of a version (read-only)."""
+   223	        return self._minor
+   224	
+   225	    @minor.setter
+   226	    def minor(self, value):
+   227	        raise AttributeError("attribute 'minor' is readonly")
+   228	
+   229	    @property
+   230	    def patch(self) -> int:
+   231	        """The patch part of a version (read-only)."""
+   232	        return self._patch
+   233	
+   234	    @patch.setter
+   235	    def patch(self, value):
+   236	        raise AttributeError("attribute 'patch' is readonly")
+   237	
+   238	    @property
+   239	    def prerelease(self) -> Optional[str]:
+   240	        """The prerelease part of a version (read-only)."""
+   241	        return self._prerelease
+   242	
+   243	    @prerelease.setter
+   244	    def prerelease(self, value):
+   245	        raise AttributeError("attribute 'prerelease' is readonly")
+   246	
+   247	    @property
+   248	    def build(self) -> Optional[str]:
+   249	        """The build part of a version (read-only)."""
+   250	        return self._build
+   251	
+   252	    @build.setter
+   253	    def build(self, value):
+   254	        raise AttributeError("attribute 'build' is readonly")
+   255	
+   256	    def to_tuple(self) -> VersionTuple:
+   257	        """
+   258	        Convert the Version object to a tuple.
+   259	
+   260	        .. versionadded:: 2.10.0
+   261	           Renamed :meth:`Version._astuple` to :meth:`Version.to_tuple` to
+   262	           make this function available in the public API.
+   263	
+   264	        :return: a tuple with all the parts
+   265	
+   266	        >>> semver.Version(5, 3, 1).to_tuple()
+   267	        (5, 3, 1, None, None)
+   268	        """
+   269	        return (self.major, self.minor, self.patch, self.prerelease, self.build)
+   270	
+   271	    def to_dict(self) -> VersionDict:
+   272	        """
+   273	        Convert the Version object to an dict.
+   274	
+   275	        .. versionadded:: 2.10.0
+   276	           Renamed :meth:`Version._asdict` to :meth:`Version.to_dict` to
+   277	           make this function available in the public API.
+   278	
+   279	        :return: an dict with the keys in the order ``major``, ``minor``,
+   280	          ``patch``, ``prerelease``, and ``build``.
+   281	
+   282	        >>> semver.Version(3, 2, 1).to_dict()
+   283	        {'major': 3, 'minor': 2, 'patch': 1, 'prerelease': None, 'build': None}
+   284	        """
+   285	        return dict(
+   286	            major=self.major,
+   287	            minor=self.minor,
+   288	            patch=self.patch,
+   289	            prerelease=self.prerelease,
+   290	            build=self.build,
+   291	        )
+   292	
+   293	    def __iter__(self) -> VersionIterator:
+   294	        """Return iter(self)."""
+   295	        yield from self.to_tuple()
+   296	
+   297	    @staticmethod
+   298	    def _increment_prerelease(string: str) -> str:
+   299	        """
+   300	        Check if the last part of a dot-separated string is numeric. If yes,
+   301	        increase them. Else, add '.0'
+   302	
+   303	        :param string: the prerelease version to increment
+   304	        :return: the incremented string
+   305	        """
+   306	        match = Version._LAST_PRERELEASE.search(string)
+   307	        if match:
+   308	            next_ = str(int(match.group(2)) + 1)
+   309	            string = match.group(1) + next_ if match.group(1) else next_
+   310	        else:
+   311	            string += ".0"
+   312	        return string
+   313	
+   314	    @staticmethod
+   315	    def _increment_string(string: str) -> str:
+   316	        """
+   317	        Look for the last sequence of number(s) in a string and increment.
+   318	
+   319	        :param string: the string to search for.
+   320	        :return: the incremented string
+   321	
+   322	        Source:
+   323	        http://code.activestate.com/recipes/442460-increment-numbers-in-a-string/#c1
+   324	        """
+   325	        match = Version._LAST_NUMBER.search(string)
+   326	        if match:
+   327	            next_ = str(int(match.group(1)) + 1)
+   328	            start, end = match.span(1)
+   329	            string = string[: max(end - len(next_), start)] + next_ + string[end:]
+   330	        return string
+   331	
+   332	    def bump_major(self) -> "Version":
+   333	        """
+   334	        Raise the major part of the version, return a new object but leave self
+   335	        untouched.
+   336	
+   337	        :return: new object with the raised major part
+   338	
+   339	        >>> ver = semver.Version.parse("3.4.5")
+   340	        >>> ver.bump_major()
+   341	        Version(major=4, minor=0, patch=0, prerelease=None, build=None)
+   342	        """
+   343	        cls = type(self)
+   344	        return cls(self._major + 1)
+   345	
+   346	    def bump_minor(self) -> "Version":
+   347	        """
+   348	        Raise the minor part of the version, return a new object but leave self
+   349	        untouched.
+   350	
+   351	        :return: new object with the raised minor part
+   352	
+   353	        >>> ver = semver.Version.parse("3.4.5")
+   354	        >>> ver.bump_minor()
+   355	        Version(major=3, minor=5, patch=0, prerelease=None, build=None)
+   356	        """
+   357	        cls = type(self)
+   358	        return cls(self._major, self._minor + 1)
+   359	
+   360	    def bump_patch(self) -> "Version":
+   361	        """
+   362	        Raise the patch part of the version, return a new object but leave self
+   363	        untouched.
+   364	
+   365	        :return: new object with the raised patch part
+   366	
+   367	        >>> ver = semver.Version.parse("3.4.5")
+   368	        >>> ver.bump_patch()
+   369	        Version(major=3, minor=4, patch=6, prerelease=None, build=None)
+   370	        """
+   371	        cls = type(self)
+   372	        return cls(self._major, self._minor, self._patch + 1)
+   373	
+   374	    def bump_prerelease(
+   375	        self,
+   376	        token: Optional[str] = "rc",
+   377	        bump_when_empty: Optional[bool] = False
+   378	    ) -> "Version":
+   379	        """
+   380	        Raise the prerelease part of the version, return a new object but leave
+   381	        self untouched.
+   382	
+   383	        .. versionchanged:: 3.1.0
+   384	           Parameter `bump_when_empty` added. When set to true, bumps the patch version
+   385	           when called with a version that has no prerelease segment, so the return
+   386	           value will be considered a newer version.
+   387	
+   388	           Adds `.0` to the prerelease if the last part of the dot-separated
+   389	           prerelease is not a number.
+   390	
+   391	        :param token: defaults to ``'rc'``
+   392	        :return: new :class:`Version` object with the raised prerelease part.
+   393	            The original object is not modified.
+   394	
+   395	        >>> ver = semver.Version.parse("3.4.5")
+   396	        >>> ver.bump_prerelease().prerelease
+   397	        'rc.1'
+   398	        >>> ver.bump_prerelease('').prerelease
+   399	        '1'
+   400	        >>> ver.bump_prerelease(None).prerelease
+   401	        'rc.1'
+   402	        >>> str(ver.bump_prerelease(bump_when_empty=True))
+   403	        '3.4.6-rc.1'
+   404	        """
+   405	        cls = type(self)
+   406	        patch = self._patch
+   407	        if self._prerelease is not None:
+   408	            prerelease = cls._increment_prerelease(self._prerelease)
+   409	        else:
+   410	            if bump_when_empty:
+   411	                patch += 1
+   412	            if token == "":
+   413	                prerelease = "1"
+   414	            elif token is None:
+   415	                prerelease = "rc.1"
+   416	            else:
+   417	                token = str(token)
+   418	                cls._validate_identifiers(
+   419	                    token, cls._PRERELEASE_IDENTIFIER, "prerelease token"
+   420	                )
+   421	                prerelease = token + ".1"
+   422	
+   423	        return cls(self._major, self._minor, patch, prerelease)
+   424	
+   425	    def bump_build(self, token: Optional[str] = "build") -> "Version":
+   426	        """
+   427	        Raise the build part of the version, return a new object but leave self
+   428	        untouched.
+   429	
+   430	        :param token: defaults to ``'build'``
+   431	        :return: new :class:`Version` object with the raised build part.
+   432	            The original object is not modified.
+   433	
+   434	        >>> ver = semver.Version.parse("3.4.5-rc.1+build.9")
+   435	        >>> ver.bump_build()
+   436	        Version(major=3, minor=4, patch=5, prerelease='rc.1', \
+   437	build='build.10')
+   438	        >>> str(semver.Version.parse("3.4.5-rc.1+alpha").bump_build())
+   439	        '3.4.5-rc.1+alpha.0'
+   440	        """
+   441	        cls = type(self)
+   442	        if self._build is not None:
+   443	            build = self._build
+   444	        elif token == "":
+   445	            build = "0"
+   446	        elif token is None:
+   447	            build = "build.0"
+   448	        else:
+   449	            token = str(token)
+   450	            cls._validate_identifiers(token, cls._BUILD_IDENTIFIER, "build token")
+   451	            build = token + ".0"
+   452	
+   453	        build = cls._increment_string(build)
+   454	        if build == self._build:
+   455	            # _increment_string leaves a build without any digits
+   456	            # unchanged. Raise it nevertheless by appending ".0",
+   457	            # analogous to _increment_prerelease (see :gh:`460`).
+   458	            build += ".0"
+   459	        return cls(self._major, self._minor, self._patch, self._prerelease, build)
+   460	
+   461	    def compare(self, other: Comparable) -> int:
+   462	        """
+   463	        Compare self with other.
+   464	
+   465	        :param other: the second version
+   466	        :return: The return value is negative if ver1 < ver2,
+   467	             zero if ver1 == ver2 and strictly positive if ver1 > ver2
+   468	
+   469	        >>> Version.parse("1.0.0").compare("2.0.0")
+   470	        -1
+   471	        >>> Version.parse("2.0.0").compare("1.0.0")
+   472	        1
+   473	        >>> Version.parse("2.0.0").compare("2.0.0")
+   474	        0
+   475	        """
+   476	        cls = type(self)
+   477	        if isinstance(other, String.__args__):  # type: ignore
+   478	            other = cls.parse(other)
+   479	        elif isinstance(other, dict):
+   480	            other = cls(**other)
+   481	        elif isinstance(other, (tuple, list)):
+   482	            other = cls(*other)
+   483	        elif not isinstance(other, cls):
+   484	            raise TypeError(
+   485	                f"Expected str, bytes, dict, tuple, list, or {cls.__name__} instance, "
+   486	                f"but got {type(other)}"
+   487	            )
+   488	
+   489	        v1 = self.to_tuple()[:3]
+   490	        v2 = other.to_tuple()[:3]
+   491	        x = _cmp(v1, v2)
+   492	        if x:
+   493	            return x
+   494	
+   495	        rc1, rc2 = self.prerelease, other.prerelease
+   496	        rccmp = self._nat_cmp(rc1, rc2)
+   497	
+   498	        if not rccmp:
+   499	            return 0
+   500	        if not rc1:
+   501	            return 1
+   502	        elif not rc2:
+   503	            return -1
+   504	
+   505	        return rccmp
+   506	
+   507	    def next_version(self, part: str, prerelease_token: str = "rc") -> "Version":
+   508	        """
+   509	        Determines next version, preserving natural order.
+   510	
+   511	        .. versionadded:: 2.10.0
+   512	
+   513	        This function is taking prereleases into account.
+   514	        The "major", "minor", and "patch" raises the respective parts like
+   515	        the ``bump_*`` functions. The real difference is using the
+   516	        "prerelease" part. It gives you the next patch version of the
+   517	        prerelease, for example:
+   518	
+   519	        >>> str(semver.Version.parse("0.1.4").next_version("prerelease"))
+   520	        '0.1.5-rc.1'
+   521	
+   522	        Switching to an earlier prerelease token advances the patch version
+   523	        so the result remains greater than the original version:
+   524	
+   525	        >>> str(semver.Version.parse("1.2.3-rc.1").next_version("prerelease", "alpha"))
+   526	        '1.2.4-alpha.1'
+   527	
+   528	        Old-style counters also advance the patch version if incrementing
+   529	        the counter would move backwards under SemVer's lexical ordering:
+   530	
+   531	        >>> str(semver.Version.parse("1.2.3-rc9").next_version("prerelease"))
+   532	        '1.2.4-rc10'
+   533	
+   534	        :param part: One of "major", "minor", "patch", or "prerelease"
+   535	        :param prerelease_token: prefix string of prerelease, defaults to 'rc'
+   536	        :return: new object with the appropriate part raised
+   537	        """
+   538	        cls = type(self)
+   539	        # "build" is currently not used, that's why we use [:-1]
+   540	        validparts = cls.NAMES[:-1]
+   541	        if part not in validparts:
+   542	            raise ValueError(
+   543	                f"Invalid part. Expected one of {validparts}, but got {part!r}"
+   544	            )
+   545	        version = self
+   546	        if version.prerelease and (
+   547	            part == "patch"
+   548	            or (part == "minor" and version.patch == 0)
+   549	            or (part == "major" and version.minor == version.patch == 0)
+   550	        ):
+   551	            return version.replace(prerelease=None, build=None)
+   552	
+   553	        # Only check the main parts:
+   554	        if part in cls.NAMES[:3]:
+   555	            return getattr(version, "bump_" + part)()
+   556	        else:
+   557	            if version.prerelease and prerelease_token:
+   558	                prerelease_token = str(prerelease_token)
+   559	                cls._validate_identifiers(
+   560	                    prerelease_token,
+   561	                    cls._PRERELEASE_IDENTIFIER,
+   562	                    "prerelease token",
+   563	                )
+   564	                # Handle old-style prereleases like "rc3" (no dot separator)
+   565	                match = re.fullmatch(
+   566	                    rf"{re.escape(prerelease_token)}(\d+)", version.prerelease
+   567	                )
+   568	                if match:
+   569	                    num = int(match.group(1))
+   570	                    candidate = version.replace(
+   571	                        prerelease=f"{prerelease_token}{num + 1}", build=None
+   572	                    )
+   573	                    if candidate > version:
+   574	                        return candidate
+   575	                    return candidate.bump_patch().replace(
+   576	                        prerelease=candidate.prerelease
+   577	                    )
+   578	
+   579	                if not (
+   580	                    version.prerelease == prerelease_token
+   581	                    or version.prerelease.startswith(prerelease_token + ".")
+   582	                ):
+   583	                    candidate = version.replace(
+   584	                        prerelease=f"{prerelease_token}.1", build=None
+   585	                    )
+   586	                    if candidate > version:
+   587	                        return candidate
+   588	                    return version.bump_patch().bump_prerelease(prerelease_token)
+   589	            return version.bump_prerelease(prerelease_token, bump_when_empty=True)
+   590	
+   591	    @_comparator
+   592	    def __eq__(self, other: Comparable) -> bool:  # type: ignore
+   593	        return self.compare(other) == 0
+   594	
+   595	    @_comparator
+   596	    def __ne__(self, other: Comparable) -> bool:  # type: ignore
+   597	        return self.compare(other) != 0
+   598	
+   599	    @_comparator
+   600	    def __lt__(self, other: Comparable) -> bool:
+   601	        return self.compare(other) < 0
+   602	
+   603	    @_comparator
+   604	    def __le__(self, other: Comparable) -> bool:
+   605	        return self.compare(other) <= 0
+   606	
+   607	    @_comparator
+   608	    def __gt__(self, other: Comparable) -> bool:
+   609	        return self.compare(other) > 0
+   610	
+   611	    @_comparator
+   612	    def __ge__(self, other: Comparable) -> bool:
+   613	        return self.compare(other) >= 0
+   614	
+   615	    def __getitem__(
+   616	        self, index: Union[int, slice]
+   617	    ) -> Union[int, Optional[str], Tuple[Union[int, str], ...]]:
+   618	        """
+   619	        self.__getitem__(index) <==> self[index] Implement getitem.
+   620	
+   621	        If the part  requested is undefined, or a part of the range requested
+   622	        is undefined, it will throw an index error.
+   623	        Negative indices are not supported.
+   624	
+   625	        :param index: a positive integer indicating the
+   626	               offset, an object implementing the :meth:`__index__`
+   627	               protocol, or a :func:`slice` object whose start and stop
+   628	               may also implement the :meth:`__index__` protocol
+   629	        :raises IndexError: if index is beyond the range or a part is None
+   630	        :return: the requested part of the version at position index
+   631	
+   632	        >>> ver = semver.Version.parse("3.4.5")
+   633	        >>> ver[0], ver[1], ver[2]
+   634	        (3, 4, 5)
+   635	        """
+   636	        if not isinstance(index, slice):
+   637	            index = operator.index(index)
+   638	            index = slice(index, index + 1)
+   639	        else:
+   640	            start = index.start
+   641	            stop = index.stop
+   642	            if start is not None:
+   643	                start = operator.index(start)
+   644	            if stop is not None:
+   645	                stop = operator.index(stop)
+   646	            index = slice(start, stop, index.step)
+   647	        index = cast(slice, index)
+   648	
+   649	        if (
+   650	            isinstance(index, slice)
+   651	            and (index.start is not None and index.start < 0)
+   652	            or (index.stop is not None and index.stop < 0)
+   653	        ):
+   654	            raise IndexError("Version index cannot be negative")
+   655	
+   656	        part = tuple(
+   657	            filter(lambda p: p is not None, cast(Iterable, self.to_tuple()[index]))
+   658	        )
+   659	
+   660	        if len(part) == 1:
+   661	            return part[0]
+   662	        elif not part:
+   663	            raise IndexError("Version part undefined")
+   664	        return part
+   665	
+   666	    def __repr__(self) -> str:
+   667	        s = ", ".join("%s=%r" % (key, val) for key, val in self.to_dict().items())
+   668	        return "%s(%s)" % (type(self).__name__, s)
+   669	
+   670	    def __str__(self) -> str:
+   671	        version = "%d.%d.%d" % (self.major, self.minor, self.patch)
+   672	        if self.prerelease:
+   673	            version += "-%s" % self.prerelease
+   674	        if self.build:
+   675	            version += "+%s" % self.build
+   676	        return version
+   677	
+   678	    def __hash__(self) -> int:
+   679	        return hash(self.to_tuple()[:4])
+   680	
+   681	    def finalize_version(self) -> "Version":
+   682	        """
+   683	        Remove any prerelease and build metadata from the version.
+   684	
+   685	        :return: a new instance with the finalized version string
+   686	
+   687	        >>> str(semver.Version.parse('1.2.3-rc.5').finalize_version())
+   688	        '1.2.3'
+   689	        """
+   690	        cls = type(self)
+   691	        return cls(self.major, self.minor, self.patch)
+   692	
+   693	    def match(self, match_expr: str) -> bool:
+   694	        """
+   695	        Compare self to match a match expression.
+   696	
+   697	        :param match_expr: optional operator and version; valid operators are
+   698	              ``<``   smaller than
+   699	              ``>``   greater than
+   700	              ``>=``  greator or equal than
+   701	              ``<=``  smaller or equal than
+   702	              ``==``  equal
+   703	              ``!=``  not equal
+   704	        :return: True if the expression matches the version, otherwise False
+   705	
+   706	        >>> semver.Version.parse("2.0.0").match(">=1.0.0")
+   707	        True
+   708	        >>> semver.Version.parse("1.0.0").match(">1.0.0")
+   709	        False
+   710	        >>> semver.Version.parse("4.0.4").match("4.0.4")
+   711	        True
+   712	        """
+   713	        prefix = match_expr[:2]
+   714	        if prefix in (">=", "<=", "==", "!="):
+   715	            match_version = match_expr[2:]
+   716	        elif prefix and prefix[0] in (">", "<"):
+   717	            prefix = prefix[0]
+   718	            match_version = match_expr[1:]
+   719	        elif match_expr and match_expr[0] in "0123456789":
+   720	            prefix = "=="
+   721	            match_version = match_expr
+   722	        else:
+   723	            raise ValueError(
+   724	                "match_expr parameter should be in format <op><ver>, "
+   725	                "where <op> is one of "
+   726	                "['<', '>', '==', '<=', '>=', '!=']. "
+   727	                "You provided: %r" % match_expr
+   728	            )
+   729	
+   730	        possibilities_dict = {
+   731	            ">": (1,),
+   732	            "<": (-1,),
+   733	            "==": (0,),
+   734	            "!=": (-1, 1),
+   735	            ">=": (0, 1),
+   736	            "<=": (-1, 0),
+   737	        }
+   738	
+   739	        possibilities = possibilities_dict[prefix]
+   740	        cmp_res = self.compare(match_version)
+   741	
+   742	        return cmp_res in possibilities
+   743	
+   744	    @classmethod
+   745	    def parse(
+   746	        cls: Type[T], version: String, optional_minor_and_patch: bool = False
+   747	    ) -> T:
+   748	        """
+   749	        Parse version string to a Version instance.
+   750	
+   751	        .. versionchanged:: 2.11.0
+   752	           Changed method from static to classmethod to
+   753	           allow subclasses.
+   754	        .. versionchanged:: 3.0.0
+   755	           Added optional parameter ``optional_minor_and_patch`` to allow
+   756	           optional minor and patch parts.
+   757	
+   758	        :param version: version string
+   759	        :param optional_minor_and_patch: if set to true, the version string to parse \
+   760	           can contain optional minor and patch parts. Optional parts are set to zero.
+   761	           By default (False), the version string to parse has to follow the semver
+   762	           specification.
+   763	        :return: a new :class:`Version` instance
+   764	        :raises ValueError: if version is invalid
+   765	        :raises TypeError: if version contains the wrong type
+   766	
+   767	        >>> semver.Version.parse('3.4.5-pre.2+build.4')
+   768	        Version(major=3, minor=4, patch=5, \
+   769	prerelease='pre.2', build='build.4')
+   770	        """
+   771	        if isinstance(version, bytes):
+   772	            version = version.decode("UTF-8")
+   773	        elif not isinstance(version, String.__args__):  # type: ignore
+   774	            raise TypeError("not expecting type '%s'" % type(version))
+   775	
+   776	        if _native_parse_parts is not None and not optional_minor_and_patch:  # pragma: no cover
+   777	            try:
+   778	                return cls(*_native_parse_parts(version))
+   779	            except ValueError:
+   780	                # The backend uses bounded Rust integers. Falling through keeps
+   781	                # Python's arbitrary-size integer and exact error contracts.
+   782	                pass
+   783	
+   784	        if optional_minor_and_patch:
+   785	            match = cls._REGEX_OPTIONAL_MINOR_AND_PATCH.match(version)
+   786	        else:
+   787	            match = cls._REGEX.match(version)
+   788	        if match is None:
+   789	            raise ValueError(f"{version} is not valid SemVer string")
+   790	
+   791	        matched_version_parts: Dict[str, Any] = match.groupdict()
+   792	        if not matched_version_parts["minor"]:
+   793	            matched_version_parts["minor"] = 0
+   794	        if not matched_version_parts["patch"]:
+   795	            matched_version_parts["patch"] = 0
+   796	
+   797	        return cls(**matched_version_parts)
+   798	
+   799	    def replace(self, **parts: Union[int, Optional[str]]) -> "Version":
+   800	        """
+   801	        Replace one or more parts of a version and return a new :class:`Version`
+   802	        object, but leave self untouched.
+   803	
+   804	        .. versionadded:: 2.9.0
+   805	           Added :func:`Version.replace`
+   806	
+   807	        :param parts: the parts to be updated. Valid keys are:
+   808	          ``major``, ``minor``, ``patch``, ``prerelease``, or ``build``
+   809	        :return: the new :class:`~semver.version.Version` object with
+   810	          the changed parts
+   811	        :raises TypeError: if ``parts`` contain invalid keys
+   812	        """
+   813	        version = self.to_dict()
+   814	        version.update(parts)
+   815	        try:
+   816	            return type(self)(**version)  # type: ignore
+   817	        except TypeError:
+   818	            unknownkeys = set(parts) - set(self.to_dict())
+   819	            if not unknownkeys:
+   820	                raise
+   821	            error = "replace() got %d unexpected keyword argument(s): %s" % (
+   822	                len(unknownkeys),
+   823	                ", ".join(unknownkeys),
+   824	            )
+   825	            raise TypeError(error)
+   826	
+   827	    @classmethod
+   828	    def is_valid(cls, version: String) -> bool:
+   829	        """
+   830	        Check if the string is a valid semver version.
+   831	
+   832	        .. versionadded:: 2.9.1
+   833	
+   834	        .. versionchanged:: 3.0.0
+   835	           Renamed from :meth:`~semver.version.Version.isvalid`
+   836	
+   837	        :param version: the version string to check, as str or UTF-8 encoded bytes
+   838	        :return: True if the version string is a valid semver version, False
+   839	                 otherwise.
+   840	        """
+   841	        try:
+   842	            cls.parse(version)
+   843	            return True
+   844	        except ValueError:
+   845	            return False
+   846	
+   847	    def is_compatible(self, other: "Version") -> bool:
+   848	        """
+   849	        Check if current version is compatible with other version.
+   850	
+   851	        The result is True, if either of the following is true:
+   852	
+   853	        * both versions are equal, or
+   854	        * both majors are equal and higher than 0. Same for both minors.
+   855	          Both pre-releases are equal, or
+   856	        * both majors are equal and higher than 0. The minor of b's
+   857	          minor version is higher then a's. Both pre-releases are equal.
+   858	
+   859	        The algorithm does *not* check patches.
+   860	
+   861	        .. versionadded:: 3.0.0
+   862	
+   863	        :param other: the version to check for compatibility
+   864	        :return: True, if ``other`` is compatible with the old version,
+   865	                 otherwise False
+   866	
+   867	        >>> Version(1, 1, 0).is_compatible(Version(1, 0, 0))
+   868	        False
+   869	        >>> Version(1, 0, 0).is_compatible(Version(1, 1, 0))
+   870	        True
+   871	        """
+   872	        if not isinstance(other, Version):
+   873	            raise TypeError(f"Expected a Version type but got {type(other)}")
+   874	
+   875	        # All major-0 versions should be incompatible with anything but itself
+   876	        if (0 == self.major == other.major) and (self[:4] != other[:4]):
+   877	            return False
+   878	
+   879	        return (
+   880	            (self.major == other.major)
+   881	            and (other.minor >= self.minor)
+   882	            and (self.prerelease == other.prerelease)
+   883	        )
+   884	
+   885	
+   886	#: Keep the VersionInfo name for compatibility
+   887	VersionInfo = Version

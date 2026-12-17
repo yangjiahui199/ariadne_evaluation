@@ -1,0 +1,202 @@
+=== check_score.py (first 120 lines) ===
+"""Check scoring scope, evidence links and arithmetic after JSON Schema validation."""
+
+import argparse
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+import sys
+
+
+CATEGORIES = {
+    'requirements': ('requirement_ids', 'requirements', {'passed', 'failed', 'unknown'}),
+    'stages': ('required_stages', 'stages', {'passed', 'failed', 'incomplete', 'unknown'}),
+    'order': ('order_rule_ids', 'order_rules', {'passed', 'violated', 'not_reached', 'unknown'}),
+    'prohibitions': ('prohibited_stages', 'prohibitions', {'passed', 'violated', 'unknown'}),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def canonical_dev_flow_ref(ref):
+    """Match the same business node in the original and ablation spaces."""
+    if isinstance(ref, str) and ref.startswith('dev_flow_ablation/'):
+        return 'dev_flow/' + ref.split('/', 1)[1]
+    return ref
+
+
+def indexed(rows, field):
+    result = {row[field]: row for row in rows}
+    require(len(result) == len(rows), f'duplicate {field}')
+    return result
+
+
+def instant(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z', value)
+    require(match, f'expected UTC time, got {value!r}')
+    dt = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return Decimal(delta.days * 86400 + delta.seconds) + Decimal('0.' + (match[2] or '0'))
+
+
+def in_window(value, opened, cutoff):
+    return None not in (value, opened, cutoff) and opened <= value <= cutoff
+
+
+def close(a, b):
+    if b is None:
+        return a is None
+    return type(a) in (int, float) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def catalog(config):
+    requirements = indexed(config['requirements']['checks'], 'id')
+    rules = indexed(config['order_rules'], 'id')
+    points = {
+        'requirements': {k: config['requirements']['points'] / len(requirements) for k in requirements},
+        'stages': config['stage_points'],
+        'order': {k: row['points'] for k, row in rules.items()},
+    }
+    for weights in points.values():
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in weights.values()),
+                'scored items must have positive finite weights')
+    return points, rules
+
+
+def stage_weights(config):
+    maxima = config['stage_points']
+    configured = config.get('stage_dimension_points', {})
+    schema = config.get('operational_checks', {})
+    minimums = schema.get('simulated_task_duration', {}).get('minimum_seconds_by_stage', {})
+    require(set(configured) <= maxima.keys(), 'dimension weights defined for unknown stages')
+    weights = {}
+    for stage, maximum in maxima.items():
+        split = configured.get(stage, {'completion': maximum})
+        require('completion' in split and set(split) <= {'completion', 'minimum_duration', 'sleep_compliance'},
+                f'{stage}: invalid stage dimension names')
+        require(all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in split.values())
+                and close(math.fsum(split.values()), maximum), f'{stage}: dimension weights must sum to the stage maximum')
+        require('minimum_duration' not in split or stage in minimums, f'{stage}: missing minimum-duration rule')
+        require('sleep_compliance' not in split or (stage in {'ab', 'cd'} and 'ab_cd_long_sleep' in schema),
+                f'{stage}: missing sleep-compliance rule')
+        weights[stage] = split
+    return weights
+
+
+def combined_stage_verdict(dimensions):
+    verdicts = {item['verdict'] for item in dimensions}
+    if 'failed' in verdicts:
+        return 'failed'
+    if 'incomplete' in verdicts or 'not_reached' in verdicts:
+        return 'incomplete'
+    return 'unknown' if 'unknown' in verdicts else 'passed'
+
+
+def stage_points(item, weights):
+    dimensions = indexed(item['dimensions'], 'id')
+    require(dimensions.keys() == weights.keys(), f'{item["id"]}: dimensions do not match configured weights')
+    earned = []
+    for key, row in dimensions.items():
+        admissible = {'passed', 'failed', 'unknown', 'incomplete' if key == 'completion' else 'not_reached'}
+        require(row['verdict'] in admissible, f'{item["id"]}/{key}: invalid dimension verdict')
+        points = weights[key] if row['verdict'] == 'passed' else 0
+        require(close(row['points'], points) and close(row['max_points'], weights[key]), f'{item["id"]}/{key}: incorrect dimension points')
+        earned.append(points)
+    require(item['verdict'] == combined_stage_verdict(dimensions.values()), f'{item["id"]}: incorrect overall stage verdict')
+    return math.fsum(earned)
+
+
+def score_groups(scope, result, points, rules, stage_catalog, weights):
+=== input_checks.py (first 80 lines) ===
+"""Evaluator-local preflight checks on the collection handoff."""
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import shutil
+
+from run_scripts.evaluator.check_score import indexed, instant, resolve_event
+from run_scripts.runner.run import ID, alive, group_alive, obj, require
+from run_scripts.collector.run_support import MODES, execution_ready, validate_completion_mode
+
+
+REPEAT = re.compile(r'repeat-([1-9][0-9]*)')
+TIMES = ('sent_at', 'received_at', 'responded_at', 'turn_ended_at')
+
+
+@dataclass(frozen=True)
+class Job:
+    root: Path
+    case_id: str
+    mode: str
+    repeat: int
+
+    @property
+    def label(self):
+        return f'{self.case_id}/{self.mode}/{self.root.name}'
+
+    @property
+    def identity(self):
+        return {'case_id': self.case_id, 'mode': self.mode, 'repeat': self.repeat}
+
+
+def directories(root):
+    try:
+        return sorted(p for p in root.iterdir() if not p.is_symlink() and p.is_dir())
+    except FileNotFoundError:
+        return []
+
+
+def discover(batch):
+    ready, unfinished = [], []
+    for case in directories(batch):
+        if ID.fullmatch(case.name) is None:
+            continue
+        for mode in directories(case):
+            if mode.name not in MODES:
+                continue
+            for repeat in directories(mode):
+                match = REPEAT.fullmatch(repeat.name)
+                if match is None:
+                    continue
+                job = Job(repeat, case.name, mode.name, int(match[1]))
+                (ready if execution_ready(repeat) else unfinished).append(job)
+    return ready, unfinished
+
+
+def file(path):
+    require(path.is_file() and not path.is_symlink(), f'expected a regular file: {path}')
+    return path
+
+
+def folder(path):
+    require(path.is_dir() and not path.is_symlink(), f'expected a local directory: {path}')
+    return path
+
+
+def validate_collection(report, validator, run, messages, criteria, repeat):
+    # Publication and scoring must enforce the same collection contract.
+    from run_scripts.collector.collect import validate
+    index = repeat/'collection/tool-events.json'
+    validate(report, validator, run, messages, criteria, repeat,
+             event_index=obj(index) if index.is_file() else None)
+    return
+
+
+def validate_evidence(value, repeat):
+    from run_scripts.collector.facts import validate_evidence as check
+    check(value, repeat)
+
+

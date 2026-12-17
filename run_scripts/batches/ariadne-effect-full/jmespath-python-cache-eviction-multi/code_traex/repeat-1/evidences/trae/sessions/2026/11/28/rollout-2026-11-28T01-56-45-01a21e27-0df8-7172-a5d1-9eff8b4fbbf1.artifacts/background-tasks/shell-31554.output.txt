@@ -1,0 +1,107 @@
+ CHANGELOG.rst        |  2 ++
+ jmespath/parser.py   |  3 +--
+ tests/test_parser.py | 50 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 2 deletions(-)
+=====DIFF=====
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 1737dcf..c7bab3b 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -7,6 +7,8 @@
+   (`issue #281 <https://github.com/jmespath/jmespath.py/issues/281>`__)
+ * Fix Python 3.9 warning about random sampling used in parser cache.
+   (`issue #216 <https://github.com/jmespath/jmespath.py/issues/216>`__)
++* Keep the parser cache bounded by evicting the oldest entry one at a time
++  (FIFO) and tolerate concurrent evictions of the same entry.
+ * Fix Python 3.8 warning for type comparisons
+   (`issue #210 <https://github.com/jmespath/jmespath.py/issues/268>`__)
+ 
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..6e1015e 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,7 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+ 
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+@@ -490,7 +489,7 @@ class Parser(object):
+ 
+     def _free_cache_entries(self):
+         oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        self._CACHE.pop(oldest_key, None)
+ 
+     @classmethod
+     def purge(cls):
+diff --git a/tests/test_parser.py b/tests/test_parser.py
+index 8229bde..52ee2c1 100644
+--- a/tests/test_parser.py
++++ b/tests/test_parser.py
+@@ -295,6 +295,12 @@ class TestMergedLists(unittest.TestCase):
+ 
+ 
+ class TestParserCaching(unittest.TestCase):
++    def setUp(self):
++        parser.Parser.purge()
++
++    def tearDown(self):
++        parser.Parser.purge()
++
+     def test_compile_lots_of_expressions(self):
+         # We have to be careful here because this is an implementation detail
+         # that should be abstracted from the user, but we need to make sure we
+@@ -324,6 +330,50 @@ class TestParserCaching(unittest.TestCase):
+         self.assertEqual(first.parsed,
+                          cached.parsed)
+ 
++    def test_cache_evicts_oldest_entry_in_fifo_order(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        # Fill the cache exactly to capacity; 'foo0' is the earliest entry.
++        for i in range(max_size):
++            p.parse('foo%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        # One more distinct expression overflows the cache.  Only the
++        # earliest-inserted entry is evicted (FIFO), not a bulk clear.
++        p.parse('overflow')
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        self.assertNotIn('foo0', parser.Parser._CACHE)
++        self.assertIn('foo1', parser.Parser._CACHE)
++        self.assertIn('overflow', parser.Parser._CACHE)
++
++    def test_cache_is_bounded_to_max_size(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        for i in range(max_size * 2):
++            p.parse('expr%s' % i)
++        # The cache must stay exactly at capacity once full: each overflow
++        # removes a single entry rather than clearing in bulk.
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++
++    def test_cache_hit_does_not_change_eviction_order(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        # 'oldest' is the earliest-inserted entry; fill the rest of the cache.
++        p.parse('oldest')
++        for i in range(max_size - 1):
++            p.parse('expr%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        # Cache hits must not move 'oldest' to the back of the queue.
++        for _ in range(3):
++            p.parse('oldest')
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        # The next distinct expression evicts 'oldest' (earliest inserted),
++        # not the entry that would be evicted if hits reordered the cache.
++        p.parse('newest')
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        self.assertNotIn('oldest', parser.Parser._CACHE)
++        self.assertIn('expr0', parser.Parser._CACHE)
++        self.assertIn('newest', parser.Parser._CACHE)
++
+     def test_thread_safety_of_cache(self):
+         errors = []
+         expressions = [

@@ -1,0 +1,250 @@
+import { withAriadneCodingAgentContext } from "../capability/index.js";
+import { canExposePersistentContext } from "../context-exposure.js";
+import { prepareRepairPreviousOutputSource } from "../repair-output-source.js";
+import { err, errorMessage, ok } from "./errors.js";
+import { isJsonObject, isJsonValue } from "./json.js";
+export async function runAiJsonProtocol(input) {
+    const capabilityRef = input.capability_ref ?? "ariadne.coding_agent_runner";
+    const runner = input.capabilities.get(capabilityRef);
+    if (runner === undefined) {
+        return err({
+            code: "ai.capability_missing",
+            message: `Required capability is not available: ${capabilityRef}`,
+            details: { capability_ref: capabilityRef }
+        });
+    }
+    let prompt = input.initial_prompt;
+    let agentSessionId;
+    const agentSessionIds = [];
+    for (let attempt = 0; attempt <= input.max_repair_attempts; attempt += 1) {
+        const callPrompt = withAriadneCodingAgentContext({
+            prompt,
+            capability_ref: capabilityRef,
+            context: input.context
+        });
+        const promptKind = attempt === 0 ? "initial" : "repair";
+        const repairCount = attempt;
+        const startedAt = new Date().toISOString();
+        let run;
+        try {
+            run = await runner.run({
+                prompt: callPrompt,
+                coding_agent: input.coding_agent,
+                ...(agentSessionId === undefined ? {} : { agent_session_id: agentSessionId }),
+                context: input.context
+            });
+        }
+        catch (cause) {
+            const completedAt = new Date().toISOString();
+            const error = {
+                code: "ai.runner_threw",
+                message: "Coding agent runner threw while resolving an AI JSON protocol request",
+                details: {
+                    capability_ref: capabilityRef,
+                    cause: errorMessage(cause)
+                }
+            };
+            const traceResult = await emitAiCall(input, {
+                prompt_kind: promptKind,
+                prompt: callPrompt,
+                response: {
+                    status: "failed",
+                    error,
+                    ...(agentSessionId === undefined ? {} : { agent_session_id: agentSessionId })
+                },
+                capability_ref: capabilityRef,
+                coding_agent: input.coding_agent,
+                repair_count: repairCount,
+                ...(agentSessionId === undefined ? {} : { agent_session_id: agentSessionId }),
+                started_at: startedAt,
+                completed_at: completedAt
+            });
+            if (!traceResult.ok)
+                return traceResult;
+            return err(error);
+        }
+        const completedAt = new Date().toISOString();
+        if (run.agent_session_id !== undefined) {
+            agentSessionId = run.agent_session_id;
+            agentSessionIds.push(run.agent_session_id);
+        }
+        const effectiveAgentSessionId = run.agent_session_id ?? agentSessionId;
+        const outputText = run.final_message?.trim().length ? run.final_message : run.stdout;
+        const traceResult = await emitAiCall(input, {
+            prompt_kind: promptKind,
+            prompt: callPrompt,
+            response: run.status === "success"
+                ? {
+                    status: "success",
+                    output_text: outputText,
+                    stdout: run.stdout,
+                    stderr: run.stderr,
+                    exit_code: run.exit_code,
+                    duration_ms: run.duration_ms,
+                    ...(effectiveAgentSessionId === undefined ? {} : { agent_session_id: effectiveAgentSessionId }),
+                    ...(run.final_message === undefined ? {} : { final_message: run.final_message }),
+                    ...(run.model_usage_records === undefined || run.model_usage_records.length === 0 ? {} : { model_usage_records: run.model_usage_records })
+                }
+                : {
+                    status: "failed",
+                    error: {
+                        code: run.error?.code ?? "ai.runner_failed",
+                        message: run.error?.message ?? "Coding agent runner failed"
+                    },
+                    stdout: run.stdout,
+                    stderr: run.stderr,
+                    exit_code: run.exit_code,
+                    duration_ms: run.duration_ms,
+                    ...(effectiveAgentSessionId === undefined ? {} : { agent_session_id: effectiveAgentSessionId }),
+                    ...(run.model_usage_records === undefined || run.model_usage_records.length === 0 ? {} : { model_usage_records: run.model_usage_records })
+                },
+            capability_ref: capabilityRef,
+            coding_agent: input.coding_agent,
+            repair_count: repairCount,
+            ...(effectiveAgentSessionId === undefined ? {} : { agent_session_id: effectiveAgentSessionId }),
+            started_at: startedAt,
+            completed_at: completedAt
+        });
+        if (!traceResult.ok)
+            return traceResult;
+        if (run.status !== "success") {
+            return err({
+                code: run.error?.code ?? "ai.runner_failed",
+                message: run.error?.message ?? "Coding agent runner failed",
+                details: {
+                    exit_code: run.exit_code,
+                    stderr: run.stderr
+                }
+            });
+        }
+        const parsed = parseAiEnvelope(outputText, input.allow_needs_human);
+        if (parsed.ok) {
+            if (parsed.value.status === "needs_human") {
+                return ok({
+                    ...parsed.value,
+                    agent_session_ids: agentSessionIds,
+                    repair_count: attempt
+                });
+            }
+            const valueValidation = input.validate_resolved_value(parsed.value.value);
+            if (valueValidation.ok) {
+                return ok({
+                    status: "resolved",
+                    value: parsed.value.value,
+                    agent_session_ids: agentSessionIds,
+                    repair_count: attempt
+                });
+            }
+            if (attempt >= input.max_repair_attempts)
+                return valueValidation;
+            prompt = input.build_repair_prompt({
+                validation_error: valueValidation.error,
+                previous_output: outputText,
+                previous_output_source: await repairPreviousOutputSource(input, outputText, attempt + 1)
+            });
+            continue;
+        }
+        if (attempt >= input.max_repair_attempts)
+            return parsed;
+        prompt = input.build_repair_prompt({
+            validation_error: parsed.error,
+            previous_output: outputText,
+            previous_output_source: await repairPreviousOutputSource(input, outputText, attempt + 1)
+        });
+    }
+    return err({
+        code: "ai.repair_exhausted",
+        message: "Coding agent output repair attempts were exhausted"
+    });
+}
+async function repairPreviousOutputSource(input, previousOutput, repairCount) {
+    if (!canExposePersistentContext(input.context))
+        return undefined;
+    return prepareRepairPreviousOutputSource({
+        previous_output: previousOutput,
+        session_id: input.context.ariadne_session_id,
+        session_root: input.context.session_root,
+        stage: input.context.purpose,
+        repair_count: repairCount
+    });
+}
+async function emitAiCall(input, call) {
+    if (input.on_ai_call === undefined)
+        return ok(undefined);
+    try {
+        await input.on_ai_call(call);
+        return ok(undefined);
+    }
+    catch (cause) {
+        return err({
+            code: "ai.trace_record_failed",
+            message: `Failed to record AI call trace: ${errorMessage(cause)}`
+        });
+    }
+}
+export function parseAiEnvelope(text, allowNeedsHuman) {
+    const jsonText = extractJsonObject(text);
+    if (jsonText === undefined) {
+        return err({
+            code: "ai.output_json_missing",
+            message: "Coding agent output did not contain a JSON object"
+        });
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(jsonText);
+    }
+    catch (cause) {
+        return err({
+            code: "ai.output_json_invalid",
+            message: cause instanceof Error ? cause.message : "Coding agent output was not valid JSON"
+        });
+    }
+    if (!isJsonObject(parsed)) {
+        return err({
+            code: "ai.output_protocol_invalid",
+            message: "Coding agent output must be a JSON object"
+        });
+    }
+    if (parsed.status === "resolved") {
+        if (!Object.prototype.hasOwnProperty.call(parsed, "value") || !isJsonValue(parsed.value)) {
+            return err({
+                code: "ai.output_protocol_invalid",
+                message: "Resolved coding agent output must contain a JSON value"
+            });
+        }
+        const question = parsed.question;
+        if (question !== undefined && question !== "") {
+            return err({
+                code: "ai.output_protocol_invalid",
+                message: "Resolved coding agent output must not include a non-empty question"
+            });
+        }
+        return ok({
+            status: "resolved",
+            value: parsed.value
+        });
+    }
+    if (parsed.status === "needs_human") {
+        if (!allowNeedsHuman) {
+            return err({
+                code: "ai.output_needs_human_unsupported",
+                message: "This stage does not accept needs_human from AI output"
+            });
+        }
+        if (!isJsonObject(parsed.value) || Object.keys(parsed.value).length !== 0) {
+            return err({
+                code: "ai.output_protocol_invalid",
+                message: "needs_human coding agent output must use an empty object value"
+            });
+        }
+        if (typeof parsed.question !== "string" || parsed.question.trim().length === 0) {
+            return err({
+                code: "ai.output_protocol_invalid",
+                message: "needs_human coding agent output must include a question"
+            });
+        }
+        return ok({
+            status: "needs_human",
+            question: parsed.question
+        });

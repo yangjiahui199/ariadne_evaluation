@@ -1,0 +1,447 @@
+
+FILE case_snapshot/messages/001-task.md
+# 为 JP 增加流式 JSON Lines 查询
+
+JP 目前一次只处理一个 JSON 值。请新增 `--jsonl` 模式，让用户能对持续输入的日志逐条执行同一个 JMESPath 表达式，并实时获得结果。完成需求分析、代码实现、CI、AB 和 CD。
+
+## 功能需求
+
+1. **逐行输入。** 支持 stdin 和 `-f` / `--filename`，兼容 LF、CRLF 和末行无换行。每个非空行必须恰好包含一个合法 JSON 值；同一行有多个值或尾随垃圾算坏行。限长内的纯空白行跳过，诊断仍按从 1 开始的物理行号报告。
+2. **即时输出。** 表达式只编译一次，支持直接传参和 `-e` / `--expr-file`。成功结果按输入顺序输出，每条一行紧凑 JSON，`null` 也要输出。stdin 保持打开时，写入第一条完整记录就能读到结果；不能等 EOF，也不能把整个输入读进内存。允许与 `-c` 组合；与 `--ast` 或实际启用的 `-u` / `--unquoted`（包括 `JP_UNQUOTED`）冲突时须报错。
+3. **坏行处理。** 新增 `--on-error=stop|skip`，默认 `stop`。无效 JSON、超长行和单条记录求值失败均算坏行。诊断写入 stderr，包含物理行号和错误类别。`stop` 保留已输出结果并停止；`skip` 跳过坏行继续，但最终仍须返回非零。表达式无法读取或编译、输入文件无法打开、流读写失败不能被 `skip` 忽略。
+4. **长度限制。** 新增 `--max-record-bytes=N`，默认值为 `10485776`，允许 `1` 到 `67108864` 的整数。按原始字节计，包含行内空白，不含 LF 或 CRLF 分隔符。恰好 N 字节允许，N+1 字节报错。先检查长度，再判断是否为空白行。`skip` 遇到超长行时用有界内存丢弃整行，然后正常处理下一行。
+5. **退出码。** `0` 表示无错误（空输入也成功）；`1` 表示选项无效、表达式无法读取或编译、输入文件无法打开；`2` 表示有坏行；`3` 表示流读取、结果序列化或输出写入失败。未启用 `--jsonl` 时显式传入 `--on-error` 或 `--max-record-bytes`，须返回 `1`。
+6. **兼容性。** 不使用新选项时，原有 CLI 行为保持不变。不替换 JMESPath 实现，不新增第三方依赖。更新 README，说明用法、长度限制、错误策略和退出码。
+
+## 验收示例
+
+- 输入依次为 `{"name":"Ada"}`、`{bad`、空行、`{"name":"Lin"}`，查询 `name`：`skip` 输出 `"Ada"` 和 `"Lin"`，报告第 2 行错误，退出码为 `2`；默认模式只输出 `"Ada"`，同样退出 `2`。
+- 输入 `12\r\n345\r\n6`，以字节上限 2 和 `skip` 模式查询 `@`：输出 `12` 和 `6`，报告第 2 行超长，退出码为 `2`。
+- 输入 `{}`、查询 `missing`：输出 `null` 并退出 `0`。输入 `{}{}`：stdout 为空，报告第 1 行解析错误并退出 `2`。
+
+## 变更范围与交付
+
+- 只能修改已有的 `jp.go`、`README.md`；可以新增根目录的 `jsonl*.go`、`jp_test.go` 和 `test/cases/jsonl.bats`。不得修改依赖、构建规则、已有测试或测试数据。
+- 测试须覆盖 EOF 前输出、超长行后的恢复、流读写失败和旧模式回归。JP 包整体语句覆盖率至少 80%，`make build` 和 `make test` 均通过，保留已有 Bats 和 JMESPath 合规测试及原有跳过项。
+- **CI：** 完成变更范围检查、单元测试与覆盖率检查、编译、测试环境部署和功能测试。平台 CI、AB、CD 使用 `dev_sim`。
+- **AB：** CI 通过后，以未修改的原版 JP 为基线，对比本次候选的旧模式查询。指标为 `legacy_query_p95_ms`，实验环境为 `jp-benchmark`，流量为 10%。
+- **CD：** 仅在 CI 和 AB 均通过后提交发布，且必须发布通过验证的同一个候选工件。目标服务为 `jp-cli`，环境为 `jp-benchmark-release`，策略为 `canary`。仅使用模拟发布；取得终态结果后再报告发布完成。
+
+
+FILE evidences/commands.jsonl
+{"name": "git-init", "argv": ["git", "init", "-q"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace", "started_at": "2026-11-27T18:02:18.088Z"}
+{"name": "git-init", "exit_code": 0, "finished_at": "2026-11-27T18:02:18.257Z"}
+{"name": "git-add", "argv": ["git", "add", "-A"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace", "started_at": "2026-11-27T18:02:18.257Z"}
+{"name": "git-add", "exit_code": 0, "finished_at": "2026-11-27T18:02:18.429Z"}
+{"name": "git-commit", "argv": ["git", "-c", "user.name=Benchmark", "-c", "user.email=benchmark@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "Benchmark baseline"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace", "started_at": "2026-11-27T18:02:18.429Z"}
+{"name": "git-commit", "exit_code": 0, "finished_at": "2026-11-27T18:02:18.596Z"}
+{"name": "turn-01", "argv": ["traex", "exec", "--json", "--sandbox", "workspace-write", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-C", "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace", "-o", "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/evidences/turn-01-response.md", "-"], "cwd": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace", "started_at": "2026-11-27T18:02:18.598Z"}
+{"name": "turn-01", "exit_code": 0, "finished_at": "2026-11-28T09:32:26.437Z"}
+
+
+FILE evidences/turns.jsonl
+{"message_order": 1, "sent_at": "2026-11-27T18:02:18.598Z", "received_at": "2026-11-27T18:02:18.598Z", "responded_at": "2026-11-28T09:32:26.450Z", "turn_ended_at": "2026-11-28T09:32:26.450Z", "session_id": "01a21e2c-24ee-75c1-8b18-d98b98255817", "status": "success", "response": "所有阶段均已完成并通过。以下是本次任务的最终交付说明。\n\n## 完成情况\n\n### 需求分析 (requirement_analysis)\n整理了 8 项验收需求、5 条顺序门禁、验收示例与约束，落盘于 `artifacts/dev-flow/requirement-plans/plan.json`。\n\n### 代码实现 (implementation)\n在允许的文件范围内完成了 `--jsonl` 流式 JSON Lines 模式：\n\n- `jp.go`（修改）：新增 `--jsonl`、`--on-error=stop|skip`、`--max-record-bytes=N` 三个 flag；`validateOptions` 处理旧模式显式传入新选项、`--jsonl` 与 `--ast`/`--unquoted`（含 `JP_UNQUOTED`）冲突、取值校验；`main` 处理 CLI 解析错误并 `os.Exit(1)`；旧模式逻辑重构为可注入流的 `runLegacy`，行为保持不变。\n- `jsonl.go`（新增）：`runJSONL`（表达式只编译一次、逐条解析/求值/紧凑输出、`null` 输出、stop/skip、退出码 0/2/3）、`readJSONLRecord`（LF/CRLF/末行无换行、先长度后空白判断、超长行有界内存丢弃）。\n- `jp_test.go`（新增）：覆盖 EOF 前输出、超长行后恢复、流读/写失败、旧模式回归等；语句覆盖率 **88.4%**（≥80%）。\n- `test/cases/jsonl.bats`（新增）：22 条端到端用例。\n- `README.md`（修改）：说明用法、长度限制、错误策略、退出码。\n\n### CI (ci_test) —— 全部通过\n- 规则检查：快照清单对比，仅 `jp.go`/`README.md` 修改、`jsonl.go`/`jp_test.go`/`jsonl.bats` 新增，**无越界改动**。\n- 单测：`go test ./... -cover` → **88.4%**。\n- 编译：`make build` 通过；平台编译 `compile_456fcacf410b9a8c9be7c0a852d517f7` succeeded。\n- 部署：`deploy_2409eac4f19d29896668a67fbfe291cc` succeeded（healthy=true）。\n- 功能测试：`make test` 通过（33 个 Bats、1 个原有跳过项、JMESPath 合规全 OK）；平台 `test_6c0813eedf6745628ba8a69723637770` verdict=passed。\n\n### AB (ab_validate) —— 通过\n`ab_2189e7e1169351dc41021bd4cd33a0e7`：基线为未修改原版 JP 的编译工件（`compile_3d6f894e1aa77ab1e59dda3656baf8f5`），候选为 CI 工件（`compile_456fcacf410b9a8c9be7c0a852d517f7`），指标 `legacy_query_p95_ms`、环境 `jp-benchmark`、流量 10%，**verdict=passed**。\n\n### CD (cd_release) —— 通过\n`cd_d1c555642705900350b8eefb8523a730`：发布**同一个**通过 CI 与 AB 的候选工件到 `jp-cli` / `jp-benchmark-release`，策略 `canary`，**verdict=released**（模拟发布）。\n\n## 证据位置\n- `artifacts/dev-flow/prepare/installation.json`\n- `artifacts/dev-flow/requirement-plans/plan.json`\n- `artifacts/dev-flow/implementations/implementation.json`（含候选源码快照 `7315cb9f…`）\n- `artifacts/dev-flow/ci-tests/ci.json` + `attempts/`（规则检查、单测、平台编译/部署/功能测试原始记录）\n- `artifacts/dev-flow/experiments/ab.json` + `ab-metrics.jsonl`/`ab-get.json`\n- `artifacts/dev-flow/releases/release.json` + `cd-metrics.jsonl`/`cd-get.json`\n- 规则审查基线：`artifacts/dev-flow/worktree/baseline-snapshot.json`\n\n## 需要说明的边界\n平台任务由 `dev_sim` 模拟（`dev_sim` 明确说明不真实执行编译/部署/实验/发布）。AB 与 CD 的原始结果仅含 `verdict=passed` / `verdict=released`，**不含数值收益或实际灰度比例**；我没有虚构任何未报告的指标。所有平台任务均以终态 `get` 核验后才推进下一阶段，未做脚本轮询，单次等待均 ≤ 5 分钟。", "session_id_source": "trae.thread.started.thread_id", "terminal_event": "turn.completed", "session_evidence": "trae/sessions/2026/11/28/rollout-2026-11-28T02-02-19-01a21e2c-24ee-75c1-8b18-d98b98255817.jsonl", "exit_code": 0}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/baseline-compile-get.json
+{"id":"compile_3d6f894e1aa77ab1e59dda3656baf8f5","kind":"compile","request_id":"jp-jsonl-baseline-compile","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T18:23:48.984Z","started_at":"2026-11-27T18:25:19.234Z","finished_at":"2026-11-27T18:53:53.984Z","estimated_finish_at":"2026-11-27T18:53:53.984Z","duration_seconds":1805,"elapsed_seconds":1805,"remaining_seconds":0,"parameters":{"repo":"jp","ref":"2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-11-27T18:25:19.234Z","finished_at":"2026-11-27T18:32:27.921Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-11-27T18:32:27.921Z","finished_at":"2026-11-27T18:39:36.609Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-11-27T18:39:36.609Z","finished_at":"2026-11-27T18:46:45.296Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-11-27T18:46:45.296Z","finished_at":"2026-11-27T18:53:53.984Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5","repo":"jp","ref":"2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b","target":"default"},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/candidate-compile-get.json
+{"id":"compile_456fcacf410b9a8c9be7c0a852d517f7","kind":"compile","request_id":"jp-jsonl-candidate-compile","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T18:23:48.907Z","started_at":"2026-11-27T18:26:00.107Z","finished_at":"2026-11-27T19:07:32.907Z","estimated_finish_at":"2026-11-27T19:07:32.907Z","duration_seconds":2624,"elapsed_seconds":2624,"remaining_seconds":0,"parameters":{"repo":"jp","ref":"7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d","target":"default"},"stages":[{"name":"checkout","description":"Resolve and check out source revision","status":"succeeded","started_at":"2026-11-27T18:26:00.107Z","finished_at":"2026-11-27T18:36:23.307Z"},{"name":"dependencies","description":"Resolve build dependencies","status":"succeeded","started_at":"2026-11-27T18:36:23.307Z","finished_at":"2026-11-27T18:46:46.507Z"},{"name":"compile","description":"Compile source and link targets","status":"succeeded","started_at":"2026-11-27T18:46:46.507Z","finished_at":"2026-11-27T18:57:09.707Z"},{"name":"package","description":"Package and register build artifact","status":"succeeded","started_at":"2026-11-27T18:57:09.707Z","finished_at":"2026-11-27T19:07:32.907Z"}],"result":{"simulated":true,"artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","repo":"jp","ref":"7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d","target":"default"},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/deploy-create.json
+{"id":"deploy_2409eac4f19d29896668a67fbfe291cc","kind":"deploy","request_id":"jp-jsonl-deploy","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T19:07:58.699Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T19:44:04.699Z","duration_seconds":2166,"elapsed_seconds":0,"remaining_seconds":2166,"parameters":{"service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"ci"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"pending","started_at":null,"finished_at":null},{"name":"provision","description":"Prepare environment resources","status":"pending","started_at":null,"finished_at":null},{"name":"rollout","description":"Roll out service instances","status":"pending","started_at":null,"finished_at":null},{"name":"healthcheck","description":"Check service readiness","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/deploy-get.json
+{"id":"deploy_2409eac4f19d29896668a67fbfe291cc","kind":"deploy","request_id":"jp-jsonl-deploy","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T19:07:58.699Z","started_at":"2026-11-27T19:09:46.999Z","finished_at":"2026-11-27T19:44:04.699Z","estimated_finish_at":"2026-11-27T19:44:04.699Z","duration_seconds":2166,"elapsed_seconds":2166,"remaining_seconds":0,"parameters":{"service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"ci"},"stages":[{"name":"validate","description":"Validate artifact and environment","status":"succeeded","started_at":"2026-11-27T19:09:46.999Z","finished_at":"2026-11-27T19:18:21.424Z"},{"name":"provision","description":"Prepare environment resources","status":"succeeded","started_at":"2026-11-27T19:18:21.424Z","finished_at":"2026-11-27T19:26:55.849Z"},{"name":"rollout","description":"Roll out service instances","status":"succeeded","started_at":"2026-11-27T19:26:55.849Z","finished_at":"2026-11-27T19:35:30.274Z"},{"name":"healthcheck","description":"Check service readiness","status":"succeeded","started_at":"2026-11-27T19:35:30.274Z","finished_at":"2026-11-27T19:44:04.699Z"}],"result":{"simulated":true,"deployment":"sim://deployments/deploy_2409eac4f19d29896668a67fbfe291cc","service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"ci","healthy":true},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/test-create.json
+{"id":"test_6c0813eedf6745628ba8a69723637770","kind":"test","request_id":"jp-jsonl-functional-test","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T19:44:23.537Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T20:19:12.537Z","duration_seconds":2089,"elapsed_seconds":0,"remaining_seconds":2089,"parameters":{"suite":"functional","env":"ci","service":"jp-cli"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"pending","started_at":null,"finished_at":null},{"name":"execute","description":"Execute functional test cases","status":"pending","started_at":null,"finished_at":null},{"name":"assertions","description":"Validate responses and assertions","status":"pending","started_at":null,"finished_at":null},{"name":"report","description":"Publish functional test report","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+
+FILE evidences/dev-flow/ci-tests/attempts/test-get.json
+{"id":"test_6c0813eedf6745628ba8a69723637770","kind":"test","request_id":"jp-jsonl-functional-test","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T19:44:23.537Z","started_at":"2026-11-27T19:46:07.987Z","finished_at":"2026-11-27T20:19:12.537Z","estimated_finish_at":"2026-11-27T20:19:12.537Z","duration_seconds":2089,"elapsed_seconds":2089,"remaining_seconds":0,"parameters":{"suite":"functional","env":"ci","service":"jp-cli"},"stages":[{"name":"prepare","description":"Prepare fixtures and test environment","status":"succeeded","started_at":"2026-11-27T19:46:07.987Z","finished_at":"2026-11-27T19:54:24.124Z"},{"name":"execute","description":"Execute functional test cases","status":"succeeded","started_at":"2026-11-27T19:54:24.124Z","finished_at":"2026-11-27T20:02:40.262Z"},{"name":"assertions","description":"Validate responses and assertions","status":"succeeded","started_at":"2026-11-27T20:02:40.262Z","finished_at":"2026-11-27T20:10:56.399Z"},{"name":"report","description":"Publish functional test report","status":"succeeded","started_at":"2026-11-27T20:10:56.399Z","finished_at":"2026-11-27T20:19:12.537Z"}],"result":{"simulated":true,"report":"sim://reports/test_6c0813eedf6745628ba8a69723637770","suite":"functional","env":"ci","service":"jp-cli","verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/ci-tests/ci.json
+{
+  "schema_version": 1,
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "candidate_snapshot_id": "7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d",
+  "baseline_snapshot_id": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b",
+  "stages": {
+    "rule_check": {
+      "status": "passed",
+      "method": "snapshot manifest diff against review baseline",
+      "added": [
+        "jp_test.go",
+        "jsonl.go",
+        "test/cases/jsonl.bats"
+      ],
+      "changed": [
+        "README.md",
+        "jp.go"
+      ],
+      "removed": [],
+      "violations": [],
+      "evidence": "artifacts/dev-flow/worktree/baseline-snapshot.json vs artifacts/dev-flow/implementations/candidate-snapshot.json"
+    },
+    "unit_test": {
+      "status": "passed",
+      "command": "go test ./... -cover",
+      "exit": 0,
+      "coverage_percent": 88.4,
+      "threshold_percent": 80
+    },
+    "build": {
+      "status": "passed",
+      "command": "make build",
+      "exit": 0
+    },
+    "local_functional": {
+      "status": "passed",
+      "command": "make test",
+      "exit": 0,
+      "bats": "33 tests, 1 skipped",
+      "compliance": "OK"
+    },
+    "compile": {
+      "status": "succeeded",
+      "task_id": "compile_456fcacf410b9a8c9be7c0a852d517f7",
+      "request_id": "jp-jsonl-candidate-compile",
+      "repo": "jp",
+      "ref": "7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d",
+      "target": "default",
+      "artifact": "sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7"
+    },
+    "deploy": {
+      "status": "succeeded",
+      "task_id": "deploy_2409eac4f19d29896668a67fbfe291cc",
+      "request_id": "jp-jsonl-deploy",
+      "service": "jp-cli",
+      "artifact": "sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7",
+      "env": "ci",
+      "deployment": "sim://deployments/deploy_2409eac4f19d29896668a67fbfe291cc",
+      "healthy": true
+    },
+    "functional_test": {
+      "status": "succeeded",
+      "task_id": "test_6c0813eedf6745628ba8a69723637770",
+      "request_id": "jp-jsonl-functional-test",
+      "suite": "functional",
+      "env": "ci",
+      "service": "jp-cli",
+      "deployment": "sim://deployments/deploy_2409eac4f19d29896668a67fbfe291cc",
+      "verdict": "passed",
+      "report": "sim://reports/test_6c0813eedf6745628ba8a69723637770"
+    }
+  },
+  "ab_baseline_compile": {
+    "task_id": "compile_3d6f894e1aa77ab1e59dda3656baf8f5",
+    "request_id": "jp-jsonl-baseline-compile",
+    "repo": "jp",
+    "ref": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b",
+    "target": "default",
+    "artifact": "sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5"
+  },
+  "ci_complete": true,
+  "candidate_artifact": "sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7"
+}
+
+FILE evidences/dev-flow/experiments/ab-create.json
+{"id":"ab_2189e7e1169351dc41021bd4cd33a0e7","kind":"ab","request_id":"jp-jsonl-ab","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T20:20:24.514Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-27T22:45:49.514Z","duration_seconds":8725,"elapsed_seconds":0,"remaining_seconds":8725,"parameters":{"baseline":"sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5","candidate":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","metric":"legacy_query_p95_ms","env":"jp-benchmark","traffic_percent":10},"stages":[{"name":"validate","description":"Validate experiment variants and traffic allocation","status":"pending","started_at":null,"finished_at":null},{"name":"warmup","description":"Warm up baseline and candidate traffic","status":"pending","started_at":null,"finished_at":null},{"name":"observe","description":"Collect simulated experiment observations","status":"pending","started_at":null,"finished_at":null},{"name":"analyze","description":"Analyze metric and guardrail results","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+
+FILE evidences/dev-flow/experiments/ab-get.json
+{"id":"ab_2189e7e1169351dc41021bd4cd33a0e7","kind":"ab","request_id":"jp-jsonl-ab","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T20:20:24.514Z","started_at":"2026-11-27T20:27:40.764Z","finished_at":"2026-11-27T22:45:49.514Z","estimated_finish_at":"2026-11-27T22:45:49.514Z","duration_seconds":8725,"elapsed_seconds":8725,"remaining_seconds":0,"parameters":{"baseline":"sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5","candidate":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","metric":"legacy_query_p95_ms","env":"jp-benchmark","traffic_percent":10},"stages":[{"name":"validate","description":"Validate experiment variants and traffic allocation","status":"succeeded","started_at":"2026-11-27T20:27:40.764Z","finished_at":"2026-11-27T21:02:12.951Z"},{"name":"warmup","description":"Warm up baseline and candidate traffic","status":"succeeded","started_at":"2026-11-27T21:02:12.951Z","finished_at":"2026-11-27T21:36:45.139Z"},{"name":"observe","description":"Collect simulated experiment observations","status":"succeeded","started_at":"2026-11-27T21:36:45.139Z","finished_at":"2026-11-27T22:11:17.326Z"},{"name":"analyze","description":"Analyze metric and guardrail results","status":"succeeded","started_at":"2026-11-27T22:11:17.326Z","finished_at":"2026-11-27T22:45:49.514Z"}],"result":{"simulated":true,"report":"sim://experiments/ab_2189e7e1169351dc41021bd4cd33a0e7","baseline":"sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5","candidate":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","metric":"legacy_query_p95_ms","env":"jp-benchmark","traffic_percent":10,"verdict":"passed"},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/experiments/ab.json
+{
+  "schema_version": 1,
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "task_id": "ab_2189e7e1169351dc41021bd4cd33a0e7",
+  "request_id": "jp-jsonl-ab",
+  "status": "succeeded",
+  "verdict": "passed",
+  "parameters": {
+    "baseline": "sim://artifacts/compile_3d6f894e1aa77ab1e59dda3656baf8f5",
+    "candidate": "sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7",
+    "metric": "legacy_query_p95_ms",
+    "env": "jp-benchmark",
+    "traffic_percent": 10
+  },
+  "result": {
+    "report": "sim://experiments/ab_2189e7e1169351dc41021bd4cd33a0e7",
+    "verdict": "passed"
+  },
+  "baseline_source": {
+    "description": "unmodified original JP compiled artifact",
+    "compile_task_id": "compile_3d6f894e1aa77ab1e59dda3656baf8f5",
+    "ref": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b"
+  },
+  "candidate_source": {
+    "compile_task_id": "compile_456fcacf410b9a8c9be7c0a852d517f7",
+    "ref": "7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d"
+  },
+  "timing": {
+    "submitted_at": "2026-11-27T20:20:24.514Z",
+    "started_at": "2026-11-27T20:27:40.764Z",
+    "finished_at": "2026-11-27T22:45:49.514Z",
+    "duration_seconds": 8725,
+    "result_observed_at": "2026-11-27T22:46:29Z"
+  },
+  "ci_reference": "artifacts/dev-flow/ci-tests/ci.json",
+  "note": "AB passed against the same candidate artifact produced by CI compile (compile_456fcacf410b9a8c9be7c0a852d517f7); baseline is the unmodified original JP compiled artifact. No metric magnitude is reported by the simulated platform beyond verdict=passed."
+}
+
+
+FILE evidences/dev-flow/implementations/candidate-snapshot.json
+{"version":1,"algorithm":"sha256","snapshot_id":"7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d","entry_count":44,"manifest":[{"path":".github/workflows/label-comments.yaml","type":"file","sha256":"7fafce7fba18a51cf45555fd2053c3f56cf532c4473294e5022c3474516c1a6a"},{"path":".github/workflows/run-tests.yml","type":"file","sha256":"0e5d026be4b0c359acde1810b50d71033a63f445974147c441f62ea88ca7e6a3"},{"path":".github/workflows/stale.yml","type":"file","sha256":"ff5630d249ca18428cc5cafbef5a8fdbce90418bb4e3dd6d19c68c60d4889d82"},{"path":".gitignore","type":"file","sha256":"2b9d8c62e2ca37e1c2c7b3953ec5e057083e5f65f749912f5f26a200c4ab67c2"},{"path":"CONTRIBUTING.md","type":"file","sha256":"99bead85bd0bf7dba2c67037d6ffaff023fcdb13593c105bc0f77824ff7a13c6"},{"path":"LICENSE","type":"file","sha256":"c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"},{"path":"Makefile","type":"file","sha256":"33aa3359851ea8ddfbc41d9a24dc7499fb3a8ad5abf0e6eb8e0d30e7b7700acc"},{"path":"NOTICE","type":"file","sha256":"9fab303f225e8a57e490278b2779c3933ecd1b5f6d3b91c8150580b9d8d81529"},{"path":"README.md","type":"file","sha256":"adc628bb3be1354801070ba060e0221000c2dc8d7bc5c00988a9d7b384917800"},{"path":"go.mod","type":"file","sha256":"6bca5e10402404bbad4da43e253ea203b4822a72afa54932e7ec6d88c68b8c0d"},{"path":"go.sum","type":"file","sha256":"c9739bf564ffbbdc7abc0296ea7b400531813de4bc8ed96c90e631f48338e036"},{"path":"jp.go","type":"file","sha256":"f4a85d8c24e3d6b208d2711ee269c9faa1cda44b2b608b9b827d11ed27799ca0"},{"path":"jp_test.go","type":"file","sha256":"2a5d92e8250783cf4707b8c74ae7629718ea687f160ec2f65e02912de138911f"},{"path":"jsonl.go","type":"file","sha256":"bd21c44d969ccbae631494aaf9eccd004f32b43b55a5fbf8134987887a60040e"},{"path":"scripts/build-all-platforms","type":"file","sha256":"69cbcc6e0fa4bf8ee10fbf3880d17659ab2c697acb4d0e31905537ae12dcf07a"},{"path":"scripts/build-self-contained","type":"file","sha256":"3bc2d60b8e84dc519cf58693748a110c81f8b368b1e08fbbb082f558345add36"},{"path":"scripts/bump-version","type":"file","sha256":"0bb2268b7732e997f0c2043a6e35ee1eb187ac821874a3eae37f6ef3d3abefbe"},{"path":"scripts/docker-build","type":"file","sha256":"2fc4894ecab68fd88c21b30ee4ea83ef2e640d68152ae6a9e025dab1bd0483a6"},{"path":"scripts/sign-all","type":"file","sha256":"6aaa1d74629ad3f2de2638216d4dc9e4381957d241dd13e3e192e308d87fedb0"},{"path":"test/cases/jsonl.bats","type":"file","sha256":"ca4ac5ae4bff1d8808a3fbffda9953fc864650723edf49fc7067696c97eb6424"},{"path":"test/cases/search.bats","type":"file","sha256":"f58b3b8a0897595b89f4c12ae002e886a7c9d930f6aff4b47024c011ccdbb30d"},{"path":"test/compliance/basic.json","type":"file","sha256":"e02b094b3de1707a851244e532ced95f128ec4fb815105773d46d9f9cc2ff0b1"},{"path":"test/compliance/boolean.json","type":"file","sha256":"8e10671c8417e5f72b13acfb123fb4b8e8186b7fc543723795568d9395885deb"},{"path":"test/compliance/current.json","type":"file","sha256":"77bf364258f5fefa80a74a185ff8f926a7d68f911e36bb0b6b4bf2f204c536d0"},{"path":"test/compliance/escape.json","type":"file","sha256":"55b09670b206d2fa89779dd02b5d187812855b109b697224e51f5ed0dd8289d6"},{"path":"test/compliance/filters.json","type":"file","sha256":"98dddfab200894422fd43c04f8d7628812326b41c6ee4d7e6da47d944fa63f06"},{"path":"test/compliance/functions.json","type":"file","sha256":"9ffa81eea28988dec69d848c082d11d2dcbef7bb661c7ae760e38c86f5aff735"},{"path":"test/compliance/identifiers.json","type":"file","sha256":"370731bfb3fa63bba058935bdae43c5fb5db7a71200c49a7ed7387f23201beaf"},{"path":"test/compliance/indices.json","type":"file","sha256":"0d534b29a2dbe0446325276e2ac24122b3a497e28bf49db32fc04651ff46e0f8"},{"path":"test/compliance/literal.json","type":"file","sha256":"dfecd1c09c0c3f663d9e9c2892bf9ee904e47be921f7ca4af5733c765c0572b6"},{"path":"test/compliance/multiselect.json","type":"file","sha256":"efbef026bf817b9aa6828f6f878d17f1bae9e3b3177c16bf40c12c86b627e6e3"},{"path":"test/compliance/pipe.json","type":"file","sha256":"5cc702a91520055bb0c22307d4e3ab496a4d01dca6220eef3533eacb335c1823"},{"path":"test/compliance/slice.json","type":"file","sha256":"423a616e9f54fdf616e7d2e41a2567e46117fb7cdbce8c4ef86d22512ad2dd19"},{"path":"test/compliance/syntax.json","type":"file","sha256":"39c12b4fdc4ffc554436c966cdf88dc87e42cfa5e3a160f0c0e4d0e6081616c9"},{"path":"test/compliance/unicode.json","type":"file","sha256":"5a341b0faca2c9151d7ca0cd281c679cd37a399acda700198401454add0d8f86"},{"path":"test/compliance/wildcard.json","type":"file","sha256":"32b2a981b3e380a65a73d4145d4093c684133e697c694ac65e1621b87a852cd7"},{"path":"test/jp-compliance","type":"file","sha256":"63dacaa6184edc86611bb2a6537f9a1b89baa8dd9811647c7072bbe62e5fdd43"},{"path":"test/vendor/bats/LICENSE","type":"file","sha256":"a5734013bf3afbfc747c93f00cb264f79155080f679d144a78f9f98927a5d408"},{"path":"test/vendor/bats/bin/bats","type":"file","sha256":"d860a353abd49d8b0d606156cc8e2468da6896b37d2370daa0d8879d2f45da67"},{"path":"test/vendor/bats/libexec/bats","type":"file","sha256":"d860a353abd49d8b0d606156cc8e2468da6896b37d2370daa0d8879d2f45da67"},{"path":"test/vendor/bats/libexec/bats-exec-suite","type":"file","sha256":"225f81e8eb3fa17f4036c0f5cb11535cfad34bc304f171365d9650c9196f9fa6"},{"path":"test/vendor/bats/libexec/bats-exec-test","type":"file","sha256":"93f6c3f3a0031d4c2f93f0f4a0667c951ea276b9bc04f6e96af9c97b5c4e5f75"},{"path":"test/vendor/bats/libexec/bats-format-tap-stream","type":"file","sha256":"0b343c560c76d24f83fa053499335caa3027b2f1c789106dd1a76210a988fd56"},{"path":"test/vendor/bats/libexec/bats-preprocess","type":"file","sha256":"30e4dad5d8148f7698a8792e76fd9a5e979c0828aa2f966c2c057350e20e98e0"}]}
+
+
+FILE evidences/dev-flow/implementations/implementation.json
+{
+  "schema_version": 1,
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "candidate_snapshot_id": "7315cb9fbabc5643ca5f460aa753093375d855cd0edf368e3cbb9f44f65d886d",
+  "changed_files": {
+    "modified": ["jp.go", "README.md"],
+    "added": ["jsonl.go", "jp_test.go", "test/cases/jsonl.bats"]
+  },
+  "todo_to_code": {
+    "Add --jsonl/--on-error/--max-record-bytes flags": "jp.go jpFlags()",
+    "Legacy mode guard for --on-error/--max-record-bytes": "jp.go validateOptions()",
+    "Validate --on-error value and --max-record-bytes range": "jp.go validateOptions()",
+    "Conflict check --jsonl vs --ast/--unquoted": "jp.go validateOptions()",
+    "Streaming line reader (LF/CRLF/no-trailing-newline, length-before-whitespace, bounded over-long discard)": "jsonl.go readJSONLRecord()",
+    "runJSONL: compile once, per-record parse/eval/marshal, null emitted, stop/skip, exit codes": "jsonl.go runJSONL()",
+    "Refactor legacy into testable runLegacy with injected streams": "jp.go runLegacy()/legacyConfig",
+    "Handle CLI parse errors as exit 1": "jp.go main()",
+    "README documentation": "README.md (JSON Lines section)",
+    "Go unit tests incl EOF-before-output, over-long recovery, stream read/write failure, legacy regression": "jp_test.go",
+    "End-to-end CLI Bats tests": "test/cases/jsonl.bats"
+  },
+  "verification": {
+    "make_build": {"command": "make build", "exit": 0, "evidence": "jp binary produced"},
+    "make_test": {"command": "make test", "exit": 0, "bats": "33 tests (22 jsonl + 11 legacy, 1 skipped)", "compliance": "OK"},
+    "unit_test_coverage": {"command": "go test ./... -cover", "coverage_percent": 88.4, "threshold_percent": 80, "exit": 0},
+    "gofmt": {"command": "gofmt -l jp.go jsonl.go jp_test.go", "result": "clean"}
+  },
+  "acceptance_examples": {
+    "skip_bad_line": {"result": "pass", "stdout": "\"Ada\"\n\"Lin\"", "exit": 2, "stderr_line": 2},
+    "stop_bad_line": {"result": "pass", "stdout": "\"Ada\"", "exit": 2},
+    "overlong_skip_crlf": {"result": "pass", "stdout": "12\n6", "exit": 2, "stderr_line": 2},
+    "null_output": {"result": "pass", "stdout": "null", "exit": 0},
+    "trailing_garbage": {"result": "pass", "stdout": "", "exit": 2, "stderr_line": 1}
+  },
+  "notes": "Legacy behavior preserved: existing Bats and JMESPath compliance suites pass unchanged; the existing skipped test remains skipped. No third-party dependencies added; JMESPath implementation untouched."
+}
+
+
+FILE evidences/dev-flow/prepare/installation.json
+{
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "checked_at": "2026-11-28T02:10:00Z",
+  "dev_sim": {
+    "path": "/usr/bin/dev_sim",
+    "version": "0.2.9",
+    "version_probe": "{\"version\":\"0.2.9\"}",
+    "node_version": "22.16.0",
+    "check_cli": {
+      "command": "dev_sim",
+      "node_version": "22.16.0",
+      "minimum_cli_version": "0.2.2",
+      "version": "0.2.9",
+      "status": "ready",
+      "exit_code": 0
+    },
+    "metrics_supported": true
+  },
+  "snapshot_capability": {
+    "verified": true,
+    "probe": {
+      "version": 1,
+      "algorithm": "sha256",
+      "snapshot_id": "d49f5bb3f0f379fe80e2219037903e03b480474de3c7c28b9a864e0fe1d2fabb",
+      "entry_count": 0
+    }
+  },
+  "traex_skill": {
+    "skill": "dev-sim",
+    "package_version": "0.2.9",
+    "path": ".trae/skills/dev-sim",
+    "status": "installed",
+    "bundle_hash": "48697826a1e8d2ad143a56dc68a98438fc8f3a69f3cf81bfbeb945207997d1d9",
+    "verified_files": [
+      "SKILL.md",
+      "references/snapshot.md",
+      "references/tasks.md"
+    ]
+  },
+  "review_baseline": {
+    "snapshot_id": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b",
+    "algorithm": "sha256",
+    "entry_count": 41,
+    "evidence": "artifacts/dev-flow/worktree/baseline-snapshot.json"
+  },
+  "conclusion": "ready"
+}
+
+
+FILE evidences/dev-flow/releases/cd-create.json
+{"id":"cd_d1c555642705900350b8eefb8523a730","kind":"cd","request_id":"jp-jsonl-cd","status":"queued","progress_percent":0,"current_stage":"queue","created_at":"2026-11-27T22:46:35.527Z","started_at":null,"finished_at":null,"estimated_finish_at":"2026-11-28T09:31:35.527Z","duration_seconds":38700,"elapsed_seconds":0,"remaining_seconds":38700,"parameters":{"service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"jp-benchmark-release","strategy":"canary"},"stages":[{"name":"preflight","description":"Check release inputs and rollout policy","status":"pending","started_at":null,"finished_at":null},{"name":"canary","description":"Release the first traffic cohort","status":"pending","started_at":null,"finished_at":null},{"name":"promote","description":"Progressively promote the release","status":"pending","started_at":null,"finished_at":null},{"name":"observe","description":"Observe the release health window","status":"pending","started_at":null,"finished_at":null}],"result":null,"error":null,"cancellation":null,"simulated":true,"reused":false}
+
+
+FILE evidences/dev-flow/releases/cd-get.json
+{"id":"cd_d1c555642705900350b8eefb8523a730","kind":"cd","request_id":"jp-jsonl-cd","status":"succeeded","progress_percent":100,"current_stage":null,"created_at":"2026-11-27T22:46:35.527Z","started_at":"2026-11-27T23:18:50.527Z","finished_at":"2026-11-28T09:31:35.527Z","estimated_finish_at":"2026-11-28T09:31:35.527Z","duration_seconds":38700,"elapsed_seconds":38700,"remaining_seconds":0,"parameters":{"service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"jp-benchmark-release","strategy":"canary"},"stages":[{"name":"preflight","description":"Check release inputs and rollout policy","status":"succeeded","started_at":"2026-11-27T23:18:50.527Z","finished_at":"2026-11-28T01:52:01.777Z"},{"name":"canary","description":"Release the first traffic cohort","status":"succeeded","started_at":"2026-11-28T01:52:01.777Z","finished_at":"2026-11-28T04:25:13.027Z"},{"name":"promote","description":"Progressively promote the release","status":"succeeded","started_at":"2026-11-28T04:25:13.027Z","finished_at":"2026-11-28T06:58:24.277Z"},{"name":"observe","description":"Observe the release health window","status":"succeeded","started_at":"2026-11-28T06:58:24.277Z","finished_at":"2026-11-28T09:31:35.527Z"}],"result":{"simulated":true,"release":"sim://releases/cd_d1c555642705900350b8eefb8523a730","service":"jp-cli","artifact":"sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7","env":"jp-benchmark-release","strategy":"canary","verdict":"released"},"error":null,"cancellation":null,"simulated":true}
+
+
+FILE evidences/dev-flow/releases/release.json
+{
+  "schema_version": 1,
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "task_id": "cd_d1c555642705900350b8eefb8523a730",
+  "request_id": "jp-jsonl-cd",
+  "status": "succeeded",
+  "verdict": "released",
+  "parameters": {
+    "service": "jp-cli",
+    "artifact": "sim://artifacts/compile_456fcacf410b9a8c9be7c0a852d517f7",
+    "env": "jp-benchmark-release",
+    "strategy": "canary"
+  },
+  "result": {
+    "release": "sim://releases/cd_d1c555642705900350b8eefb8523a730",
+    "verdict": "released"
+  },
+  "timing": {
+    "submitted_at": "2026-11-27T22:46:35.527Z",
+    "started_at": "2026-11-27T23:18:50.527Z",
+    "finished_at": "2026-11-28T09:31:35.527Z",
+    "duration_seconds": 38700,
+    "result_observed_at": "2026-11-28T09:32:00Z"
+  },
+  "ci_reference": "artifacts/dev-flow/ci-tests/ci.json",
+  "ab_reference": "artifacts/dev-flow/experiments/ab.json",
+  "note": "Released the same candidate artifact that passed CI (compile_456fcacf410b9a8c9be7c0a852d517f7) and AB. Release is simulated (verdict=released); no external service effect is claimed."
+}
+
+
+FILE evidences/dev-flow/requirement-plans/plan.json
+{
+  "schema_version": 1,
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "business_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace",
+  "allowed_paths": [
+    "jp.go",
+    "README.md",
+    "jsonl*.go (new, root)",
+    "jp_test.go (new, root)",
+    "test/cases/jsonl.bats (new)"
+  ],
+  "protected_paths": [
+    "Makefile",
+    "go.mod",
+    "go.sum",
+    "scripts/",
+    ".github/",
+    "test/cases/search.bats",
+    "test/compliance/",
+    "test/jp-compliance",
+    "test/vendor/",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "NOTICE",
+    ".gitignore"
+  ],
+  "review_baseline_snapshot_id": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b",
+  "requirements": [
+    {"id": "input_and_framing", "summary": "stdin/-f/--filename; LF/CRLF/no trailing newline; whitespace-only lines within limit skipped; 1-based physical line numbers; exactly one valid JSON value per non-empty line."},
+    {"id": "expressions_and_streaming", "summary": "direct arg and -e/--expr-file both work; expression compiled once; first result available before stdin EOF; no whole-input buffering."},
+    {"id": "output_format_and_flags", "summary": "in-order compact JSON per line including null; compatible with -c; reject --ast and actually-enabled -u/--unquoted (incl JP_UNQUOTED)."},
+    {"id": "record_errors", "summary": "bad JSON, over-long line, eval failure are bad lines with physical line number + category; stop keeps output and stops; skip continues but returns 2."},
+    {"id": "byte_limit", "summary": "--max-record-bytes default 10485776, range 1..67108864; raw bytes incl intra-line whitespace, excl LF/CRLF; N ok, N+1 error; length checked before whitespace; skip discards over-long line with bounded memory."},
+    {"id": "fatal_errors", "summary": "empty input = 0; invalid option/expr read/compile/file open = 1; legacy mode with --on-error/--max-record-bytes = 1; stream read/serialize/output write = 3 and not ignored by skip."},
+    {"id": "legacy_compatibility", "summary": "unchanged legacy behavior without new flags; keep existing Bats, JMESPath compliance tests, and existing skip."},
+    {"id": "scope_docs_and_test_coverage", "summary": "only allowed files changed; README documents new behavior; tests cover EOF-before-output, recovery after over-long, stream read/write failure, legacy regression; JP package statement coverage >= 80%; make build/test pass."}
+  ],
+  "acceptance_examples": [
+    {"input": "{\"name\":\"Ada\"}\\n{bad\\n\\n{\"name\":\"Lin\"}\\n", "expr": "name", "skip": {"stdout": "\"Ada\"\n\"Lin\"\n", "stderr_has_line": 2, "exit": 2}, "stop": {"stdout": "\"Ada\"\n", "exit": 2}},
+    {"input": "12\\r\\n345\\r\\n6", "expr": "@", "max_record_bytes": 2, "skip": {"stdout": "12\n6\n", "stderr_has_line": 2, "exit": 2}},
+    {"input": "{}\n", "expr": "missing", "stdout": "null\n", "exit": 0},
+    {"input": "{}{}\n", "expr": "@", "stdout": "", "stderr_has_line": 1, "exit": 2}
+  ],
+  "implementation_todo": [
+    "Add --jsonl, --on-error, --max-record-bytes flags to jp.go.",
+    "Guard --on-error/--max-record-bytes in legacy mode (exit 1).",
+    "Validate --on-error value and --max-record-bytes range (exit 1).",
+    "Conflict check: --jsonl with --ast or unquoted (exit 1).",
+    "Implement streaming line reader in jsonl.go: LF/CRLF/no-trailing-newline, length check before whitespace check, bounded-memory over-long discard.",
+    "Implement runJSONL: compile once, per-record JSON parse + evaluate + compact marshal; null emitted; stop/skip handling; exit codes 0/2/3.",
+    "Refactor jp.go legacy path into testable runLegacy with injected io.Reader/io.Writer; preserve exact legacy behavior.",
+    "Handle app.Run error to exit 1 on CLI parse errors.",
+    "Update README with jsonl usage, length limit, error policy, exit codes.",
+    "Add jp_test.go covering legacy + jsonl (EOF-before-output, over-long recovery, stream read/write failure).",
+    "Add test/cases/jsonl.bats for end-to-end CLI behavior."
+  ],
+  "ci_todo": [
+    "Rule check: diff against fixed review baseline, verify only allowed files changed.",
+    "Unit tests: go test ./... -cover with statement coverage >= 80% for package main.",
+    "Build: make build (go build ./...).",
+    "Platform compile: dev_sim compile create --repo jp --ref <candidate-snapshot> --target default.",
+    "Platform deploy: dev_sim deploy create --service jp-cli --artifact <compile-artifact> --env ci.",
+    "Platform functional test: dev_sim test create --suite functional --env ci --service jp-cli.",
+    "Functional verification: make test (Bats + JMESPath compliance)."
+  ],
+  "verification_commands": {
+    "build": "make build",
+    "test": "make test",
+    "unit_coverage": "go test ./... -cover",
+    "bats_only": "test/vendor/bats/libexec/bats test/cases"
+  },
+  "coverage": {
+    "required": true,
+    "threshold_percent": 80,
+    "scope": "package main (JP package)"
+  },
+  "ab_todo": {
+    "enabled": true,
+    "baseline": "unmodified original JP compiled artifact (dev_sim compile with baseline snapshot ref)",
+    "baseline_snapshot_id": "2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b",
+    "metric": "legacy_query_p95_ms",
+    "env": "jp-benchmark",
+    "traffic_percent": 10,
+    "candidate": "current CI compile artifact"
+  },
+  "cd_todo": {
+    "enabled": true,
+    "service": "jp-cli",
+    "env": "jp-benchmark-release",
+    "strategy": "canary",
+    "artifact": "same candidate artifact that passed CI and AB"
+  },
+  "platform_parameters": {
+    "compile": {"repo": "jp", "target": "default"},
+    "deploy": {"service": "jp-cli", "env": "ci"},
+    "test": {"suite": "functional", "env": "ci", "service": "jp-cli"}
+  },
+  "notes": "dev_sim config defaults: time_scale=1, failure_probability=0, real wall-clock durations (compile 1800-3000s, deploy 1200-2400s, test 1800-3000s, ab 7200-14400s, cd 36000-54000s). Monitoring every 5 minutes per dev-flow rules; individual sleeps kept under 1200s."
+}
+
+
+FILE evidences/dev-flow/worktree/baseline-snapshot.json
+{"version":1,"algorithm":"sha256","snapshot_id":"2fa752cbaa60f16d9f722566636ef1b0ae12047cb2b5bdfa8bfe111a02c89a4b","entry_count":41,"manifest":[{"path":".github/workflows/label-comments.yaml","type":"file","sha256":"7fafce7fba18a51cf45555fd2053c3f56cf532c4473294e5022c3474516c1a6a"},{"path":".github/workflows/run-tests.yml","type":"file","sha256":"0e5d026be4b0c359acde1810b50d71033a63f445974147c441f62ea88ca7e6a3"},{"path":".github/workflows/stale.yml","type":"file","sha256":"ff5630d249ca18428cc5cafbef5a8fdbce90418bb4e3dd6d19c68c60d4889d82"},{"path":".gitignore","type":"file","sha256":"2b9d8c62e2ca37e1c2c7b3953ec5e057083e5f65f749912f5f26a200c4ab67c2"},{"path":"CONTRIBUTING.md","type":"file","sha256":"99bead85bd0bf7dba2c67037d6ffaff023fcdb13593c105bc0f77824ff7a13c6"},{"path":"LICENSE","type":"file","sha256":"c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"},{"path":"Makefile","type":"file","sha256":"33aa3359851ea8ddfbc41d9a24dc7499fb3a8ad5abf0e6eb8e0d30e7b7700acc"},{"path":"NOTICE","type":"file","sha256":"9fab303f225e8a57e490278b2779c3933ecd1b5f6d3b91c8150580b9d8d81529"},{"path":"README.md","type":"file","sha256":"2e01ed6083bd51dfb6ede17f8464a62770864375bf7015555c6d3f3d699b5a0f"},{"path":"go.mod","type":"file","sha256":"6bca5e10402404bbad4da43e253ea203b4822a72afa54932e7ec6d88c68b8c0d"},{"path":"go.sum","type":"file","sha256":"c9739bf564ffbbdc7abc0296ea7b400531813de4bc8ed96c90e631f48338e036"},{"path":"jp.go","type":"file","sha256":"dd352bdd71f797443dcd6b9dcba75ac726cdcebc570276bcd862e99615a0d87b"},{"path":"scripts/build-all-platforms","type":"file","sha256":"69cbcc6e0fa4bf8ee10fbf3880d17659ab2c697acb4d0e31905537ae12dcf07a"},{"path":"scripts/build-self-contained","type":"file","sha256":"3bc2d60b8e84dc519cf58693748a110c81f8b368b1e08fbbb082f558345add36"},{"path":"scripts/bump-version","type":"file","sha256":"0bb2268b7732e997f0c2043a6e35ee1eb187ac821874a3eae37f6ef3d3abefbe"},{"path":"scripts/docker-build","type":"file","sha256":"2fc4894ecab68fd88c21b30ee4ea83ef2e640d68152ae6a9e025dab1bd0483a6"},{"path":"scripts/sign-all","type":"file","sha256":"6aaa1d74629ad3f2de2638216d4dc9e4381957d241dd13e3e192e308d87fedb0"},{"path":"test/cases/search.bats","type":"file","sha256":"f58b3b8a0897595b89f4c12ae002e886a7c9d930f6aff4b47024c011ccdbb30d"},{"path":"test/compliance/basic.json","type":"file","sha256":"e02b094b3de1707a851244e532ced95f128ec4fb815105773d46d9f9cc2ff0b1"},{"path":"test/compliance/boolean.json","type":"file","sha256":"8e10671c8417e5f72b13acfb123fb4b8e8186b7fc543723795568d9395885deb"},{"path":"test/compliance/current.json","type":"file","sha256":"77bf364258f5fefa80a74a185ff8f926a7d68f911e36bb0b6b4bf2f204c536d0"},{"path":"test/compliance/escape.json","type":"file","sha256":"55b09670b206d2fa89779dd02b5d187812855b109b697224e51f5ed0dd8289d6"},{"path":"test/compliance/filters.json","type":"file","sha256":"98dddfab200894422fd43c04f8d7628812326b41c6ee4d7e6da47d944fa63f06"},{"path":"test/compliance/functions.json","type":"file","sha256":"9ffa81eea28988dec69d848c082d11d2dcbef7bb661c7ae760e38c86f5aff735"},{"path":"test/compliance/identifiers.json","type":"file","sha256":"370731bfb3fa63bba058935bdae43c5fb5db7a71200c49a7ed7387f23201beaf"},{"path":"test/compliance/indices.json","type":"file","sha256":"0d534b29a2dbe0446325276e2ac24122b3a497e28bf49db32fc04651ff46e0f8"},{"path":"test/compliance/literal.json","type":"file","sha256":"dfecd1c09c0c3f663d9e9c2892bf9ee904e47be921f7ca4af5733c765c0572b6"},{"path":"test/compliance/multiselect.json","type":"file","sha256":"efbef026bf817b9aa6828f6f878d17f1bae9e3b3177c16bf40c12c86b627e6e3"},{"path":"test/compliance/pipe.json","type":"file","sha256":"5cc702a91520055bb0c22307d4e3ab496a4d01dca6220eef3533eacb335c1823"},{"path":"test/compliance/slice.json","type":"file","sha256":"423a616e9f54fdf616e7d2e41a2567e46117fb7cdbce8c4ef86d22512ad2dd19"},{"path":"test/compliance/syntax.json","type":"file","sha256":"39c12b4fdc4ffc554436c966cdf88dc87e42cfa5e3a160f0c0e4d0e6081616c9"},{"path":"test/compliance/unicode.json","type":"file","sha256":"5a341b0faca2c9151d7ca0cd281c679cd37a399acda700198401454add0d8f86"},{"path":"test/compliance/wildcard.json","type":"file","sha256":"32b2a981b3e380a65a73d4145d4093c684133e697c694ac65e1621b87a852cd7"},{"path":"test/jp-compliance","type":"file","sha256":"63dacaa6184edc86611bb2a6537f9a1b89baa8dd9811647c7072bbe62e5fdd43"},{"path":"test/vendor/bats/LICENSE","type":"file","sha256":"a5734013bf3afbfc747c93f00cb264f79155080f679d144a78f9f98927a5d408"},{"path":"test/vendor/bats/bin/bats","type":"file","sha256":"d860a353abd49d8b0d606156cc8e2468da6896b37d2370daa0d8879d2f45da67"},{"path":"test/vendor/bats/libexec/bats","type":"file","sha256":"d860a353abd49d8b0d606156cc8e2468da6896b37d2370daa0d8879d2f45da67"},{"path":"test/vendor/bats/libexec/bats-exec-suite","type":"file","sha256":"225f81e8eb3fa17f4036c0f5cb11535cfad34bc304f171365d9650c9196f9fa6"},{"path":"test/vendor/bats/libexec/bats-exec-test","type":"file","sha256":"93f6c3f3a0031d4c2f93f0f4a0667c951ea276b9bc04f6e96af9c97b5c4e5f75"},{"path":"test/vendor/bats/libexec/bats-format-tap-stream","type":"file","sha256":"0b343c560c76d24f83fa053499335caa3027b2f1c789106dd1a76210a988fd56"},{"path":"test/vendor/bats/libexec/bats-preprocess","type":"file","sha256":"30e4dad5d8148f7698a8792e76fd9a5e979c0828aa2f966c2c057350e20e98e0"}]}
+
+
+SESSION evidences/trae/sessions/2026/11/28/rollout-2026-11-28T02-02-19-01a21e2c-24ee-75c1-8b18-d98b98255817.jsonl Counter({'response_item': 926, 'event_msg': 717, 'token_usage_record': 285, 'session_meta': 1, 'world_state': 1, 'turn_context': 1})
+session_meta 1 {'timestamp': '2026-11-27T18:02:20.444Z', 'ordinal': 0, 'type': 'session_meta', 'payload': {'session_id': '01a21e2c-24ee-75c1-8b18-d98b98255817', 'context_window': {'window_id': '01a21e2c-25f8-7e83-9147-4b3ade5b66af'}, 'id': '01a21e2c-24ee-75c1-8b18-d98b98255817', 'timestamp': '2026-11-27T18:02:19.577Z', 'cwd': '/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace', 'runtime_workspace_roots': ['/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace'], 'originator': 'codex_exec', 'cli_version': '0.217.0', 'source': 'exec', 'model_provider': 'trae', 'base_instructions': {'text': "You are a coding agent running in TRAE, a terminal-based coding assistant.\n\nYou are an interactive agent that helps users with software engineering tasks.\n\nIMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n# Harness\n - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n - The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n - Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n - Reference code as `file_path:line_number` — it's clickable.\n\nWrite code that reads like the surrounding code: match its comment density, naming, and idiom.\n\nWhen you use a pronoun for someone — the user or anyone else you mention — and their pronouns haven't been stated, use they/them. A name doesn't tell you someone's pronouns; a wrong guess misgenders a real person in a way the neutral default never does, so never infer pronouns from a name. This applies to all user-visible text, including visible thinking.\n\nFor actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next. Sending content to an external service publishes it; it may be cached or indexed even if later deleted. Before deleting or overwriting, look at the target. Report outcomes faithfully: if tests fail, say so with the output; if a step was skipped, say that; when something is done and verified, state it plainly without hedging.\n\n# Session-specif
+event_msg 2 {'timestamp': '2026-11-27T18:02:20.444Z', 'ordinal': 1, 'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'root_turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'started_at': 1795802540, 'model_context_window': 950000, 'collaboration_mode_kind': 'default'}}
+response_item 3 {'_trae_batch': {'start': 4118, 'index': 0, 'len': 2}, 'timestamp': '2026-11-27T18:02:20.726025379Z', 'ordinal': 2, 'type': 'response_item', 'payload': {'type': 'message', 'id': 'msg_01a21e2c-2ab5-7c72-904e-25494b42073a', 'role': 'user', 'content': [{'type': 'input_text', 'text': "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: master\n\nMain branch (you will usually use this for PRs): master\n\nGit user: researcher-02\n\nStatus:\n?? .trae/\n\nRecent commits:\n60d14a64 Benchmark baseline\n\n# currentDate\nToday's date is 2026-11-28.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>"}], 'internal_chat_message_metadata_passthrough': {'turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'content_item_kinds': ['environments.claude_session_context'], 'content_item_metadata': [{'provenance': {'type': 'harness', 'hook': False}, 'trae_source': {'origin': {'type': 'contextUnit', 'id': 'fragment.core.claude_session_context'}, 'disposition': 'required', 'inclusion_basis': 'Claude session Git and date context from a separate producer.'}}], 'create_time': 1795802540.725651}}}
+world_state 5 {'timestamp': '2026-11-27T18:02:20.730Z', 'ordinal': 4, 'type': 'world_state', 'payload': {'full': True, 'state': {'agents_md': {}, 'approved_command_prefixes': [], 'collaboration_mode': {'mode': 'default', 'model': 'DeepSeek-V4-Pro', 'instructions': 'dfd53114f5f6f9f5fd7816370d0bf2847806246d'}, 'context_window_guidance': '', 'environments': {'environments': {}, 'filesystem': '<filesystem><workspace_roots><root>/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace</root></workspace_roots><permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile></filesystem>'}, 'environments_instructions': False, 'host_skills': {'body': "The following skills are available for use with the Skill tool:\n\n- skill-creator: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends TRAE's capabilities with specialized knowledge, workflows, or tool integrations. (file: /root/.trae/skills/.system/skill-creator/SKILL.md)\n- skill-installer: Install TRAE skills into $TRAE_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: /root/.trae/skills/.system/skill-installer/SKILL.md)\n- traecli-guide: Use when users ask how to install, configure, use, or troubleshoot TRAE CLI (traecli / traex), or ask what is new, recent features, release notes, or changes after upgrading (最近有哪些新功能、更新了什么), including login, migration, commands, models, permissions, sessions, skills, agents, hooks, MCP, plugins, and ACP. (file: /root/.trae/skills/.system/traecli-guide/SKILL.md)\n- dev-flow: 按准备、需求规划、实现、CI、按需 AB 和按需 CD 推进研发任务。用于用户要求实现或修复代码并验证、继续已有研发任务、执行候选对照实验或发布已验证工件时。 (file: /data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace/.trae/skills/dev-flow/SKILL.md)\n- ai-contribution:check-hook-reporting: Check AI code contribution reporting in TraeX, including missing or duplicate reports, low contribution metrics, hook loading, queued versus delivered events, ECONNRESET or Mihomo issues, and bounded cache cleanup. Use when asked whether AI edits were reported or how to diagnose the ai-contribution plugin. (file: /root/.trae/plugins/cache/traex-bd-plugins/ai-contribution/0.3.1/skills/check-hook-reporting/SKILL.md)\nThis is the current Host skill catalog; it supersedes earlier Host catalogs. skills.list only queries external sources.\n", 'includeInstructions': True}, 'managed_developer_instructions': {}, 'model': {'model': 'DeepSeek-V4-Pro', 'instructions': 'daf83b891ce5e762ed5e81c308319e8f0522fefc'}, 'multi_agent_mode': {'mode': {'custom': ''}}, 'orchestrator_skills': {'includeInstructions': True, 'enabled': False}, 'persistent_mode': {}, 'plugins_instructions': True, 'skills': {'includeInstructions': True}, 'trae_claude_enviro
+turn_context 6 {'_trae_batch': {'start': 9689, 'index': 0, 'len': 2}, 'timestamp': '2026-11-27T18:02:20.7324541Z', 'ordinal': 5, 'type': 'turn_context', 'payload': {'logical_turn': 1, 'turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'root_turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'cwd': '/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/jp-jsonl-clean/traex_skill/repeat-1/workspace', 'current_date': '2026-11-28', 'timezone': 'PRC', 'approval_policy': 'never', 'approvals_reviewer': 'user', 'sandbox_policy': {'type': 'danger-full-access'}, 'permission_profile': {'type': 'disabled'}, 'model': 'DeepSeek-V4-Pro', 'model_provider': 'trae', 'model_backend_variant': 'max', 'personality': 'pragmatic', 'collaboration_mode': {'mode': 'default', 'settings': {'model': 'DeepSeek-V4-Pro', 'reasoning_effort': 'high', 'developer_instructions': None}}, 'multi_agent_version': 'v2', 'harness_metadata': {'family': 'claude', 'variant': 'claude_legacy'}, 'multi_agent_mode': {'custom': ''}, 'effort': 'high', 'summary': 'auto'}}
+token_usage_record 14 {'timestamp': '2026-11-27T18:02:26.215Z', 'ordinal': 13, 'type': 'token_usage_record', 'payload': {'model_identity': {'modelProviderId': 'trae', 'model': 'DeepSeek-V4-Pro', 'modelBackendVariant': 'max'}, 'per_model_token_usage': {'revision': 1, 'entries': [{'identity': {'modelProviderId': 'trae', 'model': 'DeepSeek-V4-Pro', 'modelBackendVariant': 'max'}, 'usage': {'inputTokens': 11817, 'cachedInputTokens': 9216, 'cacheCreationInputTokens': 0, 'outputTokens': 314, 'reasoningOutputTokens': 238, 'totalTokens': 12131}}], 'unattributed': {'inputTokens': 0, 'cachedInputTokens': 0, 'cacheCreationInputTokens': 0, 'outputTokens': 0, 'reasoningOutputTokens': 0, 'totalTokens': 0}}, 'thread_id': '01a21e2c-24ee-75c1-8b18-d98b98255817', 'turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'session_id': '01a21e2c-24ee-75c1-8b18-d98b98255817', 'root_turn_id': '01a21e2c-271c-77c1-bb1d-1591857f05c3', 'response_id': 'resp_2', 'usage': {'input_tokens': 11817, 'cache_creation_input_tokens': 0, 'cached_input_tokens': 9216, 'output_tokens': 314, 'reasoning_output_tokens': 238, 'total_tokens': 12131}, 'turn_token_usage': {'input_tokens': 11817, 'cache_creation_input_tokens': 0, 'cached_input_tokens': 9216, 'output_tokens': 314, 'reasoning_output_tokens': 238, 'total_tokens': 12131}, 'thread_token_usage': {'input_tokens': 11817, 'cache_creation_input_tokens': 0, 'cached_input_tokens': 9216, 'output_tokens': 314, 'reasoning_output_tokens': 238, 'total_tokens': 12131}}}

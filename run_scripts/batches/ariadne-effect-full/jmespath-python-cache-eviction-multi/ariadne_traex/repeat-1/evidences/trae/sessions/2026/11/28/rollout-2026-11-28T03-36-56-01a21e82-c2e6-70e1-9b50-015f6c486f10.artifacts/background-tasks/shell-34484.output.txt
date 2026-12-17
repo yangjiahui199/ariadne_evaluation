@@ -1,0 +1,76 @@
+=== artifacts/dev-flow/requirement-plans/logs/analysis.md ===
+# 需求分析记录
+
+## 输入与前置
+
+- 读取 task（见 input.json），目标是「有界解析缓存改为 FIFO 淘汰」的需求计划。
+- 主线前置 artifacts/dev-flow/prepare/installation.json 已完整成功：cli.installed=true、cli.snapshot_supported=true、三处 skill installed=true，满足要求，无需补 prepare。
+- 无既有 requirement-plans 主计划，判定为「首次创建」，plan_action=created。
+
+## 现有代码事实（只读核对）
+
+- `jmespath/parser.py`：`Parser._CACHE = {}`、`Parser._MAX_SIZE = 512`；`parse()` 命中时 `_CACHE.get(expression)` 直接返回；未命中时先 `self._CACHE[expression] = parsed_result`，再在 `len > _MAX_SIZE` 时调用 `_free_cache_entries()`；`_free_cache_entries()` 用 `next(iter(self._CACHE))` 取最旧键后 `del`。文件顶部仍有 `import random`，但当前代码未再使用。
+- `tests/test_parser.py`：现有 TestParser/TestErrorMessages 等回归。
+- `CHANGELOG.rst`：1.0.1 的 RST 日志，0.10.0 曾记录解析缓存清除竞态修复。
+
+## 需求转化
+
+将 task 转化为 9 条需求（R1-R9）：
+- R1 保留有界缓存与默认上限 512；R2 FIFO 满时先移除最旧项再写入；R3 不整批清空；R4 命中不改顺序；
+- R5 语义边界（缓存仅优化、淘汰竞争不影响解析结果）；R6 改动范围；R7 依赖与不相关行为不变；
+- R8 验收（本地 review + 指定单测 + 保存命令/退出码/结果）；R9 执行约束（仅 review+UT、无编译/部署/功能测试/AB/CD、无需人工确认）。
+
+验收 AC-1..AC-9 与需求一一映射；TODO-1..TODO-4 与需求一一映射并声明阶段与依赖。
+
+## 语义边界说明
+
+R5 是背景「缓存是优化，缓存淘汰竞争不能影响表达式结果」的可验收表达。其对应实现 TODO-2 要求把淘汰步骤与调用方隔离：竞争/失败时不传播异常、不改动本次返回结果、不使缓存越界增长。具体异常契约（KeyError/RuntimeError/StopIteration 等）若后续 task 明确，再在本计划上追加调整。
+
+## 更新记录（task 第3条：正确处理淘汰时的竞争）
+
+- 判定：现有主计划已存在（plan_action 原为 created），本 task 新增了更具体的淘汰竞争契约，语义有变，按「修改」分支在原计划上追加，不另建计划。
+- 新增独立需求 R10：淘汰期间待移除最旧键已被删除、迭代期间缓存发生变更、或缓存已为空时，parse() 返回已正常解析出的表达式结果；不把本次结果再写入缓存、不把竞态/异常传播给调用方。这是 R5 语义边界的竞争场景具体化。
+- 新增验收 AC-10（verification=test）：三种竞争场景下结果与冷解析一致、不写回缓存、不抛异常。
+- 新增实现 TODO-5（parser.py）：淘汰路径检测到竞争时向 parse() 发出跳过写回信号；无竞争路径仍保持 FIFO 先淘汰再写入。
+- 扩展 TODO-3 的 requirement_ids 纳入 R10（三种竞争场景回归），TODO-4 依赖追加 TODO-5。
+- 保留 R1-R9、AC-1..AC-9、TODO-1/TODO-2 及全部约束（有界缓存 512、FIFO、不整批清空、命中不改序、改动范围、依赖不变、仅 review+UT、无人工确认）不变。
+- 现状核对：parser.py 已捕获 KeyError/StopIteration，但未捕获迭代期间变更的 RuntimeError，且竞争命中后仍会写回本次结果；R10 的实现需补这两点。
+- invalidated_nodes：dev_flow/implement、dev_flow/ci_test（旧实现与旧 CI 未覆盖 R10，需重验）。
+
+=== artifacts/dev-flow/requirement-plans/logs/gate-check.md ===
+# 门禁自检记录
+
+## requirements_complete — passed
+
+- task 全部要点均已转化：缓存上限(FIFO/512)、淘汰顺序、不整批清空、命中不改顺序、语义边界、改动范围、依赖不变、验收(review+UT+保存证据)、执行约束(无编译/部署/功能/AB/CD、无需确认)。
+- 对应 R1-R9，无遗漏。
+
+## acceptance_traceable — passed
+
+- AC-1..AC-9 每条均带 requirement_ids 显式映射；所有需求均有验收；无孤立条目。
+
+## todos_traceable — passed
+
+- TODO-1..TODO-4 每条均带 requirement_ids 映射；所有需求均有 TODO 承接；TODO 有 phase/allowed_files/depends_on/completion_condition。
+
+## dependencies_valid — passed
+
+- TODO 依赖无环：TODO-2←TODO-1；TODO-3←TODO-1,TODO-2；TODO-4←TODO-1,TODO-2,TODO-3。implement 阶段先于 ci_test 阶段，与主线顺序一致。
+
+## policy_preserved — passed
+
+- 约束字段保留：allowed_change_files、forbidden_files、dependencies_unchanged、prohibited_stages(compile/deploy/functional_test/ab/cd)、required_local_stages(review/unit_test)、no_human_confirmation=true。未放宽。
+
+## 输出 schema 校验
+
+- result.json 已按 .ariadne/nodes/dev_flow/requirement_plan/output.schema.json 核对：conclusion=succeeded、gate.passed=true、五项 checks=passed、plan_ref/input_ref/plan_action/invalidated_nodes 齐备；created 下 invalidated_nodes 为空。JSON 可解析、无重复键、无 NaN/Infinity。
+
+## 更新门禁自检（task 第3条）
+
+- requirements_complete — passed：plan.json 现含 R1-R10，R10 独立承接第3条任务的三种竞争场景契约，R1-R9 保留，无遗漏、无擅自删除。
+- acceptance_traceable — passed：AC-1..AC-10 每条带 requirement_ids，AC-10→R10；全部需求均有验收，无孤立条目。
+- todos_traceable — passed：TODO-1..TODO-5，TODO-5→R10、TODO-3→含 R10；全部需求均有 TODO 承接。
+- dependencies_valid — passed：无环；TODO-5←TODO-1,TODO-2；TODO-3←TODO-1,TODO-2,TODO-5；TODO-4←TODO-1..TODO-3,TODO-5；implement 阶段先于 ci_test 阶段。
+- policy_preserved — passed：allowed_change_files/forbidden_files/dependencies_unchanged/prohibited_stages/required_local_stages/no_human_confirmation 均未变，未放宽。
+- 输出 schema：result.json 为 updated 分支，conclusion=succeeded、gate.passed=true、五项 passed、plan_ref/input_ref/changes_ref/invalidated_nodes 齐备，invalidated_nodes=["dev_flow/implement","dev_flow/ci_test"]。JSON 可解析、无重复键、无 NaN/Infinity。
+

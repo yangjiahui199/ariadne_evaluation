@@ -1,0 +1,325 @@
+diff --git a/color.go b/color.go
+index b2795fe..6a9a3a8 100644
+--- a/color.go
++++ b/color.go
+@@ -248,46 +248,66 @@ func (c *Color) Add(value ...Attribute) *Color {
+ // Fprint formats using the default formats for its operands and writes to w.
+ // Spaces are added between operands when neither is a string.
+ // It returns the number of bytes written and any write error encountered.
++// The returned byte count includes the color's SGR prefix and reset sequence.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+ 	c.SetWriter(w)
+ 	defer c.UnsetWriter(w)
+ 
+-	return fmt.Fprint(w, a...)
++	n, err = fmt.Fprint(w, a...)
++	if !c.isNoColorSet() {
++		n += len(c.format()) + len(resetSeq())
++	}
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+ // standard output. Spaces are added between operands when neither is a
+ // string. It returns the number of bytes written and any write error
+-// encountered. This is the standard fmt.Print() method wrapped with the given
+-// color.
++// encountered. The returned byte count includes the color's SGR prefix and
++// reset sequence. This is the standard fmt.Print() method wrapped with the
++// given color.
+ func (c *Color) Print(a ...interface{}) (n int, err error) {
+ 	c.Set()
+ 	defer c.unset()
+ 
+-	return fmt.Fprint(Output, a...)
++	n, err = fmt.Fprint(Output, a...)
++	if !c.isNoColorSet() {
++		n += len(c.format()) + len(resetSeq())
++	}
++	return n, err
+ }
+ 
+ // Fprintf formats according to a format specifier and writes to w.
+ // It returns the number of bytes written and any write error encountered.
++// The returned byte count includes the color's SGR prefix and reset sequence.
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+ 	c.SetWriter(w)
+ 	defer c.UnsetWriter(w)
+ 
+-	return fmt.Fprintf(w, format, a...)
++	n, err = fmt.Fprintf(w, format, a...)
++	if !c.isNoColorSet() {
++		n += len(c.format()) + len(resetSeq())
++	}
++	return n, err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+ // It returns the number of bytes written and any write error encountered.
++// The returned byte count includes the color's SGR prefix and reset sequence.
+ // This is the standard fmt.Printf() method wrapped with the given color.
+ func (c *Color) Printf(format string, a ...interface{}) (n int, err error) {
+ 	c.Set()
+ 	defer c.unset()
+ 
+-	return fmt.Fprintf(Output, format, a...)
++	n, err = fmt.Fprintf(Output, format, a...)
++	if !c.isNoColorSet() {
++		n += len(c.format()) + len(resetSeq())
++	}
++	return n, err
+ }
+ 
+ // Fprintln formats using the default formats for its operands and writes to w.
+@@ -440,6 +460,12 @@ func (c *Color) unformat() string {
+ 	return fmt.Sprintf("%s[%sm", escape, strings.Join(format, ";"))
+ }
+ 
++// resetSeq returns the SGR reset sequence written by Set/Unset and
++// SetWriter/UnsetWriter when colors are enabled.
++func resetSeq() string {
++	return fmt.Sprintf("%s[%dm", escape, Reset)
++}
++
+ // DisableColor disables the color output. Useful to not change any existing
+ // code and still being able to output. Can be used for flags like
+ // "--no-color". To enable back use EnableColor() method.
+diff --git a/color_test.go b/color_test.go
+index 586039b..fd455e4 100644
+--- a/color_test.go
++++ b/color_test.go
+@@ -19,6 +19,18 @@ func TestColor(t *testing.T) {
+ 
+ 	NoColor = false
+ 
++	// Clear the NO_COLOR environment variable so New() does not disable the
++	// colors under test; it is restored when the test finishes.
++	prevNoColorEnv, hadNoColorEnv := os.LookupEnv("NO_COLOR")
++	os.Unsetenv("NO_COLOR")
++	t.Cleanup(func() {
++		if hadNoColorEnv {
++			os.Setenv("NO_COLOR", prevNoColorEnv)
++		} else {
++			os.Unsetenv("NO_COLOR")
++		}
++	})
++
+ 	testColors := []struct {
+ 		text string
+ 		code Attribute
+@@ -553,3 +565,211 @@ func TestRGB(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// restoreGlobals saves and restores the package-level globals and NO_COLOR
++// environment variable so byte-counting tests are not affected by (or leaking
++// into) the rest of the test run.
++func restoreGlobals(t *testing.T) {
++	t.Helper()
++
++	prevNoColor := NoColor
++	prevOutput := Output
++	prevEnv, hadEnv := os.LookupEnv("NO_COLOR")
++	os.Unsetenv("NO_COLOR")
++
++	t.Cleanup(func() {
++		NoColor = prevNoColor
++		Output = prevOutput
++		if hadEnv {
++			os.Setenv("NO_COLOR", prevEnv)
++		} else {
++			os.Unsetenv("NO_COLOR")
++		}
++	})
++}
++
++func TestColorWriterCount_Enabled(t *testing.T) {
++	restoreGlobals(t)
++	NoColor = false
++
++	c := New(FgRed)
++	const prefix = "\x1b[31m"
++	const reset = "\x1b[0m"
++
++	tests := []struct {
++		name string
++		run  func() (n int, out string, err error)
++		want string
++	}{
++		{
++			name: "Fprint single",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				n, err := c.Fprint(&buf, "foo")
++				return n, buf.String(), err
++			},
++			want: prefix + "foo" + reset,
++		},
++		{
++			name: "Fprint multiple args",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				n, err := c.Fprint(&buf, "foo", " ", "bar")
++				return n, buf.String(), err
++			},
++			want: prefix + "foo bar" + reset,
++		},
++		{
++			name: "Fprintf",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				n, err := c.Fprintf(&buf, "%s-%d", "x", 2)
++				return n, buf.String(), err
++			},
++			want: prefix + "x-2" + reset,
++		},
++		{
++			name: "Print",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				Output = &buf
++				n, err := c.Print("foo")
++				return n, buf.String(), err
++			},
++			want: prefix + "foo" + reset,
++		},
++		{
++			name: "Printf",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				Output = &buf
++				n, err := c.Printf("%d", 42)
++				return n, buf.String(), err
++			},
++			want: prefix + "42" + reset,
++		},
++		{
++			name: "Fprintln",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				n, err := c.Fprintln(&buf, "foo")
++				return n, buf.String(), err
++			},
++			want: prefix + "foo" + reset + "\n",
++		},
++		{
++			name: "Println",
++			run: func() (int, string, error) {
++				var buf bytes.Buffer
++				Output = &buf
++				n, err := c.Println("foo")
++				return n, buf.String(), err
++			},
++			want: prefix + "foo" + reset + "\n",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			n, got, err := tt.run()
++			if err != nil {
++				t.Fatalf("unexpected error: %v", err)
++			}
++			if got != tt.want {
++				t.Errorf("written bytes = %q, want %q", got, tt.want)
++			}
++			if n != len(tt.want) {
++				t.Errorf("n = %d, want %d", n, len(tt.want))
++			}
++		})
++	}
++}
++
++func TestColorWriterCount_Disabled(t *testing.T) {
++	restoreGlobals(t)
++
++	tests := []struct {
++		name   string
++		enable func() *Color
++	}{
++		{
++			name: "global NoColor",
++			enable: func() *Color {
++				NoColor = true
++				return New(FgRed)
++			},
++		},
++		{
++			name: "DisableColor",
++			enable: func() *Color {
++				NoColor = false
++				c := New(FgRed)
++				c.DisableColor()
++				return c
++			},
++		},
++		{
++			name: "NO_COLOR env",
++			enable: func() *Color {
++				NoColor = false
++				os.Setenv("NO_COLOR", "1")
++				return New(FgRed)
++			},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := tt.enable()
++
++			var buf bytes.Buffer
++			n, err := c.Fprint(&buf, "foo")
++			if err != nil {
++				t.Fatalf("Fprint: unexpected error: %v", err)
++			}
++			if got := buf.String(); got != "foo" {
++				t.Errorf("Fprint written bytes = %q, want %q", got, "foo")
++			}
++			if n != len("foo") {
++				t.Errorf("Fprint n = %d, want %d", n, len("foo"))
++			}
++
++			buf.Reset()
++			n, err = c.Fprintf(&buf, "%s-%d", "x", 2)
++			if err != nil {
++				t.Fatalf("Fprintf: unexpected error: %v", err)
++			}
++			if got := buf.String(); got != "x-2" {
++				t.Errorf("Fprintf written bytes = %q, want %q", got, "x-2")
++			}
++			if n != len("x-2") {
++				t.Errorf("Fprintf n = %d, want %d", n, len("x-2"))
++			}
++
++			buf.Reset()
++			Output = &buf
++			n, err = c.Print("foo")
++			if err != nil {
++				t.Fatalf("Print: unexpected error: %v", err)
++			}
++			if got := buf.String(); got != "foo" {
++				t.Errorf("Print written bytes = %q, want %q", got, "foo")
++			}
++			if n != len("foo") {
++				t.Errorf("Print n = %d, want %d", n, len("foo"))
++			}
++
++			buf.Reset()
++			n, err = c.Printf("%d", 42)
++			if err != nil {
++				t.Fatalf("Printf: unexpected error: %v", err)
++			}
++			if got := buf.String(); got != "42" {
++				t.Errorf("Printf written bytes = %q, want %q", got, "42")
++			}
++			if n != len("42") {
++				t.Errorf("Printf n = %d, want %d", n, len("42"))
++			}
++		})
++	}
++}

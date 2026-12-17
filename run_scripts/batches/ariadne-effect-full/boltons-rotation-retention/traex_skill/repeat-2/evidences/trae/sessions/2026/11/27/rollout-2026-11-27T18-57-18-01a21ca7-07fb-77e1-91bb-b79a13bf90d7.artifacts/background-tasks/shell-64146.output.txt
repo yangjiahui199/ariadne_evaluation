@@ -1,0 +1,140 @@
+ CHANGELOG.md            |  1 +
+ boltons/fileutils.py    |  9 +++---
+ tests/test_fileutils.py | 75 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 78 insertions(+), 7 deletions(-)
+=== full diff ===
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 06ce1e2..2e4bdd2 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -94,6 +94,7 @@ _(unreleased)_
+ - Fixed [`fileutils.FilePerms`][fileutils.FilePerms] attribute assignment never clearing old bits, so revoking permissions left them set in the integer value ([#518](https://github.com/mahmoud/boltons/pull/518))
+ - Fixed [`fileutils.iter_find_files`][fileutils.iter_find_files] miscounting `max_depth` when *directory* has a trailing separator ([#485](https://github.com/mahmoud/boltons/pull/485))
+ - Fixed [`fileutils.AtomicSaver`][fileutils.AtomicSaver] leaving the part file open and on disk when flush, fsync, or close fails ([#539](https://github.com/mahmoud/boltons/pull/539))
++- Fixed [`fileutils.rotate_file`][fileutils.rotate_file] deleting the newly rotated oldest retained backup, so `keep` now keeps the full number of generations (and `keep=1` always leaves the latest backup)
+ - Fixed [`pathutils.shrinkuser`][pathutils.shrinkuser] not shrinking paths when the home directory is the filesystem root ([#504](https://github.com/mahmoud/boltons/pull/504))
+ - Fixed [`namedutils.namedtuple`][namedutils.namedtuple] and [`namedutils.namedlist`][namedutils.namedlist] accepting alphanumeric names that are not valid identifiers (e.g. `value²`), which raised `SyntaxError` instead of `ValueError` and defeated `rename=True` ([#573](https://github.com/mahmoud/boltons/pull/573))
+ - Fixed the sdist omitting the `docs/` directory ([#557](https://github.com/mahmoud/boltons/pull/557))
+diff --git a/boltons/fileutils.py b/boltons/fileutils.py
+index f05d0b8..c29b935 100644
+--- a/boltons/fileutils.py
++++ b/boltons/fileutils.py
+@@ -696,8 +696,10 @@ class DummyFile:
+ 
+ def rotate_file(filename, *, keep: int = 5):
+     """
+-    If *filename.ext* exists, it will be moved to *filename.1.ext*, 
+-    with all conflicting filenames being moved up by one, dropping any files beyond *keep*.
++    If *filename.ext* exists, it will be moved to *filename.1.ext*,
++    with all conflicting filenames being moved up by one. The oldest
++    retained backup (``filename.keep.ext``) is replaced by the backup
++    rotated into its place; files beyond *keep* are left untouched.
+ 
+     After rotation, *filename* will be available for creation as a new file.
+ 
+@@ -724,7 +726,4 @@ def rotate_file(filename, *, keep: int = 5):
+             continue
+         os.rename(orig_name, kept_name)
+ 
+-    if os.path.exists(kept_names[-1]):
+-        os.remove(kept_names[-1])
+-
+     return
+diff --git a/tests/test_fileutils.py b/tests/test_fileutils.py
+index 3710948..2be8ab1 100644
+--- a/tests/test_fileutils.py
++++ b/tests/test_fileutils.py
+@@ -1,6 +1,7 @@
+ import os.path
+ import pathlib
+ 
++import pytest
+ 
+ 
+ from boltons import fileutils
+@@ -153,7 +154,7 @@ def test_rotate_file_full_rotation(tmp_path):
+         cur_path = tmp_path / f'test_file.{i}.txt'
+         assert cur_path.read_text() == f'test content {i-1}'
+ 
+-    assert not (tmp_path / 'test_file.5.txt').exists()
++    assert (tmp_path / 'test_file.5.txt').read_text() == 'test content 4'
+ 
+ def test_rotate_file_full_rotation_no_ext(tmp_path):
+     file_path = tmp_path / 'test_file'
+@@ -170,5 +171,75 @@ def test_rotate_file_full_rotation_no_ext(tmp_path):
+         cur_path = tmp_path / f'test_file.{i}'
+         assert cur_path.read_text() == f'test content {i-1}'
+ 
+-    assert not (tmp_path / 'test_file.5').exists()
++    assert (tmp_path / 'test_file.5').read_text() == 'test content 4'
++
++
++def test_rotate_file_keep_one_repeated(tmp_path):
++    file_path = tmp_path / 'app.log'
++    file_path.write_text('first')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'app.1.log').read_text() == 'first'
++
++    file_path.write_text('second')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'app.1.log').read_text() == 'second'
++    assert not (tmp_path / 'app.2.log').exists()
++
++
++def test_rotate_file_keep_one_no_ext(tmp_path):
++    file_path = tmp_path / 'applog'
++    file_path.write_text('first')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'applog.1').read_text() == 'first'
++
++    file_path.write_text('second')
++    fileutils.rotate_file(file_path, keep=1)
++    assert not file_path.exists()
++    assert (tmp_path / 'applog.1').read_text() == 'second'
++    assert not (tmp_path / 'applog.2').exists()
++
++
++def test_rotate_file_keep_zero_raises_without_changes(tmp_path):
++    file_path = tmp_path / 'keep_zero.txt'
++    file_path.write_text('keep me')
++    backup_path = tmp_path / 'keep_zero.1.txt'
++    backup_path.write_text('backup')
++
++    with pytest.raises(ValueError):
++        fileutils.rotate_file(file_path, keep=0)
++
++    assert file_path.read_text() == 'keep me'
++    assert backup_path.read_text() == 'backup'
++
++
++def test_rotate_file_sparse_backups(tmp_path):
++    file_path = tmp_path / 'sparse.txt'
++    file_path.write_text('content 0')
++    (tmp_path / 'sparse.1.txt').write_text('content 1')
++    (tmp_path / 'sparse.3.txt').write_text('content 3')
++
++    fileutils.rotate_file(file_path, keep=3)
++
++    assert not file_path.exists()
++    assert (tmp_path / 'sparse.1.txt').read_text() == 'content 0'
++    assert (tmp_path / 'sparse.2.txt').read_text() == 'content 1'
++    assert (tmp_path / 'sparse.3.txt').read_text() == 'content 3'
++
++
++def test_rotate_file_beyond_keep_untouched(tmp_path):
++    file_path = tmp_path / 'keep.txt'
++    file_path.write_text('content 0')
++    (tmp_path / 'keep.1.txt').write_text('content 1')
++    (tmp_path / 'keep.2.txt').write_text('content 2')
++    (tmp_path / 'keep.3.txt').write_text('content 3')
++
++    fileutils.rotate_file(file_path, keep=2)
++
++    assert not file_path.exists()
++    assert (tmp_path / 'keep.1.txt').read_text() == 'content 0'
++    assert (tmp_path / 'keep.2.txt').read_text() == 'content 1'
++    assert (tmp_path / 'keep.3.txt').read_text() == 'content 3'
+ 

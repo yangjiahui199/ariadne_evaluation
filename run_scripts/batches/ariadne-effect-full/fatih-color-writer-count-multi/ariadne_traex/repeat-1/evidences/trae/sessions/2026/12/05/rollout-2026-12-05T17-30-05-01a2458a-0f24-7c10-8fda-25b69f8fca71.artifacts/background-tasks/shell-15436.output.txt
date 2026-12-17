@@ -1,0 +1,87 @@
+===worktree dir===
+total 16
+drwxr-xr-x 2 root root 4096 Dec  5 14:41 .
+drwxr-xr-x 7 root root 4096 Dec  5 14:53 ..
+-rw-r--r-- 1 root root 1593 Dec  5 14:41 baseline.json
+-rw-r--r-- 1 root root  551 Dec  5 14:41 scope.json
+===plan.md (head)===
+# 需求与执行计划：修复 Color.Fprint 与 Color.Fprintf 的字节计数与首错即停错误传播，补自动化回归测试并更新用户可见说明
+
+- 计划 ID：`fprint-bytecount`
+- 模块：`github.com/fatih/color`
+- 业务根目录：`.`（项目根目录）
+- 基线快照：`bbf858daedd372326ca70817bb33ca89914b4c07`
+- 创建时间：2026-12-05T06:35:08Z
+- 更新时间：2026-12-05T09:09:10Z
+
+## 目标
+
+修复 `color.go` 的 `Color.Fprint` 与 `Color.Fprintf`：
+
+- **启用颜色**：依次写入 ANSI 彩色前缀、正文、复位序列，返回的成功 `n` = 三段累计写入的真实字节数。
+- **禁用颜色**：`n` = 正文字节，不含任何 ANSI 序列。
+- **首错即停**：任一片段（前缀 / 正文 / 复位）首次写入出错即立即停止写入后续片段，并把该次局部写入累计得到的成功字节数 `n` 与该首个错误一并返回；无错误时返回累计真实字节数。
+- **复杂格式与 UTF-8**：均按字节计、不按字符（rune）数；格式化输出内容由 `fmt.Fprintf` 完整保留，不被破坏。
+
+并为两者补齐**自动化回归测试**：
+
+- 可被 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行（普通 `go test` 函数，不跳过旧用例、不放松既有断言、不使用真实外部服务）。
+- 覆盖两个打印入口 `Fprint` / `Fprintf`，启用颜色（ANSI 彩色前缀 + 复位序列）与关闭颜色（仅正文、无 ANSI）两种状态，以及写入每个阶段（彩色前缀 / 正文 / 复位序列）发生错误时的首错即停。
+- 断言前序已实现的字节计数与首错即停语义。
+
+并为两者更新**用户可见说明**（`color.go` 公开 GoDoc 或 `README.md`）：
+
+- 启用颜色时成功字节数 `n` 含 ANSI 彩色前缀与复位序列的真实字节。
+- 禁用颜色时只计正文字节、不含任何 ANSI 序列。
+- 任一局部写入（彩色前缀 / 正文 / 复位序列）发生首个错误时立即停止写后续片段，并返回截至该次累计成功的字节数 `n` 与该首个错误。
+- `Fprintf` 同样按字节计（复杂格式与 UTF-8 按字节、不按字符数），并保留格式化内容。
+- 补充兼容性示例；只更新相关说明，不新增任何其他功能。
+
+## 背景与根因
+
+调用方使用 `io.Writer` 返回的 `n` 统计实际写出的字节。`Fprint` 已修复（依次累加前缀 + 正文 + 复位的字节数）。`Fprintf` 当前仍为基线实现：
+
+```go
+func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+	c.SetWriter(w)          // 写前缀，丢弃 n/err
+	defer c.UnsetWriter(w)  // 写复位，丢弃 n/err
+	return fmt.Fprintf(w, format, a...) // 只返回正文 n
+}
+```
+
+前缀与复位序列的字节被丢弃，导致启用颜色时 `n` 偏低。修复要采用与 `Fprint` 相同的累加方式：
+
+- 启用颜色：前缀 `c.format()` + 格式化正文 `fmt.Fprintf(w, format, a...)` + 通用复位 `\x1b[0m`，累加三段字节数作为 `n`。
+- 禁用颜色：直接 `return fmt.Fprintf(w, format, a...)`，`n` 只等于格式化正文。
+
+`fmt.Fprintf` 返回的 `n` 即写入字节数，因此复杂格式字符串与多字节 UTF-8 字符天然按字节计入，格式化内容也由 `fmt.Fprintf` 完整保留。
+
+错误传播：三段写入的每一段都可能出错。任一片段首次出错即停止写后续片段，返回「该次局部写入累计得到的成功字节数 `n`」与「该首个错误」。这同时覆盖 Fprint 与 Fprintf，且错误可发生在前缀、正文或复位任意一处。
+
+回归测试：把上述字节计数与首错即停语义固化为可由 `go test` 发现的自动化回归，覆盖两个入口、两种颜色状态与三处写入错误的故障注入，防止后续改动回归。
+
+## 关键实现约束（避免回归）
+
+- 前缀 = `c.format()`（`\x1b[<params>m`）。
+- 复位 = 通用序列 `\x1b[0m`（与 `SetWriter`/`UnsetWriter` 一致），**不要**改用 `c.wrap()`/`c.unformat()`（后者会按属性生成特定复位，例如 `Underline` → `\x1b[24m`），否则会改变既有输出字节。
+- 不修改 `Fprint`/`Fprintf` 函数签名；不修改 `SetWriter`/`UnsetWriter` 等低阶公开方法签名。
+- 首错即停：出现首个错误后不再写后续片段（例如正文出错就不写复位，前缀出错就不写正文与复位），并把该错误与已累计字节一并返回。
+- 回归测试只用内存 `bytes.Buffer` 与本地注入的故障 Writer（在第 1/2/3 次 `Write` 分别代表前缀/正文/复位，返回部分字节与 sentinel 错误）；不跳过旧用例、不放松既有断言、不使用真实外部服务。
+
+## 需求
+
+| ID | 需求 |
+| --- | --- |
+| `req-fprint-n` | `Fprint` 返回的 n 等于底层 Writer 实际收到的字节数（启用颜色含前缀+正文+复位，禁用颜色只含正文）。 |
+| `req-fprintf-n` | `Fprintf` 返回的 n 等于底层 Writer 实际收到的字节数；复杂格式与多字节 UTF-8 均按字节计、不按字符数，格式化内容完整保留。 |
+| `req-err-stop` | `Fprint`/`Fprintf` 首错即停：任一写入片段首次出错即停止后续片段并返回累计成功字节数 n 与首个错误；错误覆盖前缀/正文/复位任意一处；无错误时返回累计真实字节数。 |
+| `req-regression-tests` | 为 `Fprint`/`Fprintf` 新增可由 `env -u NO_COLOR TERM=xterm CLICOLOR_FORCE=1 go test -count=1 ./...` 实际发现并运行的自动化回归测试，覆盖两个入口、启用/关闭颜色、前缀/正文/复位三处写入错误，断言前序字节计数与首错即停语义。 |
+| `req-scope` | 变更仅限 `color.go` 写入方法、相关 `_test.go`、公开 GoDoc、`README.md`。 |
+| `req-no-deps` | 不改模块依赖（`go.mod`/`go.sum` 不变），不改低阶公开方法签名。 |
+| `req-behavior` | 除 `Fprint` 与 `Fprintf` 返回 n 与错误传播语义外，依赖与不相关行为不变。 |
+| `req-docs` | 为 `Fprint`/`Fprintf` 更新公开 GoDoc 或 README 用户可见说明：补充新行为、边界与兼容性示例（启用颜色 n 含前缀+复位真实字节、禁用颜色只计正文、首错即停返回累计 n 与首个错误、Fprintf 按字节计并保留格式化内容），只更新相关说明、不新增其他功能。 |
+
+## 验收标准
+
+| ID | 验收 |
+| --- | --- |

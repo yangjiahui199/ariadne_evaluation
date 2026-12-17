@@ -1,0 +1,507 @@
+CHANGES.txt
+1: Unreleased
+2: 
+3: * ``simplejson.dumps`` now applies the ``allow_nan`` / ``ignore_nan``
+4:   strategy to non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+5:   ``Infinity``, ``-Infinity``), matching the existing behavior for
+6:   ``float`` values: ``allow_nan=False`` (the default) raises
+7:   ``ValueError``, ``ignore_nan=True`` serializes them as ``null``, and
+8:   ``allow_nan=True`` emits ``NaN`` / ``Infinity`` / ``-Infinity``
+9:   (``sNaN`` is normalized to ``NaN``). Finite Decimal values are
+10:   unchanged: they keep their full precision and existing trailing zeros
+11:   and are never converted to ``float`` first (for example,
+12:   ``Decimal('1.2300')`` serializes as ``"1.2300"`` and
+13:   ``Decimal('0.00')`` as ``"0.00"``).
+14: 
+15: Version 4.1.1 released 2026-04-24
+16: 
+17: * The ``build_wheels_py27`` CI job now also builds Python 2.7 wheels
+18:   for Windows AMD64 and Windows x86, joining the existing Py2.7
+19:   manylinux1 / manylinux2010 x86_64 wheels. This unblocks offline /
+471: 
+472: Version 3.7.2 released 2015-05-22
+473: 
+474: * Do not cache Decimal class in encoder, only reference the decimal module.
+475:   This may make reload work in more common scenarios.
+476: 
+477: Version 3.7.1 released 2015-05-18
+478: 
+479: * Fix compilation with MSVC
+480:   https://github.com/simplejson/simplejson/pull/119
+571: 
+572: Version 3.2.0 released 2013-05-01
+573: 
+574: * New ignore_nan kwarg in encoder that serializes out
+575:   of range floats (Infinity, -Infinity, NaN) as null for ECMA-262
+576:   compliance.
+577:   https://github.com/simplejson/simplejson/pull/63
+578: * New for_json kwarg in encoder to make it possible to for
+579:   subclasses of dict and list to be specialized.
+580:   https://github.com/simplejson/simplejson/pull/69
+679:   key, rather than the original object. This ensures that the sort
+680:   only compares string types and makes the behavior consistent between
+681:   Python 2.x and Python 3.x.
+682: * Like other number types, Decimal instances used as keys are now
+683:   coerced to strings when use_decimal is True.
+684: 
+685: Version 2.6.2 released 2012-09-21
+686: 
+687: * JSONEncoderForHTML was not exported in the simplejson module
+688:   https://github.com/simplejson/simplejson/issues/41
+813: 
+814: Version 2.1.0 released 2010-03-10
+815: 
+816: * Decimal serialization officially supported for encoding with
+817:   use_decimal=True. For encoding this encodes Decimal objects and
+818:   for decoding it implies parse_float=Decimal
+819: * Python 2.4 no longer supported (may still work, but no longer tested)
+820: * Decoding performance and memory utilization enhancements
+821:   http://bugs.python.org/issue7451
+822: * JSONEncoderForHTML class for escaping &, <, >
+823:   http://code.google.com/p/simplejson/issues/detail?id=66
+824: * Memoization of object keys during encoding (when using speedups)
+924: 
+925: * Optional C extension for accelerating the decoding of JSON strings
+926: * Command line interface for pretty-printing JSON (via python -msimplejson)
+927: * Decoding of integers and floats is now extensible (e.g. to use Decimal) via
+928:   parse_int, parse_float options.
+929: * Subversion and issue tracker moved to google code:
+930:   http://code.google.com/p/simplejson/
+931: * "/" is no longer escaped, so if you're embedding JSON directly in HTML
+932:   you'll want to use .replace("/", "\\/") to prevent a close-tag attack.
+933: 
+
+simplejson/encoder.py
+3: from __future__ import absolute_import
+4: import re
+5: from operator import itemgetter
+6: # Do not import Decimal directly to avoid reload issues
+7: import decimal
+8: import sys
+9: from .compat import binary_type, text_type, string_types, integer_types, PY3
+10: 
+11: # PEP 678 add_note() is available on Python 3.11+
+12: _HAS_ADD_NOTE = sys.version_info >= (3, 11)
+159:                  indent=None, separators=None, encoding='utf-8', default=None,
+160:                  use_decimal=True, namedtuple_as_object=True,
+161:                  tuple_as_array=True, bigint_as_string=False,
+162:                  item_sort_key=None, for_json=False, ignore_nan=False,
+163:                  int_as_string_bitcount=None, iterable_as_array=False):
+164:         """Constructor for JSONEncoder, with sensible defaults.
+165: 
+166:         If skipkeys is false, then it is a TypeError to attempt
+167:         encoding of keys that are not str, int, long, float or None.  If
+168:         skipkeys is True, such items are simply skipped.
+180:         values (nan, inf, -inf) will be serialized to
+181:         their JavaScript equivalents (NaN, Infinity, -Infinity)
+182:         instead of raising a ValueError. See
+183:         ignore_nan for ECMA-262 compliant behavior. When use_decimal is
+184:         true, non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+185:         ``Infinity``, ``-Infinity``) follow the same behavior, with
+186:         ``sNaN`` normalized to ``NaN``.
+187: 
+188:         If sort_keys is true, then the output of dictionaries will be
+189:         sorted by key; this is useful for regression tests to ensure
+190:         that JSON serializations can be compared on a day-to-day basis.
+191: 
+192:         If indent is a string, then JSON array elements and object members
+209:         transformed into unicode using that encoding prior to JSON-encoding.
+210:         The default is UTF-8.
+211: 
+212:         If use_decimal is true (default: ``True``), ``decimal.Decimal`` will
+213:         be supported directly by the encoder. For the inverse, decode JSON
+214:         with ``parse_float=decimal.Decimal``.
+215: 
+216:         Finite ``decimal.Decimal`` values are serialized with full
+217:         precision, preserving any trailing zeros; they are never
+218:         converted to ``float`` first. For example, ``Decimal('1.2300')``
+219:         serializes to ``"1.2300"`` and ``Decimal('0.00')`` to ``"0.00"``.
+220:         Non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+221:         ``Infinity``, ``-Infinity``) follow the same ``allow_nan`` /
+222:         ``ignore_nan`` strategy as ``float`` values: ``allow_nan=False``
+223:         (the default) raises a ``ValueError``, ``ignore_nan=True``
+224:         serializes them as ``null``, and ``allow_nan=True`` emits ``NaN`` /
+225:         ``Infinity`` / ``-Infinity`` (``sNaN`` is normalized to ``NaN``).
+226: 
+227:         If namedtuple_as_object is true (the default), objects with
+228:         ``_asdict()`` methods will be encoded as JSON objects.
+229: 
+230:         If tuple_as_array is true (the default), tuple (and subclasses) will
+231:         be encoded as JSON arrays.
+250:         method will use the return value of that method for encoding as JSON
+251:         instead of the object.
+252: 
+253:         If *ignore_nan* is true (default: ``False``), then out of range
+254:         :class:`float` values (``nan``, ``inf``, ``-inf``) will be serialized
+255:         as ``null`` in compliance with the ECMA-262 specification. If true,
+256:         this will override *allow_nan*. When *use_decimal* is true,
+257:         non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+258:         ``Infinity``, ``-Infinity``) follow the same behavior, with
+259:         ``sNaN`` normalized to ``NaN``.
+260: 
+261:         """
+262: 
+263:         self.skipkeys = skipkeys
+264:         self.ensure_ascii = ensure_ascii
+265:         self.check_circular = check_circular
+272:         self.bigint_as_string = bigint_as_string
+273:         self.item_sort_key = item_sort_key
+274:         self.for_json = for_json
+275:         self.ignore_nan = ignore_nan
+276:         self.int_as_string_bitcount = int_as_string_bitcount
+277:         if indent is not None and not isinstance(indent, string_types):
+278:             indent = indent * ' '
+279:         self.indent = indent
+280:         if separators is not None:
+281:             self.item_separator, self.key_separator = separators
+359:                     o = text_type(o, _encoding)
+360:                 return _orig_encoder(o)
+361: 
+362:         def floatstr(o, allow_nan=self.allow_nan, ignore_nan=self.ignore_nan,
+363:                 _repr=FLOAT_REPR, _inf=PosInf, _neginf=-PosInf):
+364:             # Check for specials. Note that this type of test is processor
+365:             # and/or platform-specific, so do tests which don't depend on
+366:             # the internals.
+367: 
+368:             if o != o:
+377:                     o = float(o)
+378:                 return _repr(o)
+379: 
+380:             if ignore_nan:
+381:                 text = 'null'
+382:             elif not allow_nan:
+383:                 raise ValueError(
+384:                     "Out of range float values are not JSON compliant: " +
+385:                     repr(o))
+386: 
+387:             return text
+388: 
+389:         def _decimalstr(o, allow_nan=self.allow_nan,
+390:                 ignore_nan=self.ignore_nan):
+391:             # Check for specials. Use the Decimal predicate methods rather
+392:             # than comparison operators so that sNaN does not raise
+393:             # decimal.InvalidOperation.
+394:             if o.is_nan():
+395:                 text = 'NaN'
+396:             elif o.is_infinite():
+397:                 if o.is_signed():
+398:                     text = '-Infinity'
+401:             else:
+402:                 return str(o)
+403: 
+404:             if ignore_nan:
+405:                 text = 'null'
+406:             elif not allow_nan:
+407:                 raise ValueError(
+408:                     "Out of range decimal values are not JSON compliant: " +
+409:                     repr(o))
+410: 
+421:                 self.namedtuple_as_object, self.tuple_as_array,
+422:                 int_as_string_bitcount,
+423:                 self.item_sort_key, self.encoding, self.for_json,
+424:                 self.ignore_nan, decimal.Decimal, self.iterable_as_array)
+425:         else:
+426:             _iterencode = _make_iterencode(
+427:                 markers, self.default, _encoder, self.indent, floatstr,
+428:                 _decimalstr,
+429:                 self.key_separator, self.item_separator, self.sort_keys,
+430:                 self.skipkeys, self.use_decimal,
+431:                 self.namedtuple_as_object, self.tuple_as_array,
+432:                 int_as_string_bitcount,
+433:                 self.item_sort_key, self.encoding, self.for_json,
+434:                 self.iterable_as_array, Decimal=decimal.Decimal)
+435:         try:
+436:             return _iterencode(o, 0)
+437:         finally:
+438:             key_memo.clear()
+439: 
+440: 
+486:         _PY3=PY3,
+487:         ValueError=ValueError,
+488:         string_types=string_types,
+489:         Decimal=None,
+490:         dict=dict,
+491:         _dict_types=_dict_types,
+492:         float=float,
+493:         id=id,
+494:         integer_types=integer_types,
+495:         isinstance=isinstance,
+498:         tuple=tuple,
+499:         iter=iter,
+500:     ):
+501:     if _use_decimal and Decimal is None:
+502:         Decimal = decimal.Decimal
+503:     if _item_sort_key and not callable(_item_sort_key):
+504:         raise TypeError("item_sort_key must be None or callable")
+505:     elif _sort_keys and not _item_sort_key:
+506:         _item_sort_key = itemgetter(0)
+507: 
+508:     if (_int_as_string_bitcount is not None and
+578:                     yield buf + _encode_int(value)
+579:                 elif isinstance(value, float):
+580:                     yield buf + _floatstr(value)
+581:                 elif _use_decimal and isinstance(value, Decimal):
+582:                     yield buf + _decimalstr(value)
+583:                 else:
+584:                     yield buf
+585:                     for_json = _for_json and call_method(value, 'for_json')
+586:                     if for_json:
+587:                         chunks = _iterencode(for_json[0], _current_indent_level)
+638:                 # See #118, do not trust custom str/repr
+639:                 key = int(key)
+640:             key = str(key)
+641:         elif _use_decimal and isinstance(key, Decimal):
+642:             key = _decimalstr(key)
+643:         elif _skipkeys:
+644:             key = None
+645:         else:
+646:             raise TypeError('keys must be str, int, float, bool or None, '
+647:                             'not %s' % key.__class__.__name__)
+710:                     yield _encode_int(value)
+711:                 elif isinstance(value, float):
+712:                     yield _floatstr(value)
+713:                 elif _use_decimal and isinstance(value, Decimal):
+714:                     yield _decimalstr(value)
+715:                 else:
+716:                     for_json = _for_json and call_method(value, 'for_json')
+717:                     if for_json:
+718:                         chunks = _iterencode(for_json[0], _current_indent_level)
+719:                     else:
+786:                 elif isinstance(o, _dict_types):
+787:                     for chunk in _iterencode_dict(o, _current_indent_level):
+788:                         yield chunk
+789:                 elif _use_decimal and isinstance(o, Decimal):
+790:                     yield _decimalstr(o)
+791:                 else:
+792:                     while _iterable_as_array:
+793:                         # Markers are not checked here because it is valid for
+794:                         # an iterable to return self.
+795:                         try:
+
+simplejson/__init__.py
+67:     >>> json.loads('{"__complex__": true, "real": 1, "imag": 2}',
+68:     ...     object_hook=as_complex)
+69:     (1+2j)
+70:     >>> from decimal import Decimal
+71:     >>> json.loads('1.1', parse_float=Decimal) == Decimal('1.1')
+72:     True
+73: 
+74: Specializing JSON object encoding::
+75: 
+76:     >>> import simplejson as json
+77:     >>> def encode_complex(obj):
+127: 
+128: __author__ = 'Bob Ippolito <bob@redivi.com>'
+129: 
+130: from decimal import Decimal
+131: 
+132: from .errors import JSONDecodeError
+133: from .raw_json import RawJSON
+134: from .decoder import JSONDecoder
+135: from .encoder import JSONEncoder, JSONEncoderForHTML
+136: 
+157:          encoding='utf-8', default=None, use_decimal=True,
+158:          namedtuple_as_object=True, tuple_as_array=True,
+159:          bigint_as_string=False, sort_keys=False, item_sort_key=None,
+160:          for_json=False, ignore_nan=False, int_as_string_bitcount=None,
+161:          iterable_as_array=False, **kw):
+162:     """Serialize ``obj`` as a JSON formatted stream to ``fp`` (a
+163:     ``.write()``-supporting file-like object).
+164: 
+165:     If *skipkeys* is true then ``dict`` keys that are not basic types
+166:     (``str``, ``int``, ``long``, ``float``, ``bool``, ``None``)
+174:     values (``nan``, ``inf``, ``-inf``) will be serialized to
+175:     their JavaScript equivalents (``NaN``, ``Infinity``, ``-Infinity``)
+176:     instead of raising a ValueError. See
+177:     *ignore_nan* for ECMA-262 compliant behavior. When *use_decimal* is
+178:     true, non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+179:     ``Infinity``, ``-Infinity``) follow the same behavior, with ``sNaN``
+180:     normalized to ``NaN``.
+181: 
+182:     If *indent* is a string, then JSON array elements and object members
+183:     will be pretty-printed with a newline followed by that string repeated
+184:     for each level of nesting. ``None`` (the default) selects the most compact
+185:     representation without any newlines.
+195:     *default(obj)* is a function that should return a serializable version
+196:     of obj or raise ``TypeError``. The default simply raises ``TypeError``.
+197: 
+198:     If *use_decimal* is true (default: ``True``) then decimal.Decimal
+199:     will be natively serialized to JSON with full precision. Finite
+200:     ``decimal.Decimal`` values preserve any trailing zeros and are never
+201:     converted to ``float`` first (for example, ``Decimal('1.2300')``
+202:     serializes to ``"1.2300"`` and ``Decimal('0.00')`` to ``"0.00"``).
+203:     Non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+204:     ``Infinity``, ``-Infinity``) follow the same ``allow_nan`` /
+205:     ``ignore_nan`` strategy as ``float`` values: ``allow_nan=False`` (the
+206:     default) raises ``ValueError``, ``ignore_nan=True`` serializes them as
+207:     ``null``, and ``allow_nan=True`` emits ``NaN`` / ``Infinity`` /
+208:     ``-Infinity`` (``sNaN`` is normalized to ``NaN``).
+209: 
+210:     If *namedtuple_as_object* is true (default: ``True``),
+211:     :class:`tuple` subclasses with ``_asdict()`` methods will be encoded
+212:     as JSON objects.
+213: 
+214:     If *tuple_as_array* is true (default: ``True``),
+240:     method will use the return value of that method for encoding as JSON
+241:     instead of the object.
+242: 
+243:     If *ignore_nan* is true (default: ``False``), then out of range
+244:     :class:`float` values (``nan``, ``inf``, ``-inf``) will be serialized as
+245:     ``null`` in compliance with the ECMA-262 specification. If true, this will
+246:     override *allow_nan*. When *use_decimal* is true, non-finite
+247:     ``decimal.Decimal`` values (``NaN``, ``sNaN``, ``Infinity``,
+248:     ``-Infinity``) follow the same behavior, with ``sNaN`` normalized to
+249:     ``NaN``.
+250: 
+251:     To use a custom ``JSONEncoder`` subclass (e.g. one that overrides the
+252:     ``.default()`` method to serialize additional types), specify it with
+253:     the ``cls`` kwarg. NOTE: You should use *default* or *for_json* instead
+254:     of subclassing whenever possible.
+262:         and namedtuple_as_object and tuple_as_array and not iterable_as_array
+263:         and not bigint_as_string and not sort_keys
+264:         and not item_sort_key and not for_json
+265:         and not ignore_nan and int_as_string_bitcount is None
+266:         and not kw
+267:     ):
+268:         iterable = _default_encoder.iterencode(obj)
+269:     else:
+270:         if cls is None:
+271:             cls = JSONEncoder
+280:             sort_keys=sort_keys,
+281:             item_sort_key=item_sort_key,
+282:             for_json=for_json,
+283:             ignore_nan=ignore_nan,
+284:             int_as_string_bitcount=int_as_string_bitcount,
+285:             **kw).iterencode(obj)
+286:     # could accelerate with writelines in some versions of Python, at
+287:     # a debuggability cost
+288:     for chunk in iterable:
+289:         fp.write(chunk)
+294:           encoding='utf-8', default=None, use_decimal=True,
+295:           namedtuple_as_object=True, tuple_as_array=True,
+296:           bigint_as_string=False, sort_keys=False, item_sort_key=None,
+297:           for_json=False, ignore_nan=False, int_as_string_bitcount=None,
+298:           iterable_as_array=False, **kw):
+299:     """Serialize ``obj`` to a JSON formatted ``str``.
+300: 
+301:     If ``skipkeys`` is true then ``dict`` keys that are not basic types
+302:     (``str``, ``int``, ``long``, ``float``, ``bool``, ``None``)
+303:     will be skipped instead of raising a ``TypeError``.
+314:     values (``nan``, ``inf``, ``-inf``) will be serialized to
+315:     their JavaScript equivalents (``NaN``, ``Infinity``, ``-Infinity``)
+316:     instead of raising a ValueError. See
+317:     *ignore_nan* for ECMA-262 compliant behavior. When *use_decimal* is
+318:     true, non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+319:     ``Infinity``, ``-Infinity``) follow the same behavior, with ``sNaN``
+320:     normalized to ``NaN``.
+321: 
+322:     If ``indent`` is a string, then JSON array elements and object members
+323:     will be pretty-printed with a newline followed by that string repeated
+324:     for each level of nesting. ``None`` (the default) selects the most compact
+325:     representation without any newlines. For backwards compatibility with
+338:     ``default(obj)`` is a function that should return a serializable version
+339:     of obj or raise TypeError. The default simply raises TypeError.
+340: 
+341:     If *use_decimal* is true (default: ``True``) then decimal.Decimal
+342:     will be natively serialized to JSON with full precision. Finite
+343:     ``decimal.Decimal`` values preserve any trailing zeros and are never
+344:     converted to ``float`` first (for example, ``Decimal('1.2300')``
+345:     serializes to ``"1.2300"`` and ``Decimal('0.00')`` to ``"0.00"``).
+346:     Non-finite ``decimal.Decimal`` values (``NaN``, ``sNaN``,
+347:     ``Infinity``, ``-Infinity``) follow the same ``allow_nan`` /
+348:     ``ignore_nan`` strategy as ``float`` values: ``allow_nan=False`` (the
+349:     default) raises ``ValueError``, ``ignore_nan=True`` serializes them as
+350:     ``null``, and ``allow_nan=True`` emits ``NaN`` / ``Infinity`` /
+351:     ``-Infinity`` (``sNaN`` is normalized to ``NaN``).
+352: 
+353:     If *namedtuple_as_object* is true (default: ``True``),
+354:     :class:`tuple` subclasses with ``_asdict()`` methods will be encoded
+355:     as JSON objects.
+356: 
+357:     If *tuple_as_array* is true (default: ``True``),
+381:     method will use the return value of that method for encoding as JSON
+382:     instead of the object.
+383: 
+384:     If *ignore_nan* is true (default: ``False``), then out of range
+385:     :class:`float` values (``nan``, ``inf``, ``-inf``) will be serialized as
+386:     ``null`` in compliance with the ECMA-262 specification. If true, this will
+387:     override *allow_nan*. When *use_decimal* is true, non-finite
+388:     ``decimal.Decimal`` values (``NaN``, ``sNaN``, ``Infinity``,
+389:     ``-Infinity``) follow the same behavior, with ``sNaN`` normalized to
+390:     ``NaN``.
+391: 
+392:     To use a custom ``JSONEncoder`` subclass (e.g. one that overrides the
+393:     ``.default()`` method to serialize additional types), specify it with
+394:     the ``cls`` kwarg. NOTE: You should use *default* instead of subclassing
+395:     whenever possible.
+403:         and namedtuple_as_object and tuple_as_array and not iterable_as_array
+404:         and not bigint_as_string and not sort_keys
+405:         and not item_sort_key and not for_json
+406:         and not ignore_nan and int_as_string_bitcount is None
+407:         and not kw
+408:     ):
+409:         return _default_encoder.encode(obj)
+410:     if cls is None:
+411:         cls = JSONEncoder
+412:     return cls(
+421:         sort_keys=sort_keys,
+422:         item_sort_key=item_sort_key,
+423:         for_json=for_json,
+424:         ignore_nan=ignore_nan,
+425:         int_as_string_bitcount=int_as_string_bitcount,
+426:         **kw).encode(obj)
+427: 
+428: 
+429: _default_decoder = JSONDecoder()
+430: 
+456:     *parse_float*, if specified, will be called with the string of every
+457:     JSON float to be decoded. By default, this is equivalent to
+458:     ``float(num_str)``. This can be used to use another datatype or parser
+459:     for JSON floats (e.g. :class:`decimal.Decimal`).
+460: 
+461:     *parse_int*, if specified, will be called with the string of every
+462:     JSON int to be decoded. By default, this is equivalent to
+463:     ``int(num_str)``.  This can be used to use another datatype or parser
+464:     for JSON integers (e.g. :class:`float`).
+465: 
+468:     and enable the use of the deprecated *parse_constant*.
+469: 
+470:     If *use_decimal* is true (default: ``False``) then it implies
+471:     parse_float=decimal.Decimal for parity with ``dump``.
+472: 
+473:     *parse_constant*, if specified, will be
+474:     called with one of the following strings: ``'-Infinity'``,
+475:     ``'Infinity'``, ``'NaN'``. It is not recommended to use this feature,
+476:     as it is rare to parse non-compliant JSON containing these values.
+477: 
+515:     *parse_float*, if specified, will be called with the string of every
+516:     JSON float to be decoded.  By default, this is equivalent to
+517:     ``float(num_str)``. This can be used to use another datatype or parser
+518:     for JSON floats (e.g. :class:`decimal.Decimal`).
+519: 
+520:     *parse_int*, if specified, will be called with the string of every
+521:     JSON int to be decoded.  By default, this is equivalent to
+522:     ``int(num_str)``.  This can be used to use another datatype or parser
+523:     for JSON integers (e.g. :class:`float`).
+524: 
+527:     and enable the use of the deprecated *parse_constant*.
+528: 
+529:     If *use_decimal* is true (default: ``False``) then it implies
+530:     parse_float=decimal.Decimal for parity with ``dump``.
+531: 
+532:     *parse_constant*, if specified, will be
+533:     called with one of the following strings: ``'-Infinity'``,
+534:     ``'Infinity'``, ``'NaN'``. It is not recommended to use this feature,
+535:     as it is rare to parse non-compliant JSON containing these values.
+536: 
+561:         kw['parse_constant'] = parse_constant
+562:     if use_decimal:
+563:         if parse_float is not None:
+564:             raise TypeError("use_decimal=True implies parse_float=Decimal")
+565:         kw['parse_float'] = Decimal
+566:     if allow_nan:
+567:         kw['allow_nan'] = True
+568:     return cls(encoding=encoding, **kw).decode(s)
+569: 
+570: 
+571: def _toggle_speedups(enabled):

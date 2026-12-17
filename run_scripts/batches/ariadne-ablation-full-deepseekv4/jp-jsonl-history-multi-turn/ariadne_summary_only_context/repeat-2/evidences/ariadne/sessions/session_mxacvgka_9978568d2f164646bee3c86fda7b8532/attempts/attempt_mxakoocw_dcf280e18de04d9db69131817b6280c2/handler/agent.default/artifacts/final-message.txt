@@ -1,0 +1,33 @@
+本地 review 与单元测试完成，全部通过。
+
+## 结果摘要
+
+| 项目 | 结果 |
+|---|---|
+| `go test ./...` | ✅ 通过（33/33 测试，0 失败） |
+| `go test -coverprofile=coverage.out ./...` | ✅ 覆盖率 **47.2% of statements** |
+| 回归测试 1（子进程首条流式输出） | ✅ PASS |
+| 回归测试 2（skip 超长行恢复 + 物理行号 + 退出码 2） | ✅ PASS |
+| 子进程/临时文件清理 | ✅ 无残留 |
+
+## 两条回归测试验证
+
+- `TestJSONLSubprocessStreamsFirstRecordBeforeEOF`（0.61s）— 真实 `jp` 子进程写入首条 `{"a":1}` 后保持 stdin 开启，在 10s 超时内（EOF 前）从 stdout 读到 `1\n`，随后关闭 stdin 退出码 0。
+- `TestJSONLSubprocessSkipOversizedRecordRecovers`（0.56s）— `--on-error=skip --max-record-bytes=7`，喂入 good/超长(1000 字节)/good，输出 `1\n2\n`，stderr 报告 `line 2` 与 `exceeds --max-record-bytes`，退出码 2。
+
+## 本地 review 结论
+
+对 `jp.go` 变更做静态检查，未发现阻塞问题，重点核对：
+
+1. **旧模式保留**：`getExpression` 重构后 expr-file/无参错误行为与原有退出码一致；`runMain` 单文档分支未被改动，仅在非 jsonl 模式显式传入 `--on-error`/`--max-record-bytes` 时新增 usage error（exit 1），符合预期。
+2. **边界正确性**：`readRecord` 的累加上界为 `maxRecordBytes+1`，超长记录分段丢弃（`ErrBufferFull` 循环）不占用全量内存；`need` 计算在 `len(buf)+len(chunk) > maxRecordBytes+1` 前提下不会越界。CRLF 经 `trimCR` 不计入长度，精确边界（`maxRecordBytes`）接受、多 1 字节拒绝，与测试一致。
+3. **流式语义**：`evaluateJSONL` 在每条记录写出后立即 `Flush`，保证 `runJSONL` 中 `bufio.Writer` 包装的 stdout 在 EOF 前落盘——这正是回归测试 1 的机制依据。
+4. **退出码映射**：`recordError→2`、`streamError→3`、其余→1；skip 模式末尾返回哨兵 `recordError` 但不在 stderr 重复打印（各记录错误已在 `reportRecordError` 输出），exit 2 语义正确。
+5. **无删改断言**：`jp_test.go`（新增）保留了全部既有断言；未删除任何失败断言换取通过。
+
+## 清理确认
+
+- `buildJP` 使用 `t.TempDir()`（测试框架自动回收），`/tmp` 下无残留 `jp` 二进制。
+- 子进程测试通过 `t.Cleanup` 关闭 stdin、`Process.Kill()`+`Wait()` 兜底；对 `/proc` 全量扫描未发现仍在运行的 `jp --jsonl` 进程（仅有测试瞬时 PID 读取竞态，属正常退出）。
+
+本轮仅做本地验证，未执行 CI 编译/部署/功能测试阶段，也未执行 AB、CD。`test/cases/search.bats` 虽被修改（新增 bats 用例），但不在本轮 `go test` 范围，未运行。

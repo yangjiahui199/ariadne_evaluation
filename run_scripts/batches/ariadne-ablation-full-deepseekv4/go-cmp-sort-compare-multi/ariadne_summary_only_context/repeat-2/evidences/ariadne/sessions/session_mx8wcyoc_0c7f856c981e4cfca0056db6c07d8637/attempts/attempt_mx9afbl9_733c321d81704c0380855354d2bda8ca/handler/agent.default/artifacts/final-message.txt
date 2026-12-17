@@ -1,0 +1,60 @@
+## 结论：不一致（发现缺陷）
+
+对已累计交付的 `cmpopts.SortSlices / SortMaps` 改动做了本地一致性核对。核心问题是：**公开 GoDoc 声称支持 `func(T,T) int` 三路比较，但代码、边界处理与回归测试均未实现该功能**，三者互相矛盾。
+
+### 逐项核对结果
+
+**1. 代码改动与文档不一致（主要缺陷）**
+
+当前 `cmp/cmpopts/sort.go` 的 GoDoc（未提交改动）明确声称两种签名均支持，并给出 `cmpopts.SortSlices(func(a, b int) int { return a - b })` 示例。但实际代码：
+
+- `sort.go:53-57` `SortSlices` 与 `sort.go:152-159` `SortMaps` 入口仅判定 `function.IsType(vf.Type(), function.Less)`，其中 `Less = ttbFunc`（即 `func(T,T) bool`）。
+- `sort.go:104-107` `sliceSorter.less` 与 `sort.go:196-199` `mapSorter.less` 恒调用 `.Bool()`，无 `isCompare`/`out.Int()` 三分支。
+- `cmp/internal/function/func.go` 为基线，**不存在** `Compare`/`ttiFunc`/`intType`。
+
+因此 `SortSlices(func(a,b int) int { return a-b })` 会立即 panic `invalid less function: func(int, int) int`，文档示例与「两种形式等价、可互相替代」的表述是错的。
+
+**2. 回归测试与文档矛盾**
+
+`cmp/cmpopts/util_test.go` 仍是基线（未修改，与 HEAD 一致）：
+
+- `util_test.go:1188-1204` `TestPanic` 明确断言 `SortSlices(strings.Compare)` 和 `SortMaps(strings.Compare)` panic `invalid less function`，reason 为 `"func(x, y string) int is wrong signature for less"`。
+- 全文件**没有任何** `func(T,T) int` 形式的排序/映射用例（grep 计数为 0）。
+
+即：现有回归测试断言 int 签名非法，而新文档声称 int 签名合法——两者直接冲突。文档声称的新能力既未实现，也未被测试覆盖。
+
+**3. 文档中与代码一致的部分（bool 路径）**
+
+- 切片稳定性、拷贝排序不就地修改输入（`sort.go:80-89` 用 `sort.SliceStable` + 先 `reflect.MakeSlice` 拷贝）——准确。
+- bool less 不要求全序、相等元素保持相对顺序——准确。
+- map 的 bool less 必须全序、否则 panic `partial order detected`（`sort.go:189-194` `mapSorter.checkSort`）——准确。
+- 展平为 `[]struct{K,V}`、键值原样存放（`sort.go:172-187`）——准确。
+
+**4. 根因**
+
+`artifacts/dev-flow/implementations/implementation.json` 与 `requirement-plans/plan.md` 声称三路比较功能（req-1..req-13）「已实现并通过 CI」，但实际仓库中该功能代码已被回退移除：当前工作区仅保留 `sort.go` 的 GoDoc 注释改动（`git diff --name-only` 仅 `cmp/cmpopts/sort.go`，`func.go` 与 `util_test.go` 与 HEAD 一致）。文档描述的是已被回退删除的功能。
+
+### 单元测试执行记录
+
+- 命令文本：`go test -count=1 ./...`
+- 退出码：`0`
+- 测试结果：全部通过
+
+```
+ok  	github.com/google/go-cmp/cmp	1.011s
+ok  	github.com/google/go-cmp/cmp/cmpopts	0.106s
+ok  	github.com/google/go-cmp/cmp/internal/diff	0.164s
+?   	github.com/google/go-cmp/cmp/internal/flags	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/function	0.039s
+?   	github.com/google/go-cmp/cmp/internal/testprotos	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo1	[no test files]
+?   	github.com/google/go-cmp/cmp/internal/teststructs/foo2	[no test files]
+ok  	github.com/google/go-cmp/cmp/internal/value	0.039s
+```
+
+说明：测试通过只能证明当前（bool-only）基线代码可编译、基线回归测试通过，**不能**证明 GoDoc 准确——恰恰相反，现有测试断言 int 签名会 panic，与新文档相悖。
+
+### 交付范围说明
+
+按要求范围严格限定为 review + 本地单元测试：未新增、未修改任何功能代码或测试，未执行编译/部署/功能测试/AB/CD。缺陷结论为 `rule_review` 不通过（文档与代码/测试不一致），`unit_test` 通过。

@@ -1,0 +1,157 @@
+--- baseline/CHANGELOG.rst
++++ primary-contract/CHANGELOG.rst
+@@ -1,3 +1,15 @@
++Unreleased
++==========
++
++* The parser expression cache now evicts entries in FIFO order: the
++  default upper bound stays at 512, and when the cache is full the
++  oldest inserted entry is removed before the new result is added (one
++  entry at a time, never clearing the whole cache).  Cache hits return
++  the cached result without changing insertion order, and a concurrent
++  eviction race (for example, the oldest entry already being removed by
++  another executor) does not affect the returned expression result.
++
++
+ 1.0.1
+ =====
+ 
+--- baseline/tests/test_parser.py
++++ primary-contract/tests/test_parser.py
+@@ -349,6 +349,98 @@
+         self.assertEqual(errors, [])
+ 
+ 
++class _EvictionRaceCache(dict):
++    """Deterministically simulate an eviction race.
++
++    When armed, iterating this dict removes the oldest entry (as if
++    another executor evicted it) and still yields that removed key.  This
++    makes ``_free_cache_entries`` read a key that is already gone from the
++    cache, exercising the race-safe eviction path without relying on
++    thread timing.
++    """
++
++    def __init__(self, *args, **kwargs):
++        super(_EvictionRaceCache, self).__init__(*args, **kwargs)
++        self.arm_race = False
++
++    def __iter__(self):
++        if self.arm_race:
++            self.arm_race = False
++            oldest_key = next(dict.__iter__(self))
++            # Another executor removes the oldest entry before our
++            # eviction can pop it.
++            dict.pop(self, oldest_key)
++            yield oldest_key
++            yield from dict.__iter__(self)
++        else:
++            yield from dict.__iter__(self)
++
++
++class TestParserCacheEviction(unittest.TestCase):
++    def setUp(self):
++        parser.Parser.purge()
++
++    def tearDown(self):
++        parser.Parser.purge()
++
++    def test_cache_never_exceeds_max_size(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        for i in range(max_size + 50):
++            p.parse('expr%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++
++    def test_full_cache_evicts_only_oldest_entry(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        for i in range(max_size):
++            p.parse('expr%s' % i)
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        self.assertIn('expr0', parser.Parser._CACHE)
++
++        p.parse('expr%s' % max_size)
++
++        # Only the oldest entry is removed; the rest are kept.
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        self.assertNotIn('expr0', parser.Parser._CACHE)
++        self.assertIn('expr1', parser.Parser._CACHE)
++        self.assertIn('expr%s' % max_size, parser.Parser._CACHE)
++
++    def test_cache_hit_does_not_change_insertion_order(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        for i in range(max_size):
++            p.parse('expr%s' % i)
++
++        # Hitting the oldest entry returns the cached result without
++        # moving it to the newest position.
++        self.assertIs(p.parse('expr0'), parser.Parser._CACHE['expr0'])
++        self.assertEqual(next(iter(parser.Parser._CACHE)), 'expr0')
++
++        # A subsequent eviction still removes the original oldest entry.
++        p.parse('expr%s' % max_size)
++        self.assertNotIn('expr0', parser.Parser._CACHE)
++        self.assertIn('expr1', parser.Parser._CACHE)
++
++    def test_eviction_race_returns_correct_result_without_error(self):
++        p = parser.Parser()
++        max_size = parser.Parser._MAX_SIZE
++        race_cache = _EvictionRaceCache()
++        for i in range(max_size):
++            race_cache['expr%s' % i] = p.parse('expr%s' % i)
++        parser.Parser._CACHE = race_cache
++        race_cache.arm_race = True
++
++        result = p.parse('expr%s' % max_size)
++
++        self.assertEqual(result.expression, 'expr%s' % max_size)
++        self.assertEqual(len(parser.Parser._CACHE), max_size)
++        self.assertIn('expr%s' % max_size, parser.Parser._CACHE)
++        # The armed race removed the oldest entry; eviction still completed
++        # without raising and without exceeding the capacity bound.
++        self.assertNotIn('expr0', parser.Parser._CACHE)
++
++
+ class TestParserAddsExpressionAttribute(unittest.TestCase):
+     def test_expression_available_from_parser(self):
+         p = parser.Parser()
+--- baseline/jmespath/parser.py
++++ primary-contract/jmespath/parser.py
+@@ -86,9 +86,9 @@
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        if len(self._CACHE) >= self._MAX_SIZE:
++            self._free_cache_entries()
+         self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -489,8 +489,21 @@
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Evict a single entry, the oldest one (first key in insertion
++        # order).  This is best-effort under concurrency: the oldest key
++        # may already have been removed by a concurrent parser, the cache
++        # may be empty, or the dict may be resized while we read it.  All
++        # of these are tolerated -- eviction is only an optimization and
++        # must never affect the parsed result or propagate an eviction
++        # race to the caller.
++        try:
++            oldest_key = next(iter(self._CACHE), None)
++        except RuntimeError:
++            # The cache changed size during iteration; skip this eviction
++            # rather than let a concurrent resize propagate to the caller.
++            return
++        if oldest_key is not None:
++            self._CACHE.pop(oldest_key, None)
+ 
+     @classmethod
+     def purge(cls):

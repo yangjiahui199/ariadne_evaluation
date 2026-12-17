@@ -1,0 +1,117 @@
+diff --git a/mapstructure.go b/mapstructure.go
+index 9bb0454..43e120c 100644
+--- a/mapstructure.go
++++ b/mapstructure.go
+@@ -273,6 +273,14 @@ type DecoderConfig struct {
+ // up the most basic Decoder.
+ type Decoder struct {
+ 	config *DecoderConfig
++
++	// structToMapIntermediate is set while decodeMapFromStruct is building
++	// the intermediate map used by struct→struct decoding. In that context
++	// untagged structs must still be recursively expanded into nested maps
++	// so that the original struct→struct behavior (including decode hooks)
++	// is preserved. Leaf preservation only applies to the final struct→map
++	// decode path.
++	structToMapIntermediate bool
+ }
+ 
+ // Metadata contains information about decoding a structure that
+@@ -923,8 +931,15 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			squash = !squash && strings.Index(tagValue[index+1:], "squash") != -1
+ 			if squash {
+ 				// When squashing, the embedded type can be a pointer to a struct.
+-				if v.Kind() == reflect.Ptr && v.Elem().Kind() == reflect.Struct {
+-					v = v.Elem()
++				if v.Kind() == reflect.Ptr {
++					// A nil pointer has no struct to squash. Skip it safely
++					// instead of dereferencing a nil pointer.
++					if v.IsNil() {
++						continue
++					}
++					if v.Elem().Kind() == reflect.Struct {
++						v = v.Elem()
++					}
+ 				}
+ 
+ 				// The final type must be a struct
+@@ -940,9 +955,30 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 			keyName = tagValue
+ 		}
+ 
++		// A non-nil pointer to a struct that itself carries configured tags
++		// is decoded recursively into a nested map keyed by the pointed-to
++		// struct's internal tags, instead of keeping the raw pointer as the
++		// map value.
++		if v.Kind() == reflect.Ptr && !v.IsNil() &&
++			v.Elem().Kind() == reflect.Struct &&
++			d.structHasTaggedFields(v.Elem().Type()) {
++			v = v.Elem()
++		}
++
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
++			// A struct that carries no configured tags (such as time.Time or
++			// an untagged leaf struct) is kept as a leaf value instead of
++			// being recursively expanded into a nested map. Squashed embedded
++			// structs are still expanded and flattened regardless of tags.
++			// This only applies to the final struct→map path; the intermediate
++			// map built for struct→struct decoding keeps recursive expansion.
++			if !d.structToMapIntermediate && !squash && !d.structHasTaggedFields(v.Type()) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
++
+ 			x := reflect.New(v.Type())
+ 			x.Elem().Set(v)
+ 
+@@ -988,6 +1024,30 @@ func (d *Decoder) decodeMapFromStruct(name string, dataVal reflect.Value, val re
+ 	return nil
+ }
+ 
++// structHasTaggedFields reports whether t is a struct type that contains at
++// least one exported field carrying a non-empty tag for the configured tag
++// name. It is used to decide whether a pointer field should be recursively
++// decoded into a nested map keyed by the pointed-to struct's internal tags
++// rather than kept as the raw pointer value.
++func (d *Decoder) structHasTaggedFields(t reflect.Type) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++
++		if f.Tag.Get(d.config.TagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func (d *Decoder) decodePtr(name string, data interface{}, val reflect.Value) (bool, error) {
+ 	// If the input data is nil, then we want to just set the output
+ 	// pointer to be nil as well.
+@@ -1223,7 +1283,16 @@ func (d *Decoder) decodeStruct(name string, data interface{}, val reflect.Value)
+ 		addrVal := reflect.New(mval.Type())
+ 
+ 		reflect.Indirect(addrVal).Set(mval)
+-		if err := d.decodeMapFromStruct(name, dataVal, reflect.Indirect(addrVal), mval); err != nil {
++
++		// The intermediate map built here feeds decodeStructFromMap, so
++		// struct→struct decoding must keep the original recursive expansion
++		// of untagged structs. Leaf preservation only applies to the final
++		// struct→map decode path.
++		saved := d.structToMapIntermediate
++		d.structToMapIntermediate = true
++		err := d.decodeMapFromStruct(name, dataVal, reflect.Indirect(addrVal), mval)
++		d.structToMapIntermediate = saved
++		if err != nil {
+ 			return err
+ 		}
+ 

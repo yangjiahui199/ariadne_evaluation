@@ -1,0 +1,118 @@
+# implement 阶段本地诊断记录（非 CI 验证）
+
+时间：2026-12-05T12:05:52Z（约）
+
+## 编译诊断
+- `go build ./...` -> exit 0（主包 jp.go 编译通过）
+- `go vet ./...` -> exit 0（含 jp_test.go 类型检查通过）
+
+## 行为 smoke（使用本地 go build 产物 ./jp，随后已删除，不作为 CI 证据）
+- basic: printf '%s\n' '{"a":1}' '{"a":2}' | ./jp --jsonl a
+  -> "1\n2\n"
+- null: printf '%s\n' '{"a":1}' '{"b":2}' | ./jp --jsonl a
+  -> "1\nnull\n"
+- blank lines: printf '{"a":1}\n\n{"a":2}\n' | ./jp --jsonl a
+  -> "1\n2\n"
+- CRLF: printf '{"a":1}\r\n{"a":2}\r\n' | ./jp --jsonl a
+  -> "1\n2\n"
+- final no newline: printf '{"a":1}\n{"a":2}' | ./jp --jsonl a
+  -> "1\n2\n"
+- empty input: printf '' | ./jp --jsonl a -> no output, exit 0
+- bad json (blank line 2): printf '{"a":1}\n\nnot json\n' | ./jp --jsonl a
+  -> stdout "1", stderr "Error parsing input json on line 3: ...", exit 1
+- bad json stops: printf '{"a":1}\nnot json\n{"a":2}\n' | ./jp --jsonl a 2>/dev/null
+  -> stdout "1", exit 1（第 3 行未被处理）
+- bad expression: printf '{"a":1}\n' | ./jp --jsonl 'bax[expre]ssion'
+  -> SyntaxError + highlight, exit 1（读取输入前报错）
+- file: ./jp --jsonl -f <file> a -> "10\n20\n", exit 0
+- expr-file: ./jp --jsonl -f <file> -e <expr> -> "10\n20\n", exit 0
+
+## 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- go test ./...、go test -coverprofile=coverage.out ./...、rule_review、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。
+
+## 第二轮本地诊断（--on-error 与退出码契约，非 CI 验证）
+
+时间：2026-12-05T13:23:16Z（约）
+
+### 编译诊断
+- `go build ./...` -> exit 0
+- `go vet ./...` -> exit 0（含 jp_test.go 类型检查通过）
+
+### 行为 smoke（使用本地 go build 产物 ./jp，随后已删除，不作为 CI 证据）
+- basic: printf '%s\n' '{"a":1}' '{"a":2}' | ./jp --jsonl a -> "1\n2\n"
+- default stop: printf '{"a":1}\nnot json\n{"a":2}\n' | ./jp --jsonl a 2>/dev/null -> "1", exit 2
+- stop stderr: printf '{"a":1}\n\nnot json\n' | ./jp --jsonl a -> stderr "Error parsing input json on line 3: ...", exit 2
+- skip: printf '{"a":1}\nnot json\n{"a":3}\n' | ./jp --jsonl --on-error=skip a 2>/dev/null -> "1\n3\n", exit 2
+- skip stderr: 同上 2>&1 1>/dev/null -> "Error parsing input json on line 2: ...", exit 2
+- skip no errors: printf '{"a":1}\n{"a":2}\n' | ./jp --jsonl --on-error=skip a -> "1\n2\n", exit 0
+- invalid on-error: ./jp --jsonl --on-error=bogus a -> stderr "Invalid --on-error value ...", exit 1
+- multiple values: printf '{"a":1}\n{"a":2} {"a":3}\n' | ./jp --jsonl a -> stderr "line 2", exit 2
+- trailing garbage: printf '{"a":1}\n{"a":2}x\n' | ./jp --jsonl a -> stderr "line 2", exit 2
+- eval error: printf '{"a":[1,2]}\n{"a":5}\n' | ./jp --jsonl 'length(a)' -> stderr "Error evaluating ... on line 2", exit 2
+- old mode unaffected: printf '{"a":1}' | ./jp --on-error=bogus a -> "1", exit 0
+
+### bats
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats -> 20/20 通过，exit 0
+
+### 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- go test ./...、go test -coverprofile=coverage.out ./...、rule_review、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。
+
+## 第四轮本地诊断（真实 JP 子进程回归，非 CI 验证）
+
+时间：2026-12-05T15:20:33Z（约）
+
+### 编译/静态检查诊断
+- `go build ./...` -> exit 0
+- `go vet ./...` -> exit 0（含 jp_test.go 类型检查通过）
+- `gofmt -l jp_test.go jp.go` -> 无输出（已格式化）
+
+### go test 诊断（必要局部诊断，不等于 CI 通过）
+- `go test ./...` -> exit 0（ok github.com/jmespath/jp）
+- `go test -run 'TestJSONLSubprocess' -v ./...`
+  - TestJSONLSubprocessStreamsFirstRecord -> PASS（stdin 保持开启时 5s 内读到首条 "first"）
+  - TestJSONLSubprocessSkipOverlongContinues -> PASS（退出码 2、stdout "1\n3\n"、stderr 含 line 2）
+
+### 缺陷排查结论
+- 新增子进程回归对现有实现全部通过：首条输出可读、skip 超长行后继续处理下一条、物理行号 line 2、退出码 2 均符合需求，未发现本次需求相关缺陷。
+- 因此本轮未修改业务源码 jp.go，源码快照 bf33f0de… 保持不变，无新增待修复项。
+- 既有进程内直测、bats 用例与旧模式向后兼容断言全部保留，未删除/削弱/跳过任何断言。
+
+### 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- rule_review、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。
+
+## 第五轮本地诊断（--jsonl 表达式入口用法校验与 README，非 CI 验证）
+
+时间：2026-12-05T16:22:50Z（约）
+
+### 编译/静态检查诊断
+- `go build ./...` -> exit 0
+- `go test -c -o /tmp/jp.test .` -> exit 0（仅编译测试二进制，不运行任何测试；产物随后删除）
+
+### 行为 smoke（本地 go build 产物 ./jp，不作为 CI 证据）
+- both entries: printf '{"a":1}\n' | ./jp --jsonl -e <expr> a
+  -> stderr "Cannot provide both a positional expression and -e/--expr-file with --jsonl", exit 1，stdout 空
+- --ast: printf '{"a":1}\n' | ./jp --jsonl --ast a
+  -> stderr "--ast is not valid with --jsonl", exit 1，stdout 空
+- --unquoted: printf '{"a":1}\n' | ./jp --jsonl --unquoted a
+  -> stderr "--unquoted is not valid with --jsonl", exit 1，stdout 空
+- JP_UNQUOTED=true: printf '{"a":1}\n' | JP_UNQUOTED=true ./jp --jsonl a
+  -> stderr "--unquoted is not valid with --jsonl", exit 1
+- --unquoted=false: printf '{"a":"x"}\n' | ./jp --jsonl --unquoted=false a
+  -> stdout '"x"', exit 0（紧凑引号 JSON）
+- positional entry: printf '{"a":1}\n{"a":2}\n' | ./jp --jsonl a -> "1\n2\n", exit 0
+- expr-file entry: printf '{"a":1}\n{"a":2}\n' | ./jp --jsonl -e <expr> -> "1\n2\n", exit 0
+- expr-file syntax error: printf '{"a":1}\n' | ./jp --jsonl -e <bad-expr>
+  -> SyntaxError + highlight，exit 1，stdout 空（读取输入前报错）
+- 旧模式 -e 优先: echo '{"foo":"bar"}' | ./jp -e <expr=foo> foo.bar -> '"bar"', exit 0（-e 优先、不报用法错误）
+- 旧模式 --unquoted=false: echo '{"foo":"bar"}' | ./jp --unquoted=false foo -> '"bar"', exit 0
+- 旧模式 --ast: ./jp --ast foo -> 打印 AST，exit 0
+
+### bats 诊断
+- test/vendor/bats/libexec/bats test/cases/jsonl.bats test/cases/search.bats -> 47/47 通过，1 例既有 skip，exit 0
+
+### 说明
+- 上述仅为本阶段“必要的局部诊断”，不等于全套 CI 通过。
+- rule_review、go test ./...、go test -coverprofile=coverage.out ./... 覆盖率实测报告、compile/deploy/functional_test、AB/CD 由后续 ci_test 阶段执行。

@@ -1,0 +1,132 @@
+--- baseline/color.go
++++ compatibility/color.go
+@@ -251,10 +251,27 @@
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprint(w io.Writer, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprint(w, a...)
++	if c.isNoColorSet() {
++		return fmt.Fprint(w, a...)
++	}
++
++	// Write the ANSI prefix, the formatted operands and the reset sequence,
++	// accumulating the bytes that actually reach w so the returned count
++	// matches what the caller's Writer received.
++	n, err = fmt.Fprint(w, c.format())
++	if err != nil {
++		return n, err
++	}
++
++	body, err := fmt.Fprint(w, a...)
++	n += body
++	if err != nil {
++		return n, err
++	}
++
++	reset, err := fmt.Fprintf(w, "%s[%dm", escape, Reset)
++	n += reset
++	return n, err
+ }
+ 
+ // Print formats using the default formats for its operands and writes to
+@@ -274,10 +291,27 @@
+ // On Windows, users should wrap w with colorable.NewColorable() if w is of
+ // type *os.File.
+ func (c *Color) Fprintf(w io.Writer, format string, a ...interface{}) (n int, err error) {
+-	c.SetWriter(w)
+-	defer c.UnsetWriter(w)
+-
+-	return fmt.Fprintf(w, format, a...)
++	if c.isNoColorSet() {
++		return fmt.Fprintf(w, format, a...)
++	}
++
++	// Write the ANSI prefix, the formatted operands and the reset sequence,
++	// accumulating the bytes that actually reach w so the returned count
++	// matches what the caller's Writer received.
++	n, err = fmt.Fprint(w, c.format())
++	if err != nil {
++		return n, err
++	}
++
++	body, err := fmt.Fprintf(w, format, a...)
++	n += body
++	if err != nil {
++		return n, err
++	}
++
++	reset, err := fmt.Fprintf(w, "%s[%dm", escape, Reset)
++	n += reset
++	return n, err
+ }
+ 
+ // Printf formats according to a format specifier and writes to standard output.
+--- baseline/color_test.go
++++ compatibility/color_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -459,6 +460,55 @@
+ 	}
+ }
+ 
++// errWriter fails on its failOn-th Write call with the configured error,
++// reporting a partial write of one byte for the failing call.
++type errWriter struct {
++	calls   int
++	failOn  int
++	written int
++	err     error
++}
++
++func (w *errWriter) Write(p []byte) (int, error) {
++	w.calls++
++	if w.calls == w.failOn {
++		w.written++
++		return 1, w.err
++	}
++	w.written += len(p)
++	return len(p), nil
++}
++
++func TestColor_FprintFprintf_WriteError(t *testing.T) {
++	c := New(FgRed)
++	c.EnableColor()
++
++	sentinel := errors.New("writer stopped")
++
++	for _, tc := range []struct {
++		name string
++		call func(w io.Writer) (int, error)
++	}{
++		{"Fprint", func(w io.Writer) (int, error) { return c.Fprint(w, "data") }},
++		{"Fprintf", func(w io.Writer) (int, error) { return c.Fprintf(w, "%s", "data") }},
++	} {
++		for phase := 1; phase <= 3; phase++ {
++			w := &errWriter{failOn: phase, err: sentinel}
++			n, err := tc.call(w)
++
++			if err != sentinel {
++				t.Errorf("%s phase %d: err = %v, want %v", tc.name, phase, err, sentinel)
++			}
++			if n != w.written {
++				t.Errorf("%s phase %d: n = %d, want %d bytes actually written", tc.name, phase, n, w.written)
++			}
++			if w.calls != phase {
++				t.Errorf("%s phase %d: writes = %d, want %d (must stop on first error)", tc.name, phase, w.calls, phase)
++			}
++		}
++	}
++}
++
+ func readRaw(t *testing.T, r io.Reader) string {
+ 	t.Helper()
+ 

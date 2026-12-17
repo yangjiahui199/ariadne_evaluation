@@ -1,0 +1,1 @@
+已收到。`Decimal("0.00")` 与多有效位 Decimal 必须保持有限数，不能为统一非有限值处理而先转成 float —— 现有实现正是如此：有限 Decimal 直接走 `str()`/`PyObject_Str` 保精度与尾零，只有 `is_finite()` 为假时才会做 NaN/±Infinity 判定，全程不经过 float 转换。本轮不做代码改动。

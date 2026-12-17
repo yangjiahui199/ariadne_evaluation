@@ -1,0 +1,64 @@
+ CHANGELOG.rst        |  16 +++++
+ jmespath/parser.py   |  33 ++++++++--
+ tests/test_parser.py | 174 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 219 insertions(+), 4 deletions(-)
+=====PARSER DIFF=====
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..7a14935 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -34,6 +34,10 @@ from jmespath import exceptions
+ from jmespath import visitor
+ 
+ 
++# Sentinel used to distinguish a missing cache key from a cached value.
++_MISSING = object()
++
++
+ class Parser(object):
+     BINDING_POWER = {
+         'eof': 0,
+@@ -86,9 +90,16 @@ class Parser(object):
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
++        # Evict the earliest inserted entry before caching the new result so
++        # the cache never exceeds _MAX_SIZE and follows FIFO eviction order.
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                # A concurrent executor changed the cache while we were
++                # evicting.  Parsing still succeeded, but we must not write
++                # our result back into a cache that is being mutated
++                # concurrently, so return it uncached.
++                return parsed_result
+         self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
+         return parsed_result
+ 
+     def _do_parse(self, expression):
+@@ -489,8 +500,22 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):
+-        oldest_key = next(iter(self._CACHE))
+-        del self._CACHE[oldest_key]
++        # Return True when exactly one oldest entry was evicted normally, and
++        # False when a concurrent executor changed the cache during eviction.
++        # The caller skips writing its result back into the cache when a race
++        # is detected.
++        try:
++            oldest_key = next(iter(self._CACHE))
++        except StopIteration:
++            # The cache became empty between the size check and the eviction.
++            return False
++        except RuntimeError:
++            # The cache was mutated while iterating to find the oldest key.
++            return False
++        if self._CACHE.pop(oldest_key, _MISSING) is _MISSING:
++            # The oldest entry was already removed by another executor.
++            return False
++        return True
+ 
+     @classmethod
+     def purge(cls):

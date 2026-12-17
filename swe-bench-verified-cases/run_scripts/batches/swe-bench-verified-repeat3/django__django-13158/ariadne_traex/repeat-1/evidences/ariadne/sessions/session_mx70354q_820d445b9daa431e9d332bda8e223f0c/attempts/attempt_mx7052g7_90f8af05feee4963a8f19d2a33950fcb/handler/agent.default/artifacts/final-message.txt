@@ -1,0 +1,70 @@
+已完成修复并验证。以下是完整报告。
+
+## 根因
+
+- `QuerySet.none()`（`django/db/models/query.py:919`）只是 `clone.query.set_empty()`，即在**外层 Query 的 `where`** 中加入 `NothingNode`。
+- 组合查询（`union()`/`intersection()`/`difference()`）的 SQL 由 `SQLCompiler.as_sql()` → `get_combinator_sql()` 生成（`django/db/models/sql/compiler.py:433`），该路径**完全忽略外层 `where`**，只编译 `combined_queries`。因此 `none()` 添加的 `NothingNode` 从未生效，返回了组合查询的全部结果。
+- 表单路径：`ModelMultipleChoiceField.clean()` 在空提交时返回 `self.queryset.none()`（`django/forms/models.py:1326`），后续 `save_m2m` 迭代该 queryset，于是把所有组合结果都写入了 M2M。
+
+## 源码修复（唯一源码改动）
+
+`django/db/models/sql/compiler.py`：
+
+```diff
+     def get_combinator_sql(self, combinator, all):
++        if self.query.is_empty():
++            # The combined query has been emptied (e.g. by QuerySet.none() or
++            # an empty slice), which isn't represented in the combined queries
++            # themselves.
++            raise EmptyResultSet
+         features = self.connection.features
+         compilers = [
+             query.get_compiler(self.using, self.connection)
+             for query in self.query.combined_queries if not query.is_empty()
+         ]
+```
+
+选择在编译器层修复的原因：这是组合查询 SQL 生成路径的唯一入口，能同时覆盖 `list()/count()/exists()/values()/aggregate()`、作为子查询以及 `[:0]` 等所有执行路径；且不会像“把空状态传播进 `combined_queries`”那样原地修改源 QuerySet（我新增的测试验证了源 queryset 不被污染）。`EmptyResultSet` 在 `execute_sql()` 与 `get_aggregation()` 中已有统一捕获，正常/组合查询的 `.none()` 语义因此一致。非组合查询不会进入该路径，行为不变。
+
+## 回归测试（新增，未改动既有测试文件）
+
+为避免与评测测试补丁冲突，回归测试放在两个**新文件**中：
+
+- `tests/queries/test_qs_combinators_none.py`（7 个测试）：
+  - `union()/intersection()/difference()` 后 `.none()` 为空；
+  - `.none()` 结果仍是 `EmptyQuerySet`，`count()==0`、`exists()==False`、`values_list()` 为空；
+  - `.none()` 不污染源 queryset 和组合 queryset 本身；
+  - `none()` 与 `union()/difference()` 组合时的既有空集语义（identity/annihilator）不变；
+  - `ModelMultipleChoiceField(union_qs, required=False).clean([])` 返回空，与 OR 查询一致。
+- `tests/many_to_many/test_qs_none.py`（2 个测试）：复现报告场景的 `ModelForm` + `Article.publications` M2M：
+  - 表单只显示 `union()` 匹配的 Publication；
+  - 空提交（未选 publications）保存后 `article.publications.all()` 为空，`union()` 与 OR 查询行为一致。
+
+修复前这些测试确实失败（如 `AssertionError: Lists differ: [0, 1, 8, 9] != []`、`count() 4 != 0`），修复后全部通过。
+
+## 测试命令与结果
+
+环境：`test_sqlite`（SQLite 不支持 compound 内 ORDER BY，测试中对 `Publication` 显式 `.order_by()` 清除默认排序以复现问题本身）。
+
+| 命令 | 结果 |
+|---|---|
+| `./.swe-bench/run-tests`（默认 `queries.test_qs_combinators`） | **Ran 31, OK**（skipped=2） |
+| `./.swe-bench/run-tests queries.test_qs_combinators_none many_to_many.test_qs_none` | **Ran 40, OK**（skipped=2） |
+| `./.swe-bench/run-tests queries many_to_many model_forms basic forms_tests aggregation annotations` | **Ran 1462, OK**（skipped=19, expected failures=2） |
+
+其中 `queries` 全量套件包含既有 `test_union_with_empty_qs`、`test_intersection_with_empty_qs`、`test_difference_with_empty_qs`、`test_count_*`、`test_unsupported_operations_on_combined_qs` 等组合语义测试，以及非组合 `.none()` 相关测试，均未改变。新模块也被 `queries` 标签自动发现并通过。
+
+## 工作区状态（未提交、未推送）
+
+```
+$ git status --short
+ M django/db/models/sql/compiler.py
+?? tests/many_to_many/test_qs_none.py
+?? tests/queries/test_qs_combinators_none.py
+
+$ git diff --stat
+ django/db/models/sql/compiler.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+```
+
+全程仅使用本地仓库源码/测试与本地环境，未联网、未安装软件包、未使用容器、未 fetch/pull/push，变更保留在当前工作区。

@@ -1,0 +1,38 @@
+修复完成，改动保留在工作区（未提交、未推送）。
+
+## 根因
+
+`QuerySet.none()` 只调用 `clone.query.set_empty()`，而 `set_empty()` 原本仅在**外层** Query 的 `where` 中加入 `NothingNode`。但对组合查询，SQL 编译走 `SQLCompiler.get_combinator_sql()`（`django/db/models/sql/compiler.py:433`），它只编译 `combined_queries` 中的子查询，完全忽略外层 `where`——因此 `none()` 标记被丢弃，返回了全部结果。这也解释了 `ModelMultipleChoiceField.clean()`（`django/forms/models.py:1326`）在空提交时返回 `self.queryset.none()` 却把全部对象加入 M2M 的现象。
+
+## 源码修复
+
+`django/db/models/sql/query.py:1778`：
+
+```python
+def set_empty(self):
+    self.where.add(NothingNode(), AND)
+    # Combined queries are executed on their own, so their emptiness must
+    # be set as well. Clone them first to avoid altering the queries used
+    # to build this one.
+    self.combined_queries = tuple(query.clone() for query in self.combined_queries)
+    for query in self.combined_queries:
+        query.set_empty()
+```
+
+所有组合子查询都被置空后，`get_combinator_sql()` 因 `parts` 为空抛出 `EmptyResultSet`，`list()`/`count()`/`exists()` 均得到空结果。先 `clone()` 是为了不污染构建组合查询时使用的原始 queryset（`_combinator_query` 会共享子查询对象引用）。
+
+## 回归测试
+
+- `tests/queries/test_qs_combinators.py`：
+  - `test_none_with_combined_queries`：union / intersection / difference 上 `none()` 后 `list()==[]`、`count()==0`、`exists() is False`。
+  - `test_none_doesnt_modify_combined_querysets`：`none()` 不改变原始及组合 queryset。
+- `tests/many_to_many/tests.py`：`ManyToManyFormTests` 复现题述场景——`Publication.objects.filter(id__lt=2).union(Publication.objects.filter(id__gt=5))` 作为 `ModelMultipleChoiceField` 的 queryset，空提交后 `article.publications.all()` 为空（修复前该测试失败）。
+
+## 验证结果（本地、离线）
+
+- `.swe-bench/run-tests`（`queries.test_qs_combinators`）：33 tests，OK（2 skipped）。
+- `many_to_many`：31 OK；`model_forms`：174 OK；`forms_tests`：680 OK。
+- 相关 ORM 套件 `queries`、`aggregation`、`annotations`、`filtered_relation`、`ordering`、`lookup`、`defer` 全部通过（共 656 tests，无失败）。
+- 额外临时验证（已删除临时文件）：嵌套组合查询（union 再 difference）、`values()` 组合、组合查询 `[:0]` 切片的 `none()` 语义与原始 queryset 不变性均正确。
+
+`git status` 仅显示 3 个修改文件：源码修复 1 个 + 回归测试 2 个。

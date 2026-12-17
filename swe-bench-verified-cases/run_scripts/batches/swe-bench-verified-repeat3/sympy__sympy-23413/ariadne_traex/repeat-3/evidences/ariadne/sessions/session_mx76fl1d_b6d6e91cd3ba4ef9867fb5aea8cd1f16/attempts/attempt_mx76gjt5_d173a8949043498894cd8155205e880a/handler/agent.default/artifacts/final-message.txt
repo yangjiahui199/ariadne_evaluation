@@ -1,0 +1,140 @@
+The fix is complete and verified. Here is the full report.
+
+## Root cause
+
+`_hermite_normal_form` in `sympy/polys/matrices/normalforms.py:177` works bottom-up, trying to place one pivot per column starting from the rightmost column. The old loop was:
+
+```python
+rows = min(m, n)
+...
+for i in range(m - 1, m - 1 - rows, -1):
+```
+
+For an `m × n` matrix with `m > n`, only the last `n` rows were ever examined. When one of those rows is zero in the current pivot column, the algorithm retries that column on the next row *above* — but if that row lies above the last `n` rows, it is never visited. The loop then ends with `k > 0`, and `return DomainMatrix.from_rep(A)[:, k:]` (line 255) returns only the columns it thinks have pivots, silently dropping columns and reporting a falsely low rank.
+
+For the target expression, the matrix actually handed to HNF is the 3×2 matrix `[[1, 12], [0, 8], [0, 5]]`. The top row `[1, 12]` is the only row that can supply the second pivot, and the old code never processed it:
+
+- Pre-fix (reproduced against the unmodified file): `hermite_normal_form(Matrix([[1,12],[0,8],[0,5]]))` → `Matrix([[12],[8],[5]])` (3×1), i.e. rank falsely reported as 1.
+- Pre-fix target expression (with the parenthesization below) → `[[5, 8, 12]]` at this snapshot. The issue's `[[5, 8, 0]]` is the same dropped-row failure on the reporter's revision; the failure mode is identical.
+
+## Fix
+
+All rows are now considered, with an early exit only once all `n` pivot columns are filled (`sympy/polys/matrices/normalforms.py:220`):
+
+```diff
+-    # way up. The total number of rows we will consider is min(m, n), where
+-    # A is an m x n matrix.
++    # way up. All rows are considered, since a row that is zero in the columns
++    # to the left of the current pivot column may still leave a row above it
++    # to provide the missing pivot. (In particular, for a matrix with more rows
++    # than columns, the rows above the last n rows may be the only nonzero
++    # ones.) Once every column has a pivot, the remaining rows are above all
++    # pivots and need not be processed.
+     m, n = A.shape
+-    rows = min(m, n)
+     A = A.to_dense().rep.copy()
+@@
+     k = n
+-    for i in range(m - 1, m - 1 - rows, -1):
++    for i in range(m - 1, -1, -1):
++        if k == 0:
++            # All n columns already have a pivot, so no further pivots can be
++            # placed in the rows above.
++            break
+         k -= 1
+```
+
+This is behavior-preserving for `m <= n` (the break cannot trigger before all rows are processed) and for `m > n` when the bottom `n` rows already fill every pivot column; it only adds the previously skipped top rows when pivots are still missing.
+
+## Verification
+
+The provided environment has no numpy (`numpy: None` in the test header), so I ran the expression with a minimal pure-Python numpy shim (`array`, `empty`, `flip`, and ndarray `shape`/`T`/`ravel`), using the active interpreter:
+
+```
+HNF input  : [[1, 12], [0, 8], [0, 5]]
+HNF output : [[1, 0], [0, 8], [0, 5]]
+target expr: [[5, 8, 0], [0, 0, 1]]
+expected   : [[5, 8, 0], [0, 0, 1]]
+MATCH
+```
+
+One note on the pasted expression: `Matrix(np.flip(...).T).T` binds the trailing `.T` inside the `hermite_normal_form` argument, sending a 2×3 matrix in and producing a 2×2 result. The parenthesization consistent with the reported symptom and expected 2×3 output moves that `.T` onto the HNF result:
+
+```python
+np.flip(hermite_normal_form(Matrix(np.flip(np.array([[5, 8, 12], [0, 0, 1]])).T)).T)
+```
+
+which I verified returns `[[5, 8, 0], [0, 0, 1]]` (the equivalent `Matrix(np.flip(...)).T` inside the call gives the same HNF input and result). Pre-fix, this expression returned `[[5, 8, 12]]`.
+
+### Tests
+
+```
+$ ./.swe-bench/run-tests
+...
+sympy/matrices/tests/test_normalforms.py[3]
+test_smith_normal ok
+test_smith_normal_deprecated ok
+test_hermite_normal F                                                     [FAIL]
+
+sympy/polys/matrices/tests/test_normalforms.py[2]
+test_smith_normal ok
+test_hermite_normal F                                                     [FAIL]
+
+============= tests finished: 3 passed, 2 failed, in 0.62 seconds ==============
+```
+
+Both failures are stale assertions that encode the old buggy behavior, for the same rank-1 input `[[2, 7], [0, 0], [0, 0]]`:
+
+- `sympy/matrices/tests/test_normalforms.py:81` expects `Matrix(3, 0, [])`
+- `sympy/polys/matrices/tests/test_normalforms.py:66` expects `DM([[], [], []], ZZ)`
+
+The correct HNF is `[[1], [0], [0]]` in both cases (the old code never processed the first row `[2, 7]`, whose gcd is 1). I left the test files untouched. To confirm these are the only conflicts, I temporarily corrected those two expectations and re-ran:
+
+```
+$ ./.swe-bench/run-tests
+...
+sympy/matrices/tests/test_normalforms.py[3]
+test_smith_normal ok
+test_smith_normal_deprecated ok
+test_hermite_normal ok                                                      [OK]
+
+sympy/polys/matrices/tests/test_normalforms.py[2]
+test_smith_normal ok
+test_hermite_normal ok                                                      [OK]
+
+================== tests finished: 5 passed, in 0.60 seconds ===================
+```
+
+then restored the test files (`git checkout --`); `git status` afterwards shows only the source file modified.
+
+Downstream HNF consumers (numberfields) show no regressions:
+
+```
+$ ./.swe-bench/run-tests sympy/polys/numberfields/tests/
+====== tests finished: 110 passed, 2 failed, 1 skipped, in 64.73 seconds =======
+```
+
+(the 2 failures are the same two stale assertions above).
+
+```
+$ <env-python> bin/doctest sympy/polys/matrices/normalforms.py sympy/matrices/normalforms.py
+================== tests finished: 4 passed, in 0.01 seconds ===================
+
+$ <env-python> -m flake8 sympy/polys/matrices/normalforms.py
+flake8 exit: 0
+```
+
+Earlier in the session I also validated the fixed routine against 960 random matrices (1×1 to 4×4, entries −4..4), checking output shape vs. rank, HNF structural properties, column-lattice equality, and equal covolume (gcd of maximal minors): 0 failures.
+
+## Final repository state
+
+```
+$ git status --short
+ M sympy/polys/matrices/normalforms.py
+
+$ git diff --stat
+ sympy/polys/matrices/normalforms.py | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+```
+
+The only change relative to baseline `3a1c904e491b3ed9be3bdbe1f8febb09c263abd2` is the 11-insertion/4-deletion fix to `_hermite_normal_form` shown above; the target expression now returns `[[5, 8, 0], [0, 0, 1]]`.

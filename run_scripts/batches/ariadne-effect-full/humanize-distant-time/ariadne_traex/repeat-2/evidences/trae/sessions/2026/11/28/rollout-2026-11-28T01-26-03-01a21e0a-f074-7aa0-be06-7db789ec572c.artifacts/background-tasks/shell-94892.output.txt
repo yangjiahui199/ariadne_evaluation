@@ -1,0 +1,87 @@
+=== .dev_sim dir ===
+ls: cannot access '.dev_sim': No such file or directory
+no .dev_sim
+=== .dev_sim/config.json ===
+cat: .dev_sim/config.json: No such file or directory
+no config.json
+=== store.js (how config resolved) ===
+import { mkdir, readFile, writeFile, readdir, rename, rm, link, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { capability, validateParams } from './capabilities.js';
+import { makeTask, projectTask, projectMetrics, projectLogs, taskId, validateRequestId, STATUSES } from './engine.js';
+import { SimError, invalid, isObject } from './errors.js';
+import { validDate, validateTaskRecord, validateTimeline } from './records.js';
+
+function validateId(kind, id) {
+  capability(kind);
+  if (typeof id !== 'string' || !new RegExp(`^${kind}_[a-f0-9]{32}$`).test(id)) {
+    invalid(`Invalid ${kind} task id: expected ${kind}_ followed by 32 hexadecimal characters`);
+  }
+}
+
+async function readJson(file, { optional = false } = {}) {
+  let content;
+  try { content = await readFile(file, 'utf8'); } catch (error) {
+    if (optional && error.code === 'ENOENT') return undefined;
+    if (error.code === 'ENOENT') throw new SimError('NOT_FOUND', `Task data does not exist: ${file}`);
+    throw error;
+  }
+  try { return JSON.parse(content); } catch {
+    throw new SimError('DATA_ERROR', `Invalid JSON in task data: ${file}`);
+  }
+}
+
+const json = value => `${JSON.stringify(value, null, 2)}\n`;
+
+// Publish a complete file exactly once. A hard link is atomic and cannot replace
+// an existing cancellation/config, even when several CLI processes race.
+export async function publishJsonOnce(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temporary, json(value), { flag: 'wx', mode: 0o600 });
+  try {
+    await link(temporary, file);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+export class TaskStore {
+  constructor(context, { clock = Date.now } = {}) {
+    this.context = context;
+    this.clock = clock;
+  }
+
+  directory(kind, id) {
+    validateId(kind, id);
+    return path.join(this.context.data_dir, 'tasks', kind, id);
+  }
+
+  async read(kind, id) {
+    const dir = this.directory(kind, id);
+    const task = await readJson(path.join(dir, 'task.json'));
+    validateTaskRecord(task, kind, id, path.join(dir, 'task.json'));
+    const savedCancellation = await readJson(path.join(dir, 'cancellation.json'), { optional: true });
+    if (savedCancellation !== undefined && (!isObject(savedCancellation) || !validDate(savedCancellation.canceled_at) ||
+        typeof savedCancellation.reason !== 'string' || !savedCancellation.reason.trim() ||
+        Date.parse(savedCancellation.canceled_at) < Date.parse(task.created_at) ||
+        Date.parse(savedCancellation.canceled_at) >= Date.parse(task.simulation.finishes_at))) {
+      throw new SimError('DATA_ERROR', `Invalid cancellation record: ${dir}/cancellation.json`);
+    }
+    return { task, cancellation: savedCancellation ?? null, dir };
+  }
+
+  async create(kind, parameters, requestId) {
+    const params = validateParams(kind, parameters);
+    validateRequestId(requestId);
+    const id = taskId(kind, requestId);
+    const dir = this.directory(kind, id);
+    const existing = async () => {
+      const record = await this.read(kind, id);
+      if (record.task.request_id !== requestId || JSON.stringify(record.task.parameters) !== JSON.stringify(params)) {
+        throw new SimError('CONFLICT', `Request id '${requestId}' was already used with different parameters`);
+      }

@@ -1,0 +1,338 @@
+diff --git a/README.md b/README.md
+index f87b873..887375a 100644
+--- a/README.md
++++ b/README.md
+@@ -351,6 +351,29 @@ result.ForEach(func(key, value gjson.Result) bool {
+ })
+ ```
+ 
++Go 1.23 and later also provide range-over-func iterators with the same
++semantics as `ForEach`. `All` yields key/value pairs, while `Keys` and
++`Values` project only the key or only the value:
++
++```go
++for key, value := range result.All() {
++	println(key.String(), value.String())
++}
++for key := range result.Keys() {
++	println(key.String())
++}
++for value := range result.Values() {
++	println(value.String())
++}
++```
++
++Objects iterate in their original JSON order with string keys, arrays use
++numeric indexes (0, 1, 2, ...) as keys, and non-JSON scalar values iterate
++exactly once with an empty key. Missing values and empty objects/arrays
++produce no elements. `Keys` and `Values` do not reorder or deduplicate and
++do not modify the original `Result`. Breaking out of the loop, or the
++underlying `yield` returning `false`, stops iteration immediately.
++
+ ## Simple Parse and Get
+ 
+ There's a `Parse(json)` function that will do a simple parse, and `result.Get(path)` that will search a result.
+diff --git a/gjson.go b/gjson.go
+index a27840f..f1d12d3 100644
+--- a/gjson.go
++++ b/gjson.go
+@@ -8,6 +8,7 @@
+ package gjson
+ 
+ import (
++	"iter"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -307,6 +308,43 @@ func (t Result) ForEach(iterator func(key, value Result) bool) {
+ 	}
+ }
+ 
++// All returns an iterator over the key/value pairs of the result.
++// It has the same semantics as ForEach: objects iterate in their original
++// order with string keys, arrays use numeric indexes (0, 1, 2, ...) as keys,
++// non-existent values iterate nothing, empty objects/arrays iterate nothing,
++// and any other scalar value iterates exactly once with an empty key. The
++// returned iterator can be used directly with a Go 1.23 range clause and
++// stops as soon as the range body breaks or the yield function returns false.
++func (t Result) All() iter.Seq2[Result, Result] {
++	return func(yield func(Result, Result) bool) {
++		t.ForEach(func(key, value Result) bool {
++			return yield(key, value)
++		})
++	}
++}
++
++// Keys returns an iterator over only the keys of the result. It has the same
++// ordering and stop semantics as All, without reordering or deduplicating,
++// and it does not modify the original Result.
++func (t Result) Keys() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		t.ForEach(func(key, _ Result) bool {
++			return yield(key)
++		})
++	}
++}
++
++// Values returns an iterator over only the values of the result. It has the
++// same ordering and stop semantics as All, without reordering or
++// deduplicating, and it does not modify the original Result.
++func (t Result) Values() iter.Seq[Result] {
++	return func(yield func(Result) bool) {
++		t.ForEach(func(_, value Result) bool {
++			return yield(value)
++		})
++	}
++}
++
+ // Map returns back a map of values. The result should be a JSON object.
+ // If the result is not a JSON object, the return value will be an empty map.
+ func (t Result) Map() map[string]Result {
+diff --git a/go.mod b/go.mod
+index 6f64083..5f34997 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,6 +1,6 @@
+ module github.com/tidwall/gjson
+ 
+-go 1.12
++go 1.23
+ 
+ require (
+ 	github.com/tidwall/match v1.1.1
+diff --git a/gjson_iter_test.go b/gjson_iter_test.go
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/gjson_iter_test.go
++++ b/gjson_iter_test.go
+@@ -0,0 +1,229 @@
++package gjson
++
++import (
++	"testing"
++)
++
++func resultsEqual(a, b Result) bool {
++	return a.Type == b.Type && a.Raw == b.Raw && a.Str == b.Str &&
++		a.Num == b.Num && a.Index == b.Index
++}
++
++func TestResultAllObjectOrder(t *testing.T) {
++	json := `{"z":1,"a":2,"m":3}`
++	r := Parse(json)
++	var keys, vals []string
++	for k, v := range r.All() {
++		keys = append(keys, k.String())
++		vals = append(vals, v.Raw)
++	}
++	if len(keys) != 3 || keys[0] != "z" || keys[1] != "a" || keys[2] != "m" {
++		t.Fatalf("unexpected keys %v", keys)
++	}
++	if len(vals) != 3 || vals[0] != "1" || vals[1] != "2" || vals[2] != "3" {
++		t.Fatalf("unexpected values %v", vals)
++	}
++}
++
++func TestResultAllArrayIndexes(t *testing.T) {
++	r := Parse(`["x","y","z"]`)
++	var keys, vals []string
++	for k, v := range r.All() {
++		if k.Type != Number {
++			t.Fatalf("expected numeric key, got %v", k.Type)
++		}
++		keys = append(keys, k.String())
++		vals = append(vals, v.String())
++	}
++	if len(keys) != 3 || keys[0] != "0" || keys[1] != "1" || keys[2] != "2" {
++		t.Fatalf("unexpected keys %v", keys)
++	}
++	if len(vals) != 3 || vals[0] != "x" || vals[1] != "y" || vals[2] != "z" {
++		t.Fatalf("unexpected values %v", vals)
++	}
++}
++
++func TestResultAllScalar(t *testing.T) {
++	r := Result{Type: String, Str: "hello", Raw: `"hello"`}
++	var count int
++	for k, v := range r.All() {
++		if k.Exists() {
++			t.Fatalf("expected empty key for scalar, got %v", k)
++		}
++		if !resultsEqual(v, r) {
++			t.Fatalf("expected value %v, got %v", r, v)
++		}
++		count++
++	}
++	if count != 1 {
++		t.Fatalf("expected 1 iteration for scalar, got %d", count)
++	}
++}
++
++func TestResultAllMissingEmpty(t *testing.T) {
++	emptyJSONs := []string{`{}`, `[]`}
++	for _, json := range emptyJSONs {
++		r := Parse(json)
++		for range r.All() {
++			t.Fatalf("expected no iterations for %q", json)
++		}
++	}
++	for range (Result{}).All() {
++		t.Fatalf("expected no iterations for non-existent result")
++	}
++}
++
++func TestResultAllNullParity(t *testing.T) {
++	// A JSON null is not a missing value: ForEach yields it once, so the
++	// iterators must match that behavior.
++	r := Parse(`null`)
++	var allCount, keysCount, valsCount int
++	for k, v := range r.All() {
++		if k.Exists() {
++			t.Fatalf("expected empty key for null, got %v", k)
++		}
++		if !resultsEqual(v, r) {
++			t.Fatalf("expected value %v, got %v", r, v)
++		}
++		allCount++
++	}
++	for range r.Keys() {
++		keysCount++
++	}
++	for range r.Values() {
++		valsCount++
++	}
++	if allCount != 1 || keysCount != 1 || valsCount != 1 {
++		t.Fatalf("expected 1 iteration for null, got all=%d keys=%d vals=%d",
++			allCount, keysCount, valsCount)
++	}
++}
++
++func TestResultKeysValues(t *testing.T) {
++	// Duplicate keys ensure no deduplication; original order must be kept.
++	json := `{"b":1,"a":2,"b":3}`
++	r := Parse(json)
++	var keys, vals []string
++	for k := range r.Keys() {
++		keys = append(keys, k.String())
++	}
++	for v := range r.Values() {
++		vals = append(vals, v.Raw)
++	}
++	if len(keys) != 3 || keys[0] != "b" || keys[1] != "a" || keys[2] != "b" {
++		t.Fatalf("unexpected keys %v", keys)
++	}
++	if len(vals) != 3 || vals[0] != "1" || vals[1] != "2" || vals[2] != "3" {
++		t.Fatalf("unexpected values %v", vals)
++	}
++
++	// Array projection uses numeric indexes for keys.
++	arr := Parse(`["x","y"]`)
++	var arrKeys, arrVals []string
++	for k := range arr.Keys() {
++		arrKeys = append(arrKeys, k.String())
++	}
++	for v := range arr.Values() {
++		arrVals = append(arrVals, v.String())
++	}
++	if len(arrKeys) != 2 || arrKeys[0] != "0" || arrKeys[1] != "1" {
++		t.Fatalf("unexpected array keys %v", arrKeys)
++	}
++	if len(arrVals) != 2 || arrVals[0] != "x" || arrVals[1] != "y" {
++		t.Fatalf("unexpected array values %v", arrVals)
++	}
++}
++
++func TestResultAllEarlyStop(t *testing.T) {
++	r := Parse(`[1,2,3,4,5]`)
++	var count int
++	for _, _ = range r.All() {
++		count++
++		break
++	}
++	if count != 1 {
++		t.Fatalf("expected 1 iteration after break, got %d", count)
++	}
++
++	count = 0
++	r.All()(func(_, _ Result) bool {
++		count++
++		return false
++	})
++	if count != 1 {
++		t.Fatalf("expected 1 iteration after yield false, got %d", count)
++	}
++
++	count = 0
++	r.Keys()(func(Result) bool {
++		count++
++		return false
++	})
++	if count != 1 {
++		t.Fatalf("expected 1 key iteration after yield false, got %d", count)
++	}
++
++	count = 0
++	r.Values()(func(Result) bool {
++		count++
++		return false
++	})
++	if count != 1 {
++		t.Fatalf("expected 1 value iteration after yield false, got %d", count)
++	}
++}
++
++func TestResultIteratorsMatchForEach(t *testing.T) {
++	json := `{"a":1,"b":[2,3],"c":{"d":4}}`
++	r := Parse(json)
++
++	var feKeys, feVals []string
++	r.ForEach(func(k, v Result) bool {
++		feKeys = append(feKeys, k.String())
++		feVals = append(feVals, v.Raw)
++		return true
++	})
++
++	var allKeys, allVals []string
++	for k, v := range r.All() {
++		allKeys = append(allKeys, k.String())
++		allVals = append(allVals, v.Raw)
++	}
++	if len(feKeys) != len(allKeys) || len(feVals) != len(allVals) {
++		t.Fatalf("All and ForEach produced different lengths")
++	}
++	for i := range feKeys {
++		if feKeys[i] != allKeys[i] || feVals[i] != allVals[i] {
++			t.Fatalf("All and ForEach diverged at %d", i)
++		}
++	}
++
++	var projKeys, projVals []string
++	for k := range r.Keys() {
++		projKeys = append(projKeys, k.String())
++	}
++	for v := range r.Values() {
++		projVals = append(projVals, v.Raw)
++	}
++	for i := range feKeys {
++		if projKeys[i] != allKeys[i] || projVals[i] != allVals[i] {
++			t.Fatalf("Keys/Values diverged from All at %d", i)
++		}
++	}
++}
++
++func TestResultIteratorsDoNotMutate(t *testing.T) {
++	json := `{"z":1,"a":2}`
++	r := Parse(json)
++	before := r
++	for range r.All() {
++	}
++	for range r.Keys() {
++	}
++	for range r.Values() {
++	}
++	if r.Type != before.Type || r.Raw != before.Raw || r.Str != before.Str ||
++		r.Num != before.Num || r.Index != before.Index {
++		t.Fatalf("original result mutated: before=%v after=%v", before, r)
++	}
++}

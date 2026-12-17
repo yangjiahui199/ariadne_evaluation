@@ -1,0 +1,169 @@
+ CHANGES                  |   5 ++
+ pygments/lexers/jvm.py   |   1 +
+ tests/test_regexlexer.py | 120 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 125 insertions(+), 1 deletion(-)
+=====DIFF=====
+diff --git a/CHANGES b/CHANGES
+index e179a49..f7eb664 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -37,6 +37,11 @@ Version 2.21.0
+     rather than the start of a heredoc (#760)
+   * Kotlin: Don't let a nullable type marker (``?``) consume the following
+     character, so ``Foo?,`` and ``a?:b`` tokenize correctly (#2964)
++  * Kotlin: When an anonymous ``companion object`` has no name, mark its
++    opening brace ``{`` as punctuation and exit (pop) the state waiting for
++    a class name, so the following tokens are no longer treated as a class
++    name and a later declaration such as ``class After { }`` in the same
++    file keeps its class name
+   * YAML: Add ``yml`` alias (#3169)
+   * Swift: Keep ``func`` a keyword in ``class func`` type methods (#1125)
+   * Mathematica: Recognize ``\[Name]`` named-character escapes such as
+diff --git a/pygments/lexers/jvm.py b/pygments/lexers/jvm.py
+index 4f0b089..cd7bdbb 100644
+--- a/pygments/lexers/jvm.py
++++ b/pygments/lexers/jvm.py
+@@ -1183,6 +1183,7 @@ class KotlinLexer(RegexLexer):
+             (r'' + kt_id + r'(\?(?![.:]))?', Name)
+         ],
+         'class': [
++            (r'\{', Punctuation, '#pop'),
+             (kt_id, Name.Class, '#pop')
+         ],
+         'variable': [
+diff --git a/tests/test_regexlexer.py b/tests/test_regexlexer.py
+index 82665cd..395ea56 100644
+--- a/tests/test_regexlexer.py
++++ b/tests/test_regexlexer.py
+@@ -8,8 +8,11 @@
+ 
+ import pytest
+ 
+-from pygments.token import Text, Whitespace
++from pygments.token import (
++    Text, Whitespace, Keyword, Name, Punctuation, Error,
++)
+ from pygments.lexer import RegexLexer, default
++from pygments.lexers.jvm import KotlinLexer
+ 
+ 
+ @pytest.fixture(scope='module')
+@@ -63,3 +66,118 @@ def test_pop_empty_regular(lexer):
+ def test_pop_empty_tuple(lexer):
+     toks = list(lexer.get_tokens_unprocessed('@e'))
+     assert toks == [(0, Text.Root, '@'), (1, Text.Root, 'e')]
++
++
++def test_kotlin_anonymous_companion_object():
++    lexer = KotlinLexer()
++    source = 'class A { companion object { fun runFactory() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    braces = [(tok, val) for _, tok, val in toks if val == '{']
++    # the first `{` (the anonymous companion body opener) is punctuation,
++    # and it makes the lexer leave the class-name state.
++    assert braces[0][0] is Punctuation
++    assert not any(tok is Name.Class and val == 'fun' for _, tok, val in toks)
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'runFactory') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_object():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Factory { fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Factory']
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_nested_class():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Foo { class Inner { } fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # Named companion and nested class names stay Name.Class; the legal
++    # nested/closing braces stay Punctuation and no source text is lost.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Foo', 'Inner']
++    assert all(tok is Keyword.Declaration for _, tok, val in toks if val == 'class')
++    assert all(tok is Punctuation for _, tok, val in toks if val in '{}')
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_does_not_consume_following_class():
++    lexer = KotlinLexer()
++    source = 'class Before { companion object { fun makeIt() {} } }\nclass After { }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Before', 'After']
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_multiline_then_class():
++    lexer = KotlinLexer()
++    source = 'class A {\n    companion object {\n        fun runFactory() {}\n    }\n}\n\nclass After { }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # Once the anonymous companion and its enclosing class close, the next
++    # class name must still be Name.Class and no source text may be lost.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['A', 'After']
++    assert (Keyword.Declaration, 'class') in [(tok, val) for _, tok, val in toks]
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'runFactory') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_object_expression_unchanged():
++    lexer = KotlinLexer()
++    source = 'val r = object : Runnable { override fun run() {} }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert (Name.Class, 'Runnable') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_companion_object_no_name():
++    lexer = KotlinLexer()
++    source = 'companion object { fun make() {} }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    braces = [(tok, val) for _, tok, val in toks if val == '{']
++    # A nameless companion object has no class name: the opening brace is
++    # punctuation and leaves the class-name state, and neither `fun` nor the
++    # function name may be highlighted as Name.Class.
++    assert braces[0][0] is Punctuation
++    assert not any(tok is Name.Class and val == 'fun' for _, tok, val in toks)
++    assert not any(tok is Name.Class and val == 'make' for _, tok, val in toks)
++    assert (Keyword.Declaration, 'fun') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'make') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_named_companion_object_named():
++    lexer = KotlinLexer()
++    source = 'class Outer { companion object Named { fun make() {} } }'
++    toks = list(lexer.get_tokens_unprocessed(source))
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Outer', 'Named']
++    assert all(tok is Punctuation for _, tok, val in toks if val in '{}')
++    assert all(tok is Keyword.Declaration for _, tok, val in toks
++               if val in ('class', 'companion', 'object', 'fun'))
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source
++
++
++def test_kotlin_anonymous_named_companions_then_following_class():
++    lexer = KotlinLexer()
++    source = ('companion object { fun make() {} }\n\n'
++              'companion object Named { fun build() {} }\n\n'
++              'class After { }')
++    toks = list(lexer.get_tokens_unprocessed(source))
++    # After the anonymous and named companions, a following class declaration
++    # in the same source file must keep its class name and lose no text.
++    assert [val for _, tok, val in toks if tok is Name.Class] == ['Named', 'After']
++    assert (Name.Function, 'make') in [(tok, val) for _, tok, val in toks]
++    assert (Name.Function, 'build') in [(tok, val) for _, tok, val in toks]
++    assert not any(tok is Name.Class and val in ('make', 'build')
++                   for _, tok, val in toks)
++    assert not any(tok is Error for _, tok, _ in toks)
++    assert ''.join(val for _, _, val in toks) == source

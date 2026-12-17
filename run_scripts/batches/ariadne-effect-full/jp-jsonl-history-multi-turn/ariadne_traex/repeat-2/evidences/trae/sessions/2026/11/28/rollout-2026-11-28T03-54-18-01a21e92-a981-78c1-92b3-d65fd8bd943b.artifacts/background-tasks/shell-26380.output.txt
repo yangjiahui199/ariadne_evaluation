@@ -1,0 +1,141 @@
+		}
+		expression = c.Args()[0]
+	}
+	if c.Bool("ast") {
+		parser := jmespath.NewParser()
+		parsed, err := parser.Parse(expression)
+		if err != nil {
+			return reportSyntaxError(err)
+		}
+		fmt.Println("")
+		fmt.Printf("%s\n", parsed)
+		return 0
+	}
+	if c.Bool("jsonl") {
+		onError := c.String("on-error")
+		if onError != "stop" && onError != "skip" {
+			return errMsg("Invalid --on-error value: %q (must be \"stop\" or \"skip\")", onError)
+		}
+		maxRecordBytes, err := strconv.Atoi(c.String("max-record-bytes"))
+		if err != nil || maxRecordBytes < 1 || maxRecordBytes > maxRecordBytesLimit {
+			return errMsg("Invalid --max-record-bytes value: %q (must be an integer between 1 and %d)", c.String("max-record-bytes"), maxRecordBytesLimit)
+		}
+		return runJSONL(c, expression, onError, maxRecordBytes)
+	}
+	if c.IsSet("on-error") {
+		return errMsg("--on-error is only valid with --jsonl")
+	}
+	if c.IsSet("max-record-bytes") {
+		return errMsg("--max-record-bytes is only valid with --jsonl")
+	}
+	return runSingle(c, expression)
+}
+
+// runJSONL applies the JMESPath expression to each JSON record in a
+// newline-delimited stream.  The expression is compiled exactly once and each
+// record is evaluated and written as soon as it is read.
+func runJSONL(c *cli.Context, expression string, onError string, maxRecordBytes int) int {
+	compiled, err := jmespath.Compile(expression)
+	if err != nil {
+		return reportSyntaxError(err)
+	}
+
+	var reader io.Reader
+	var f *os.File
+	if c.String("filename") != "" {
+		f, err = os.Open(c.String("filename"))
+		if err != nil {
+			return errMsg("Error opening input file: %s", err)
+		}
+		defer f.Close()
+		reader = f
+	} else {
+		reader = os.Stdin
+	}
+
+	return runJSONLStream(reader, compiled, os.Stdout, onError, maxRecordBytes)
+}
+
+// decodeRecord parses a single JSON value from line and detects the two ways a
+// line can fail after a valid first value: a second JSON value on the same
+// line, or trailing non-JSON garbage.  The returned kind is empty on success
+// and one of "bad-json", "multiple-values" or "trailing-garbage" on failure.
+func decodeRecord(line []byte) (input interface{}, kind string, err error) {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	if derr := dec.Decode(&input); derr != nil {
+		return nil, "bad-json", derr
+	}
+	var extra interface{}
+	if derr := dec.Decode(&extra); derr != io.EOF {
+		if derr == nil {
+			return nil, "multiple-values", errors.New("expected a single JSON value per line")
+		}
+		return nil, "trailing-garbage", derr
+	}
+	return input, "", nil
+}
+
+// readRecord reads one logical line from br and returns its content with the
+// line terminator (LF or CRLF) removed.  At most maxBytes+1 bytes of a record
+// are retained, so an oversized record is never accumulated in full: the excess
+// is consumed and discarded in bounded chunks.  The overlong return reports
+// whether the record content (excluding the terminator) exceeds maxBytes.  done
+// is true when the stream is exhausted with no further data.  Any read error
+// other than EOF or ErrBufferFull is returned in err.
+func readRecord(br *bufio.Reader, maxBytes int) (content []byte, overlong, done bool, err error) {
+	total := 0
+	discarded := false
+	for {
+		chunk, rerr := br.ReadSlice('\n')
+		if len(chunk) > 0 {
+			hasNL := chunk[len(chunk)-1] == '\n'
+			data := chunk
+			if hasNL {
+				data = chunk[:len(chunk)-1]
+			}
+			if !discarded {
+				remaining := maxBytes + 1 - len(content)
+				if len(data) > remaining {
+					content = append(content, data[:remaining]...)
+					discarded = true
+				} else {
+					content = append(content, data...)
+				}
+			}
+			total += len(data)
+			if hasNL {
+				// Strip the CR of a CRLF terminator.
+				if len(content) > 0 && content[len(content)-1] == '\r' {
+					content = content[:len(content)-1]
+				}
+				return content, discarded || len(content) > maxBytes, false, nil
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		if rerr == io.EOF {
+			if len(chunk) == 0 && total == 0 {
+				return nil, false, true, nil
+			}
+			return content, discarded || len(content) > maxBytes, false, nil
+		}
+		if rerr != nil {
+			return content, discarded || len(content) > maxBytes, false, rerr
+		}
+	}
+}
+
+// runJSONLStream reads newline-delimited JSON records from reader, evaluates
+// compiled against each record, and writes a compact JSON result per input
+// line to out.  Blank lines are skipped for output but still count toward the
+// physical line number reported on errors.  LF, CRLF and a final line without
+// a trailing newline are all handled.  Empty input produces no output and
+// returns exitOK.
+//
+// onError controls what happens when a record fails (bad JSON, multiple JSON
+// values, trailing garbage, evaluation error, or an overlong record): "stop"
+// keeps any output already produced, stops at the first failing record and
+// returns exitRecordErr; "skip" skips the failing record and keeps going but
+// still returns exitRecordErr once the whole stream is consumed if any record
+// failed.  Stream read/write errors always stop immediately and return

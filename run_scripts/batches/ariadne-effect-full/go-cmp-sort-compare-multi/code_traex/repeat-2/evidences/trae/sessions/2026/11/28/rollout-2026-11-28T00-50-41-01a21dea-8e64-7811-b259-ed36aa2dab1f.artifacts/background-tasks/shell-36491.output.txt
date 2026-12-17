@@ -1,0 +1,536 @@
+ cmp/cmpopts/sort.go           | 106 ++++++++++++++++++-----
+ cmp/cmpopts/util_test.go      | 190 +++++++++++++++++++++++++++++++++++-------
+ cmp/internal/function/func.go |  11 ++-
+ 3 files changed, 253 insertions(+), 54 deletions(-)
+=== full diff ===
+diff --git a/cmp/cmpopts/sort.go b/cmp/cmpopts/sort.go
+index c6d09da..2d91d45 100644
+--- a/cmp/cmpopts/sort.go
++++ b/cmp/cmpopts/sort.go
+@@ -14,30 +14,52 @@ import (
+ )
+ 
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+-// The less function must be of the form "func(T, T) bool" which is used to
+-// sort any slice with element type V that is assignable to T.
++// The less function must be of the form "func(T, T) int" or "func(T, T) bool"
++// and is used to sort any slice with element type V that is assignable to T.
+ //
+-// The less function must be:
++// A "func(T, T) int" less function is a three-way comparison: it returns a
++// negative value if the first argument sorts before the second, zero if the
++// two arguments are equal, and a positive value if the first argument sorts
++// after the second. Any negative value, not only -1, sorts the first argument
++// before the second. A "func(T, T) bool" less function reports whether the
++// first argument sorts before the second; this form is kept for compatibility
++// with existing callers.
++//
++// For a "func(T, T) int" less function, the comparison must be:
++//   - Deterministic: less(x, y) == less(x, y)
++//   - Total: less(x, x) == 0 and less(x, y) == -less(y, x)
++//   - Transitive: if less(x, y) < 0 and less(y, z) < 0, then less(x, z) < 0
++//
++// For a "func(T, T) bool" less function, the comparison must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+ //   - Irreflexive: !less(x, x)
+-//   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
++//   - Transitive: if less(x, y) and less(y, z), then less(x, z)
++//
++// Elements for which the less function reports equality have their relative
++// order maintained.
++//
++// For example:
+ //
+-// The less function does not have to be "total". That is, if !less(x, y) and
+-// !less(y, x) for two elements x and y, their relative order is maintained.
++//	// Three-way comparison.
++//	SortSlices(func(x, y int) int { return x - y })
++//
++//	// Boolean less function, kept for compatibility.
++//	SortSlices(func(x, y int) bool { return x < y })
+ //
+ // SortSlices can be used in conjunction with [EquateEmpty].
+ func SortSlices(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	if !(function.IsType(vf.Type(), function.Less) || function.IsType(vf.Type(), function.Compare)) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ss := sliceSorter{vf.Type().In(0), vf}
++	ss := sliceSorter{in: vf.Type().In(0), fnc: vf, cmp3: function.IsType(vf.Type(), function.Compare)}
+ 	return cmp.FilterValues(ss.filter, cmp.Transformer("cmpopts.SortSlices", ss.sort))
+ }
+ 
+ type sliceSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in   reflect.Type  // T
++	fnc  reflect.Value // func(T, T) int or func(T, T) bool
++	cmp3 bool          // whether fnc is a three-way comparison returning int
+ }
+ 
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+@@ -68,7 +90,7 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ 	for i := 1; i < v.Len(); i++ {
+ 		if ss.less(v, i-1, i) {
+ 			// Check that first and last elements in v[start:i] are equal.
+-			if start >= 0 && (ss.less(v, start, i-1) || ss.less(v, i-1, start)) {
++			if start >= 0 && !ss.equal(v, start, i-1) {
+ 				panic(fmt.Sprintf("incomparable values detected: want equal elements: %v", v.Slice(start, i)))
+ 			}
+ 			start = -1
+@@ -78,37 +100,75 @@ func (ss sliceSorter) checkSort(v reflect.Value) {
+ 	}
+ }
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
++	out := ss.call(v, i, j)
++	if ss.cmp3 {
++		return out.Int() < 0
++	}
++	return out.Bool()
++}
++func (ss sliceSorter) equal(v reflect.Value, i, j int) bool {
++	if ss.cmp3 {
++		return ss.call(v, i, j).Int() == 0 && ss.call(v, j, i).Int() == 0
++	}
++	return !ss.less(v, i, j) && !ss.less(v, j, i)
++}
++func (ss sliceSorter) call(v reflect.Value, i, j int) reflect.Value {
+ 	vx, vy := v.Index(i), v.Index(j)
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	return ss.fnc.Call([]reflect.Value{vx, vy})[0]
+ }
+ 
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+ // sorted []struct{K, V}. The less function must be of the form
+-// "func(T, T) bool" which is used to sort any map with key K that is
+-// assignable to T.
++// "func(T, T) int" or "func(T, T) bool" and is used to sort any map with key
++// K that is assignable to T.
+ //
+ // Flattening the map into a slice has the property that [cmp.Equal] is able to
+ // use [cmp.Comparer] options on K or the K.Equal method if it exists.
+ //
+-// The less function must be:
++// A "func(T, T) int" less function is a three-way comparison: it returns a
++// negative value if the first key sorts before the second, zero if the two
++// keys are equal, and a positive value if the first key sorts after the
++// second. Any negative value, not only -1, sorts the first key before the
++// second. A "func(T, T) bool" less function reports whether the first key
++// sorts before the second; this form is kept for compatibility with existing
++// callers.
++//
++// The keys must form a strict total order. If two distinct keys compare equal
++// or if the sorted keys are not strictly increasing, SortMaps panics.
++//
++// For a "func(T, T) int" less function, the comparison must be:
++//   - Deterministic: less(x, y) == less(x, y)
++//   - Total: less(x, x) == 0 and less(x, y) == -less(y, x)
++//   - Transitive: if less(x, y) < 0 and less(y, z) < 0, then less(x, z) < 0
++//
++// For a "func(T, T) bool" less function, the comparison must be:
+ //   - Deterministic: less(x, y) == less(x, y)
+ //   - Irreflexive: !less(x, x)
+-//   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
++//   - Transitive: if less(x, y) and less(y, z), then less(x, z)
+ //   - Total: if x != y, then either less(x, y) or less(y, x)
+ //
++// For example:
++//
++//	// Three-way comparison.
++//	SortMaps(func(x, y string) int { return strings.Compare(x, y) })
++//
++//	// Boolean less function, kept for compatibility.
++//	SortMaps(func(x, y string) bool { return x < y })
++//
+ // SortMaps can be used in conjunction with [EquateEmpty].
+ func SortMaps(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	if !(function.IsType(vf.Type(), function.Less) || function.IsType(vf.Type(), function.Compare)) || vf.IsNil() {
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ms := mapSorter{vf.Type().In(0), vf}
++	ms := mapSorter{in: vf.Type().In(0), fnc: vf, cmp3: function.IsType(vf.Type(), function.Compare)}
+ 	return cmp.FilterValues(ms.filter, cmp.Transformer("cmpopts.SortMaps", ms.sort))
+ }
+ 
+ type mapSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in   reflect.Type  // T
++	fnc  reflect.Value // func(T, T) int or func(T, T) bool
++	cmp3 bool          // whether fnc is a three-way comparison returning int
+ }
+ 
+ func (ms mapSorter) filter(x, y interface{}) bool {
+@@ -143,5 +203,9 @@ func (ms mapSorter) checkSort(v reflect.Value) {
+ }
+ func (ms mapSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i).Field(0), v.Index(j).Field(0)
+-	return ms.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ms.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ms.cmp3 {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }
+diff --git a/cmp/cmpopts/util_test.go b/cmp/cmpopts/util_test.go
+index 6a7c300..f74addc 100644
+--- a/cmp/cmpopts/util_test.go
++++ b/cmp/cmpopts/util_test.go
+@@ -69,6 +69,19 @@ type (
+ 	EmptyInterface interface{}
+ )
+ 
++// compareTime is a three-way comparison for time.Time: it returns a negative
++// value if x sorts before y, zero if x and y represent the same instant, and a
++// positive value if x sorts after y.
++func compareTime(x, y time.Time) int {
++	if x.Before(y) {
++		return -1
++	}
++	if y.Before(x) {
++		return 1
++	}
++	return 0
++}
++
+ func TestOptions(t *testing.T) {
+ 	createBar3X := func() *Bar3 {
+ 		return &Bar3{
+@@ -127,36 +140,65 @@ func TestOptions(t *testing.T) {
+ 		label:     "SortSlices",
+ 		x:         []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+ 		y:         []int{1, 0, 5, 2, 8, 9, 4, 3, 6, 7},
+-		opts:      []cmp.Option{SortSlices(func(x, y int) bool { return x < y })},
++		opts:      []cmp.Option{SortSlices(func(x, y int) int { return x - y })},
+ 		wantEqual: true,
+ 		reason:    "equal because SortSlices sorts the slices",
++	}, {
++		label:     "SortSlices",
++		x:         []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
++		y:         []int{1, 0, 5, 2, 8, 9, 4, 3, 6, 7},
++		opts:      []cmp.Option{SortSlices(func(x, y int) bool { return x < y })},
++		wantEqual: true,
++		reason:    "equal because SortSlices accepts a boolean less function and sorts the slices",
+ 	}, {
+ 		label:     "SortSlices",
+ 		x:         []MyInt{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+ 		y:         []MyInt{1, 0, 5, 2, 8, 9, 4, 3, 6, 7},
+-		opts:      []cmp.Option{SortSlices(func(x, y int) bool { return x < y })},
++		opts:      []cmp.Option{SortSlices(func(x, y int) int { return x - y })},
+ 		wantEqual: false,
+ 		reason:    "not equal because MyInt is not the same type as int",
+ 	}, {
+-		label:     "SortSlices",
+-		x:         []float64{0, 1, 1, 2, 2, 2},
+-		y:         []float64{2, 0, 2, 1, 2, 1},
+-		opts:      []cmp.Option{SortSlices(func(x, y float64) bool { return x < y })},
++		label: "SortSlices",
++		x:     []float64{0, 1, 1, 2, 2, 2},
++		y:     []float64{2, 0, 2, 1, 2, 1},
++		opts: []cmp.Option{SortSlices(func(x, y float64) int {
++			if x < y {
++				return -1
++			}
++			if x > y {
++				return 1
++			}
++			return 0
++		})},
+ 		wantEqual: true,
+ 		reason:    "equal even when sorted with duplicate elements",
+ 	}, {
+-		label:     "SortSlices",
+-		x:         []float64{0, 1, 1, 2, 2, 2, math.NaN(), 3, 3, 3, 3, 4, 4, 4, 4},
+-		y:         []float64{2, 0, 4, 4, 3, math.NaN(), 4, 1, 3, 2, 3, 3, 4, 1, 2},
+-		opts:      []cmp.Option{SortSlices(func(x, y float64) bool { return x < y })},
++		label: "SortSlices",
++		x:     []float64{0, 1, 1, 2, 2, 2, math.NaN(), 3, 3, 3, 3, 4, 4, 4, 4},
++		y:     []float64{2, 0, 4, 4, 3, math.NaN(), 4, 1, 3, 2, 3, 3, 4, 1, 2},
++		opts: []cmp.Option{SortSlices(func(x, y float64) int {
++			if x < y {
++				return -1
++			}
++			if x > y {
++				return 1
++			}
++			return 0
++		})},
+ 		wantPanic: true,
+ 		reason:    "panics because SortSlices used with non-transitive less function",
+ 	}, {
+ 		label: "SortSlices",
+ 		x:     []float64{0, 1, 1, 2, 2, 2, math.NaN(), 3, 3, 3, 3, 4, 4, 4, 4},
+ 		y:     []float64{2, 0, 4, 4, 3, math.NaN(), 4, 1, 3, 2, 3, 3, 4, 1, 2},
+-		opts: []cmp.Option{SortSlices(func(x, y float64) bool {
+-			return (!math.IsNaN(x) && math.IsNaN(y)) || x < y
++		opts: []cmp.Option{SortSlices(func(x, y float64) int {
++			if (!math.IsNaN(x) && math.IsNaN(y)) || x < y {
++				return -1
++			}
++			if (!math.IsNaN(y) && math.IsNaN(x)) || x > y {
++				return 1
++			}
++			return 0
+ 		})},
+ 		wantEqual: false,
+ 		reason:    "no panics because SortSlices used with valid less function; not equal because NaN != NaN",
+@@ -166,8 +208,14 @@ func TestOptions(t *testing.T) {
+ 		y:     []float64{2, 0, 4, 4, 3, math.NaN(), 4, 1, 3, 2, 3, 3, 4, 1, math.NaN(), 2},
+ 		opts: []cmp.Option{
+ 			EquateNaNs(),
+-			SortSlices(func(x, y float64) bool {
+-				return (!math.IsNaN(x) && math.IsNaN(y)) || x < y
++			SortSlices(func(x, y float64) int {
++				if (!math.IsNaN(x) && math.IsNaN(y)) || x < y {
++					return -1
++				}
++				if (!math.IsNaN(y) && math.IsNaN(x)) || x > y {
++					return 1
++				}
++				return 0
+ 			}),
+ 		},
+ 		wantEqual: true,
+@@ -198,9 +246,24 @@ func TestOptions(t *testing.T) {
+ 			time.Date(2010, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local): "1st birthday",
+ 			time.Date(2011, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local): "2nd birthday",
+ 		},
+-		opts:      []cmp.Option{SortMaps(func(x, y time.Time) bool { return x.Before(y) })},
++		opts:      []cmp.Option{SortMaps(compareTime)},
+ 		wantEqual: true,
+ 		reason:    "equal because SortMaps flattens to a slice where Time.Equal can be used",
++	}, {
++		label: "SortMaps",
++		x: map[time.Time]string{
++			time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC): "0th birthday",
++			time.Date(2010, time.November, 10, 23, 0, 0, 0, time.UTC): "1st birthday",
++			time.Date(2011, time.November, 10, 23, 0, 0, 0, time.UTC): "2nd birthday",
++		},
++		y: map[time.Time]string{
++			time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local): "0th birthday",
++			time.Date(2010, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local): "1st birthday",
++			time.Date(2011, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local): "2nd birthday",
++		},
++		opts:      []cmp.Option{SortMaps(func(x, y time.Time) bool { return x.Before(y) })},
++		wantEqual: true,
++		reason:    "equal because SortMaps accepts a boolean less function and flattens to a slice where Time.Equal can be used",
+ 	}, {
+ 		label: "SortMaps",
+ 		x: map[MyTime]string{
+@@ -213,7 +276,7 @@ func TestOptions(t *testing.T) {
+ 			{time.Date(2010, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local)}: "1st birthday",
+ 			{time.Date(2011, time.November, 10, 23, 0, 0, 0, time.UTC).In(time.Local)}: "2nd birthday",
+ 		},
+-		opts:      []cmp.Option{SortMaps(func(x, y time.Time) bool { return x.Before(y) })},
++		opts:      []cmp.Option{SortMaps(compareTime)},
+ 		wantEqual: false,
+ 		reason:    "not equal because MyTime is not assignable to time.Time",
+ 	}, {
+@@ -222,14 +285,20 @@ func TestOptions(t *testing.T) {
+ 		// => {0, 1, 2, 3, -1, -2, -3},
+ 		y: map[int]string{300: "", 200: "", 100: "", 0: "", 1: "", 2: "", 3: ""},
+ 		// => {0, 1, 2, 3, 100, 200, 300},
+-		opts: []cmp.Option{SortMaps(func(a, b int) bool {
++		opts: []cmp.Option{SortMaps(func(a, b int) int {
+ 			if -10 < a && a <= 0 {
+ 				a *= -100
+ 			}
+ 			if -10 < b && b <= 0 {
+ 				b *= -100
+ 			}
+-			return a < b
++			if a < b {
++				return -1
++			}
++			if a > b {
++				return 1
++			}
++			return 0
+ 		})},
+ 		wantEqual: false,
+ 		reason:    "not equal because values differ even though SortMap provides valid ordering",
+@@ -240,14 +309,20 @@ func TestOptions(t *testing.T) {
+ 		y: map[int]string{300: "", 200: "", 100: "", 0: "", 1: "", 2: "", 3: ""},
+ 		// => {0, 1, 2, 3, 100, 200, 300},
+ 		opts: []cmp.Option{
+-			SortMaps(func(x, y int) bool {
++			SortMaps(func(x, y int) int {
+ 				if -10 < x && x <= 0 {
+ 					x *= -100
+ 				}
+ 				if -10 < y && y <= 0 {
+ 					y *= -100
+ 				}
+-				return x < y
++				if x < y {
++					return -1
++				}
++				if x > y {
++					return 1
++				}
++				return 0
+ 			}),
+ 			cmp.Comparer(func(x, y int) bool {
+ 				if -10 < x && x <= 0 {
+@@ -265,8 +340,14 @@ func TestOptions(t *testing.T) {
+ 		label: "SortMaps",
+ 		x:     map[int]string{-3: "", -2: "", -1: "", 0: "", 1: "", 2: "", 3: ""},
+ 		y:     map[int]string{},
+-		opts: []cmp.Option{SortMaps(func(x, y int) bool {
+-			return x < y && x >= 0 && y >= 0
++		opts: []cmp.Option{SortMaps(func(x, y int) int {
++			if x < y && x >= 0 && y >= 0 {
++				return -1
++			}
++			if y < x && y >= 0 && x >= 0 {
++				return 1
++			}
++			return 0
+ 		})},
+ 		wantPanic: true,
+ 		reason:    "panics because SortMaps used with non-transitive less function",
+@@ -274,8 +355,15 @@ func TestOptions(t *testing.T) {
+ 		label: "SortMaps",
+ 		x:     map[int]string{-3: "", -2: "", -1: "", 0: "", 1: "", 2: "", 3: ""},
+ 		y:     map[int]string{},
+-		opts: []cmp.Option{SortMaps(func(x, y int) bool {
+-			return math.Abs(float64(x)) < math.Abs(float64(y))
++		opts: []cmp.Option{SortMaps(func(x, y int) int {
++			ax, ay := math.Abs(float64(x)), math.Abs(float64(y))
++			if ax < ay {
++				return -1
++			}
++			if ax > ay {
++				return 1
++			}
++			return 0
+ 		})},
+ 		wantPanic: true,
+ 		reason:    "panics because SortMaps used with partial less function",
+@@ -299,8 +387,8 @@ func TestOptions(t *testing.T) {
+ 		},
+ 		opts: []cmp.Option{
+ 			EquateEmpty(),
+-			SortSlices(func(x, y int) bool { return x < y }),
+-			SortMaps(func(x, y time.Time) bool { return x.Before(y) }),
++			SortSlices(func(x, y int) int { return x - y }),
++			SortMaps(compareTime),
+ 		},
+ 		wantEqual: true,
+ 		reason:    "no panics because EquateEmpty should compose with the sort options",
+@@ -1184,30 +1272,68 @@ func TestPanic(t *testing.T) {
+ 		args:      args(time.Duration(-1)),
+ 		wantPanic: "margin must be a non-negative number",
+ 		reason:    "negative duration is invalid",
++	}, {
++		label:  "SortSlices",
++		fnc:    SortSlices,
++		args:   args(strings.Compare),
++		reason: "func(x, y string) int is a valid three-way compare function",
++	}, {
++		label:  "SortSlices",
++		fnc:    SortSlices,
++		args:   args(func(x, y int) bool { return x < y }),
++		reason: "func(x, y int) bool is a valid boolean less function",
+ 	}, {
+ 		label:     "SortSlices",
+ 		fnc:       SortSlices,
+-		args:      args(strings.Compare),
++		args:      args(func(x int) bool { return x > 0 }),
+ 		wantPanic: "invalid less function",
+-		reason:    "func(x, y string) int is wrong signature for less",
++		reason:    "func(x int) bool has the wrong signature",
++	}, {
++		label:     "SortSlices",
++		fnc:       SortSlices,
++		args:      args(func(x, y int) string { return "" }),
++		wantPanic: "invalid less function",
++		reason:    "func(x, y int) string has the wrong signature",
+ 	}, {
+ 		label:     "SortSlices",
+ 		fnc:       SortSlices,
+ 		args:      args((func(_, _ int) bool)(nil)),
+ 		wantPanic: "invalid less function",
+-		reason:    "nil value is not valid",
++		reason:    "nil boolean less function is not valid",
++	}, {
++		label:     "SortSlices",
++		fnc:       SortSlices,
++		args:      args((func(_, _ int) int)(nil)),
++		wantPanic: "invalid less function",
++		reason:    "nil three-way compare function is not valid",
++	}, {
++		label:  "SortMaps",
++		fnc:    SortMaps,
++		args:   args(strings.Compare),
++		reason: "func(x, y string) int is a valid three-way compare function",
++	}, {
++		label:  "SortMaps",
++		fnc:    SortMaps,
++		args:   args(func(x, y time.Time) bool { return x.Before(y) }),
++		reason: "func(x, y time.Time) bool is a valid boolean less function",
+ 	}, {
+ 		label:     "SortMaps",
+ 		fnc:       SortMaps,
+-		args:      args(strings.Compare),
++		args:      args(func(x, y int) string { return "" }),
+ 		wantPanic: "invalid less function",
+-		reason:    "func(x, y string) int is wrong signature for less",
++		reason:    "func(x, y int) string has the wrong signature",
+ 	}, {
+ 		label:     "SortMaps",
+ 		fnc:       SortMaps,
+ 		args:      args((func(_, _ int) bool)(nil)),
+ 		wantPanic: "invalid less function",
+-		reason:    "nil value is not valid",
++		reason:    "nil boolean less function is not valid",
++	}, {
++		label:     "SortMaps",
++		fnc:       SortMaps,
++		args:      args((func(_, _ int) int)(nil)),
++		wantPanic: "invalid less function",
++		reason:    "nil three-way compare function is not valid",
+ 	}, {
+ 		label:     "IgnoreFields",
+ 		fnc:       IgnoreFields,
+diff --git a/cmp/internal/function/func.go b/cmp/internal/function/func.go
+index d127d43..255771c 100644
+--- a/cmp/internal/function/func.go
++++ b/cmp/internal/function/func.go
+@@ -22,6 +22,7 @@ const (
+ 	trbFunc // func(T, R) bool
+ 	tibFunc // func(T, I) bool
+ 	trFunc  // func(T) R
++	ttiFunc // func(T, T) int
+ 
+ 	Equal             = ttbFunc // func(T, T) bool
+ 	EqualAssignable   = tibFunc // func(T, I) bool; encapsulates func(T, T) bool
+@@ -30,9 +31,13 @@ const (
+ 	Less              = ttbFunc // func(T, T) bool
+ 	ValuePredicate    = tbFunc  // func(T) bool
+ 	KeyValuePredicate = trbFunc // func(T, R) bool
++	Compare           = ttiFunc // func(T, T) int
+ )
+ 
+-var boolType = reflect.TypeOf(true)
++var (
++	boolType = reflect.TypeOf(true)
++	intType  = reflect.TypeOf(0)
++)
+ 
+ // IsType reports whether the reflect.Type is of the specified function type.
+ func IsType(t reflect.Type, ft funcType) bool {
+@@ -61,6 +66,10 @@ func IsType(t reflect.Type, ft funcType) bool {
+ 		if ni == 1 && no == 1 {
+ 			return true
+ 		}
++	case ttiFunc: // func(T, T) int
++		if ni == 2 && no == 1 && t.In(0) == t.In(1) && t.Out(0) == intType {
++			return true
++		}
+ 	}
+ 	return false
+ }

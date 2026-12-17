@@ -1,0 +1,82 @@
+import ok
+=== parser.py diff (docs only check) ===
+diff --git a/jmespath/parser.py b/jmespath/parser.py
+index fa285f5..5485bd7 100644
+--- a/jmespath/parser.py
++++ b/jmespath/parser.py
+@@ -25,8 +25,6 @@ A few notes on the implementation.
+   consuming from the token iterator one token at a time.
+ 
+ """
+-import random
+-
+ from jmespath import lexer
+ from jmespath.compat import with_repr_method
+ from jmespath import ast
+@@ -82,15 +80,59 @@ class Parser(object):
+         self._index = 0
+ 
+     def parse(self, expression):
++        """Parse a JMESPath expression and return a ``ParsedResult``.
++
++        Successfully parsed expressions are cached in the class-level
++        ``Parser._CACHE``, which is bounded by ``Parser._MAX_SIZE`` (512
++        entries by default). The cache is evicted in pure FIFO (insertion)
++        order, not LRU order:
++
++        * When the cache is full, exactly one entry — the oldest inserted —
++          is evicted before the new entry is stored.
++        * A cache hit returns the cached ``ParsedResult`` directly and does
++          not promote that entry: the hit leaves its position in eviction
++          order unchanged, so a hit never makes an entry more or less likely
++          to be evicted. Only a fresh parse (re)inserts an entry at the end
++          of the eviction order.
++
++        Caching is an optimization only and never changes the parse result.
++        When the cache is full and eviction fails — because the cache was
++        emptied, the oldest entry was concurrently removed, or the cache
++        changed while eviction was in progress — ``parse`` still returns the
++        correctly parsed result and simply skips writing it to the cache, so
++        the cache never grows past ``Parser._MAX_SIZE``. These races are not
++        surfaced to the caller: no ``KeyError``, ``StopIteration``, or
++        ``RuntimeError`` escapes from ``parse``.
++
++        Existing parser behavior is otherwise unchanged:
++
++        * ``Parser.purge()`` clears and resets the class-level cache.
++        * Repeated parses of the same expression reuse the same cached
++          ``ParsedResult`` instance (cache hits do not re-parse).
++        * Valid expressions produce correct results.
++        * Invalid, incomplete, or lexically invalid expressions still raise
++          ``ParseError`` / ``IncompleteExpressionError`` / ``LexerError``
++          exactly as before.
++        """
+         cached = self._CACHE.get(expression)
+         if cached is not None:
+             return cached
+         parsed_result = self._do_parse(expression)
+-        self._CACHE[expression] = parsed_result
+-        if len(self._CACHE) > self._MAX_SIZE:
+-            self._free_cache_entries()
++        self._cache_expression(expression, parsed_result)
+         return parsed_result
+ 
++    def _cache_expression(self, expression, parsed_result):
++        # Store a freshly parsed expression, evicting the oldest entry first
++        # when the cache is already at capacity. Caching is only an
++        # optimization: when eviction races with another parser (the cache was
++        # emptied, the oldest entry was already removed, or the cache changed
++        # while we were iterating), skip the write and let parse() return the
++        # correctly parsed result without surfacing the race to the caller.
++        if len(self._CACHE) >= self._MAX_SIZE:
++            if not self._free_cache_entries():
++                return
++        self._CACHE[expression] = parsed_result
++
+     def _do_parse(self, expression):
+         try:
+             return self._parse(expression)
+@@ -489,8 +531,22 @@ class Parser(object):
+             lex_position, actual_value, actual_type, message)
+ 
+     def _free_cache_entries(self):

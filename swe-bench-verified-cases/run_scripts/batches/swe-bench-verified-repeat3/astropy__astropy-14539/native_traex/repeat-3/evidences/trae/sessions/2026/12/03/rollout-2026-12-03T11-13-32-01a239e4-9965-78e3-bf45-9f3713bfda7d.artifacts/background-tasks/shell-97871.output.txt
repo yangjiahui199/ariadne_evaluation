@@ -1,0 +1,200 @@
+# Licensed under a 3-clause BSD style license - see LICENSE.rst
+"""
+Facilities for diffing two FITS files.  Includes objects for diffing entire
+FITS files, individual HDUs, FITS headers, or just FITS data.
+
+Used to implement the fitsdiff program.
+"""
+import fnmatch
+import glob
+import io
+import operator
+import os
+import os.path
+import textwrap
+from collections import defaultdict
+from inspect import signature
+from itertools import islice
+
+import numpy as np
+
+from astropy import __version__
+from astropy.utils.diff import (
+    diff_values,
+    fixed_width_indent,
+    report_diff_values,
+    where_not_allclose,
+)
+from astropy.utils.misc import NOT_OVERWRITING_MSG
+
+from .card import BLANK_CARD, Card
+
+# HDUList is used in one of the doctests
+from .hdu.hdulist import HDUList, fitsopen  # pylint: disable=W0611
+from .hdu.table import _TableLikeHDU
+from .header import Header
+from .util import path_like
+
+__all__ = [
+    "FITSDiff",
+    "HDUDiff",
+    "HeaderDiff",
+    "ImageDataDiff",
+    "RawDataDiff",
+    "TableDataDiff",
+]
+
+# Column attributes of interest for comparison
+_COL_ATTRS = [
+    ("unit", "units"),
+    ("null", "null values"),
+    ("bscale", "bscales"),
+    ("bzero", "bzeros"),
+    ("disp", "display formats"),
+    ("dim", "dimensions"),
+]
+
+
+class _BaseDiff:
+    """
+    Base class for all FITS diff objects.
+
+    When instantiating a FITS diff object, the first two arguments are always
+    the two objects to diff (two FITS files, two FITS headers, etc.).
+    Instantiating a ``_BaseDiff`` also causes the diff itself to be executed.
+    The returned ``_BaseDiff`` instance has a number of attribute that describe
+    the results of the diff operation.
+
+    The most basic attribute, present on all ``_BaseDiff`` instances, is
+    ``.identical`` which is `True` if the two objects being compared are
+    identical according to the diff method for objects of that type.
+    """
+
+    def __init__(self, a, b):
+        """
+        The ``_BaseDiff`` class does not implement a ``_diff`` method and
+        should not be instantiated directly. Instead instantiate the
+        appropriate subclass of ``_BaseDiff`` for the objects being compared
+        (for example, use `HeaderDiff` to compare two `Header` objects.
+        """
+        self.a = a
+        self.b = b
+
+        # For internal use in report output
+        self._fileobj = None
+        self._indent = 0
+
+        self._diff()
+
+    def __bool__(self):
+        """
+        A ``_BaseDiff`` object acts as `True` in a boolean context if the two
+        objects compared are different.  Otherwise it acts as `False`.
+        """
+        return not self.identical
+
+    @classmethod
+    def fromdiff(cls, other, a, b):
+        """
+        Returns a new Diff object of a specific subclass from an existing diff
+        object, passing on the values for any arguments they share in common
+        (such as ignore_keywords).
+
+        For example::
+
+            >>> from astropy.io import fits
+            >>> hdul1, hdul2 = fits.HDUList(), fits.HDUList()
+            >>> headera, headerb = fits.Header(), fits.Header()
+            >>> fd = fits.FITSDiff(hdul1, hdul2, ignore_keywords=['*'])
+            >>> hd = fits.HeaderDiff.fromdiff(fd, headera, headerb)
+            >>> list(hd.ignore_keywords)
+            ['*']
+        """
+        sig = signature(cls.__init__)
+        # The first 3 arguments of any Diff initializer are self, a, and b.
+        kwargs = {}
+        for arg in list(sig.parameters.keys())[3:]:
+            if hasattr(other, arg):
+                kwargs[arg] = getattr(other, arg)
+
+        return cls(a, b, **kwargs)
+
+    @property
+    def identical(self):
+        """
+        `True` if all the ``.diff_*`` attributes on this diff instance are
+        empty, implying that no differences were found.
+
+        Any subclass of ``_BaseDiff`` must have at least one ``.diff_*``
+        attribute, which contains a non-empty value if and only if some
+        difference was found between the two objects being compared.
+        """
+        return not any(
+            getattr(self, attr) for attr in self.__dict__ if attr.startswith("diff_")
+        )
+
+    def report(self, fileobj=None, indent=0, overwrite=False):
+        """
+        Generates a text report on the differences (if any) between two
+        objects, and either returns it as a string or writes it to a file-like
+        object.
+
+        Parameters
+        ----------
+        fileobj : file-like, string, or None, optional
+            If `None`, this method returns the report as a string. Otherwise it
+            returns `None` and writes the report to the given file-like object
+            (which must have a ``.write()`` method at a minimum), or to a new
+            file at the path specified.
+
+        indent : int
+            The number of 4 space tabs to indent the report.
+
+        overwrite : bool, optional
+            If ``True``, overwrite the output file if it exists. Raises an
+            ``OSError`` if ``False`` and the output file exists. Default is
+            ``False``.
+
+        Returns
+        -------
+        report : str or None
+        """
+        return_string = False
+        filepath = None
+
+        if isinstance(fileobj, path_like):
+            fileobj = os.path.expanduser(fileobj)
+            if os.path.exists(fileobj) and not overwrite:
+                raise OSError(NOT_OVERWRITING_MSG.format(fileobj))
+            else:
+                filepath = fileobj
+                fileobj = open(filepath, "w")
+        elif fileobj is None:
+            fileobj = io.StringIO()
+            return_string = True
+
+        self._fileobj = fileobj
+        self._indent = indent  # This is used internally by _writeln
+
+        try:
+            self._report()
+        finally:
+            if filepath:
+                fileobj.close()
+
+        if return_string:
+            return fileobj.getvalue()
+
+    def _writeln(self, text):
+        self._fileobj.write(fixed_width_indent(text, self._indent) + "\n")
+
+    def _diff(self):
+        raise NotImplementedError
+
+    def _report(self):
+        raise NotImplementedError
+
+
+class FITSDiff(_BaseDiff):
+    """Diff two FITS files by filename, or two `HDUList` objects.
+

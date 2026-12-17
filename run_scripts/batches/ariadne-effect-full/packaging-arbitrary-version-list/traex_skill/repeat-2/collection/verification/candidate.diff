@@ -1,0 +1,147 @@
+--- baseline/CHANGELOG.rst
++++ candidate/CHANGELOG.rst
+@@ -79,6 +79,9 @@
+ * Wrap malformed string literal errors in ``InvalidMarker`` /
+   ``InvalidRequirement`` instead of leaking a low-level error. (:pull:`1249`)
+ * Reject requirements and markers with a trailing line break. (:pull:`1345`)
++* Accept an arbitrary (``===``) version followed by a comma-separated normal
++  specifier whose operator and version are separated by whitespace (e.g.
++  ``foo===custom,>= 1``).
+ 
+ Fixes for metadata and licenses:
+ 
+--- baseline/src/packaging/_parser.py
++++ candidate/src/packaging/_parser.py
+@@ -322,8 +322,8 @@
+     parsed_specifiers = ""
+     while tokenizer.check("SPECIFIER"):
+         span_start = tokenizer.position
+-        specifier = tokenizer.read().text
+-        parsed_specifiers += specifier
++        specifier_token = tokenizer.read()
++        specifier = specifier_token.text
+         if tokenizer.check("VERSION_PREFIX_TRAIL", peek=True):
+             message = ".* suffix can only be used with `==` or `!=` operators"
+             if specifier.startswith("!=") or (
+@@ -344,6 +344,20 @@
+                 span_start=span_start,
+                 span_end=tokenizer.position,
+             )
++
++        # The ``===`` operator matches any run of non-whitespace, non-``;`` and
++        # non-``)`` characters as its version, so a comma that separates it from
++        # the next specifier in the list is swallowed into that version. A comma
++        # at the end of the match, or one immediately followed by a specifier
++        # operator, is actually a list separator: give it back so the following
++        # specifier is parsed on its own (e.g. ``===custom,>= 1``).
++        separator = _arbitrary_version_separator(specifier)
++        if separator is not None:
++            parsed_specifiers += specifier[:separator]
++            tokenizer.position = specifier_token.position + separator
++        else:
++            parsed_specifiers += specifier
++
+         tokenizer.consume("WS")
+         if not tokenizer.check("COMMA"):
+             break
+@@ -351,6 +365,29 @@
+         tokenizer.consume("WS")
+ 
+     return parsed_specifiers
++
++
++def _arbitrary_version_separator(specifier: str) -> int | None:
++    """Return the index of the comma separating an ``===`` version from the
++    next specifier, if one was swallowed into the arbitrary version.
++
++    The ``===`` operator matches an arbitrary version made of any characters
++    that are not whitespace, a semicolon or a closing parenthesis, so commas
++    that belong to the surrounding list are matched as part of the version. A
++    comma is a list separator when it is the last character of the match
++    (whitespace follows it in the source) or when it is immediately followed by
++    a specifier operator.
++    """
++    for index in range(3, len(specifier)):
++        if specifier[index] != ",":
++            continue
++        if index == len(specifier) - 1:
++            return index
++        if specifier[index + 1 :].startswith(
++            ("===", "==", "!=", "~=", "<=", ">=", "<", ">")
++        ):
++            return index
++    return None
+ 
+ 
+ # --------------------------------------------------------------------------------------
+--- baseline/tests/test_requirements.py
++++ candidate/tests/test_requirements.py
+@@ -349,6 +349,68 @@
+         req = Requirement(f"foo{specifier}")
+         assert req.specifier == specifier
+ 
++    @pytest.mark.parametrize(
++        ("operator", "version"),
++        [
++            (">=", "1"),
++            ("<=", "2"),
++            ("!=", "1.0"),
++            ("~=", "1.0"),
++            (">", "1.0"),
++            ("<", "1.0"),
++            ("===", "1.0"),
++        ],
++    )
++    def test_arbitrary_version_before_spaced_specifier(
++        self, operator: str, version: str
++    ) -> None:
++        # An arbitrary (===) version followed by a comma and a normal specifier
++        # whose operator and version are separated by whitespace.
++        req = Requirement(f"foo===custom,{operator} {version}")
++        parsed = [(s.operator, s.version) for s in req.specifier]
++        assert ("===", "custom") in parsed
++        assert (operator, version) in parsed
++
++    def test_arbitrary_version_before_spaced_specifier_after_comma(self) -> None:
++        # Whitespace after the separating comma is handled as well.
++        req = Requirement("foo===custom, >=1")
++        parsed = [(s.operator, s.version) for s in req.specifier]
++        assert ("===", "custom") in parsed
++        assert (">=", "1") in parsed
++
++    @pytest.mark.parametrize(
++        ("requirement_string", "expected"),
++        [
++            ("foo>=1,===custom", {(">=", "1"), ("===", "custom")}),
++            (
++                "foo>=1,===custom,<=2",
++                {(">=", "1"), ("===", "custom"), ("<=", "2")},
++            ),
++            (
++                "foo>=1,===custom,>= 2",
++                {(">=", "1"), ("===", "custom"), (">=", "2")},
++            ),
++        ],
++    )
++    def test_arbitrary_version_positioned_in_list(
++        self, requirement_string: str, expected: set[tuple[str, str]]
++    ) -> None:
++        req = Requirement(requirement_string)
++        assert {(s.operator, s.version) for s in req.specifier} == expected
++
++    def test_arbitrary_version_with_extras_parens_and_marker(self) -> None:
++        req = Requirement('foo[bar,baz](===custom,>= 1); python_version >= "3.0"')
++        assert req.extras == {"bar", "baz"}
++        assert {(s.operator, s.version) for s in req.specifier} == {
++            ("===", "custom"),
++            (">=", "1"),
++        }
++        assert str(req.marker) == 'python_version >= "3.0"'
++
++    def test_error_arbitrary_version_before_incomplete_specifier(self) -> None:
++        with pytest.raises(InvalidRequirement):
++            Requirement("foo===custom,>=")
++
+     # ----------------------------------------------------------------------------------
+     # Everything below this (in this class) should be parsing failure modes
+     # ----------------------------------------------------------------------------------

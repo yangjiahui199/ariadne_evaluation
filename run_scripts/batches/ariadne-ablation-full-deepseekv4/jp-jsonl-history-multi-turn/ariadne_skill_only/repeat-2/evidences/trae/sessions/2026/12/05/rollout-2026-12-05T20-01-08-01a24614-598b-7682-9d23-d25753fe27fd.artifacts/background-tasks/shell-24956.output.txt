@@ -1,0 +1,242 @@
+diff --git a/jp.go b/jp.go
+index c8e284b..c6d04a0 100644
+--- a/jp.go
++++ b/jp.go
+@@ -1,17 +1,29 @@
+ package main
+ 
+ import (
++	"bufio"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
+ 
+-	"github.com/urfave/cli"
+ 	"github.com/jmespath/go-jmespath"
++	"github.com/urfave/cli"
+ )
+ 
+ const version = "0.2.1"
+ 
++// compile is the function used to compile a JMESPath expression into a
++// reusable query object.  It is a package-level variable so tests can observe
++// that the expression is compiled exactly once for the whole run.
++var compile = jmespath.Compile
++
++// maxJSONLLineSize is the maximum size of a single input line that JSONL mode
++// will buffer while scanning input.
++const maxJSONLLineSize = 16 * 1024 * 1024
++
+ func main() {
+ 	app := cli.NewApp()
+ 	app.Name = "jp"
+@@ -21,8 +33,8 @@ func main() {
+ 	app.Email = ""
+ 	app.Flags = []cli.Flag{
+ 		cli.BoolFlag{
+-			Name:   "compact, c",
+-			Usage:  "Produce compact JSON output that omits nonessential whitespace.",
++			Name:  "compact, c",
++			Usage: "Produce compact JSON output that omits nonessential whitespace.",
+ 		},
+ 		cli.StringFlag{
+ 			Name:  "filename, f",
+@@ -41,6 +53,10 @@ func main() {
+ 			Name:  "ast",
+ 			Usage: "Only print the AST of the parsed expression.  Do not rely on this output, only useful for debugging purposes.",
+ 		},
++		cli.BoolFlag{
++			Name:  "jsonl",
++			Usage: "Read input as JSON Lines: one JSON value per line, emitting one compact result per line.",
++		},
+ 	}
+ 	app.Action = runMainAndExit
+ 
+@@ -51,69 +67,84 @@ func runMainAndExit(c *cli.Context) {
+ 	os.Exit(runMain(c))
+ }
+ 
+-func errMsg(msg string, a ...interface{}) int {
+-	fmt.Fprintf(os.Stderr, msg, a...)
+-	fmt.Fprintln(os.Stderr)
++func runMain(c *cli.Context) int {
++	return run(c, os.Stdin, os.Stdout, os.Stderr)
++}
++
++func errMsg(w io.Writer, msg string, a ...interface{}) int {
++	fmt.Fprintf(w, msg, a...)
++	fmt.Fprintln(w)
+ 	return 1
+ }
+ 
+-func runMain(c *cli.Context) int {
++func run(c *cli.Context, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
+ 	var expression string
+ 	if c.String("expr-file") != "" {
+ 		byteExpr, err := ioutil.ReadFile(c.String("expr-file"))
+ 		expression = string(byteExpr)
+ 		if err != nil {
+-			return errMsg("Error opening expression file: %s", err)
++			return errMsg(stderr, "Error opening expression file: %s", err)
+ 		}
+ 	} else {
+ 		if len(c.Args()) == 0 {
+-			return errMsg("Must provide at least one argument.")
++			return errMsg(stderr, "Must provide at least one argument.")
+ 		}
+ 		expression = c.Args()[0]
+ 	}
+ 	if c.Bool("ast") {
+-		parser := jmespath.NewParser()
+-		parsed, err := parser.Parse(expression)
+-		if err != nil {
+-			if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+-				return errMsg("%s\n%s\n",
+-					syntaxError,
+-					syntaxError.HighlightLocation())
+-			}
+-			return errMsg("%s", err)
++		return printAST(expression, stdout, stderr)
++	}
++	if c.Bool("jsonl") {
++		return runJSONL(expression, c.String("filename"), stdin, stdout, stderr)
++	}
++	return runSingle(c, expression, stdin, stdout, stderr)
++}
++
++func printAST(expression string, stdout io.Writer, stderr io.Writer) int {
++	parser := jmespath.NewParser()
++	parsed, err := parser.Parse(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg(stderr, "%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
+ 		}
+-		fmt.Println("")
+-		fmt.Printf("%s\n", parsed)
+-		return 0
++		return errMsg(stderr, "%s", err)
+ 	}
++	fmt.Fprintln(stdout, "")
++	fmt.Fprintf(stdout, "%s\n", parsed)
++	return 0
++}
++
++func runSingle(c *cli.Context, expression string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
+ 	var input interface{}
+ 	var jsonParser *json.Decoder
+ 	if c.String("filename") != "" {
+ 		f, err := os.Open(c.String("filename"))
+ 		if err != nil {
+-			return errMsg("Error opening input file: %s", err)
++			return errMsg(stderr, "Error opening input file: %s", err)
+ 		}
+ 		jsonParser = json.NewDecoder(f)
+ 
+ 	} else {
+-		jsonParser = json.NewDecoder(os.Stdin)
++		jsonParser = json.NewDecoder(stdin)
+ 	}
+ 	if err := jsonParser.Decode(&input); err != nil {
+-		errMsg("Error parsing input json: %s\n", err)
++		errMsg(stderr, "Error parsing input json: %s\n", err)
+ 		return 2
+ 	}
+ 	result, err := jmespath.Search(expression, input)
+ 	if err != nil {
+ 		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
+-			return errMsg("%s\n%s\n",
++			return errMsg(stderr, "%s\n%s\n",
+ 				syntaxError,
+ 				syntaxError.HighlightLocation())
+ 		}
+-		return errMsg("Error evaluating JMESPath expression: %s", err)
++		return errMsg(stderr, "Error evaluating JMESPath expression: %s", err)
+ 	}
+ 	converted, isString := result.(string)
+ 	if c.Bool("unquoted") && isString {
+-		os.Stdout.WriteString(converted)
++		stdout.Write([]byte(converted))
+ 	} else {
+ 		var toJSON []byte
+ 		if c.Bool("compact") {
+@@ -122,11 +153,72 @@ func runMain(c *cli.Context) int {
+ 			toJSON, err = json.MarshalIndent(result, "", "  ")
+ 		}
+ 		if err != nil {
+-			errMsg("Error marshalling result to JSON: %s\n", err)
++			errMsg(stderr, "Error marshalling result to JSON: %s\n", err)
+ 			return 3
+ 		}
+-		os.Stdout.Write(toJSON)
++		stdout.Write(toJSON)
++	}
++	stdout.Write([]byte("\n"))
++	return 0
++}
++
++// runJSONL evaluates the JMESPath expression once, then streams one result per
++// input line.  Each non-blank line is decoded independently, so records are
++// emitted as soon as they are read rather than waiting for end of input.
++func runJSONL(expression string, filename string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
++	compiled, err := compile(expression)
++	if err != nil {
++		if syntaxError, ok := err.(jmespath.SyntaxError); ok {
++			return errMsg(stderr, "%s\n%s\n",
++				syntaxError,
++				syntaxError.HighlightLocation())
++		}
++		return errMsg(stderr, "Error compiling JMESPath expression: %s", err)
++	}
++
++	var in io.Reader
++	if filename != "" {
++		f, err := os.Open(filename)
++		if err != nil {
++			return errMsg(stderr, "Error opening input file: %s", err)
++		}
++		defer f.Close()
++		in = f
++	} else {
++		in = stdin
++	}
++	return runJSONLStream(compiled, in, stdout, stderr)
++}
++
++func runJSONLStream(compiled *jmespath.JMESPath, in io.Reader, stdout io.Writer, stderr io.Writer) int {
++	scanner := bufio.NewScanner(in)
++	scanner.Buffer(make([]byte, 0, 64*1024), maxJSONLLineSize)
++
++	lineNo := 0
++	for scanner.Scan() {
++		lineNo++
++		line := scanner.Text()
++		if strings.TrimSpace(line) == "" {
++			continue
++		}
++		var input interface{}
++		if err := json.Unmarshal([]byte(line), &input); err != nil {
++			errMsg(stderr, "Error parsing input json (line %d): %s", lineNo, err)
++			return 2
++		}
++		result, err := compiled.Search(input)
++		if err != nil {
++			return errMsg(stderr, "Error evaluating JMESPath expression: %s", err)
++		}
++		toJSON, err := json.Marshal(result)
++		if err != nil {
++			return errMsg(stderr, "Error marshalling result to JSON: %s", err)
++		}
++		stdout.Write(toJSON)
++		stdout.Write([]byte("\n"))
++	}
++	if err := scanner.Err(); err != nil {
++		return errMsg(stderr, "Error reading input: %s", err)
+ 	}
+-	os.Stdout.WriteString("\n")
+ 	return 0
+ }

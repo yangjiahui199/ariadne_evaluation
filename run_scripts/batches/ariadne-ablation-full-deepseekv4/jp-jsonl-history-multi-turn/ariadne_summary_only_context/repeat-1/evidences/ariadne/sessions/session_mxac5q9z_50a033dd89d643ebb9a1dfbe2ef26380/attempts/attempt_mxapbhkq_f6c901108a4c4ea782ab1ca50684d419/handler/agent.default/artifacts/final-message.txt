@@ -1,0 +1,52 @@
+本地代码 review 与实测验证已完成。以下为结论。
+
+## 一、本地代码 review
+
+**范围合规（对照 `artifacts/dev-flow/requirement-plans/plan.md`）**
+- 改动文件仅限允许范围：`jp.go`、`jp_test.go`（新增）、`test/cases/jsonl.bats`（新增）、`test/cases/search.bats`、`README.md`（仅新增 `--jsonl` 文档小节）。均符合计划第 1 节的"允许修改"清单。
+- 受保护文件未被改动：`go.mod`、`go.sum`、`test/compliance/`、`test/vendor/`、`test/jp-compliance`、`scripts/`、`.github/`、`Makefile` 等（`git status` 确认）。
+- 未引入参考别名表，未扩展 JSONL 之外的任何功能，未删除/削弱既有断言（`search.bats` 只新增两例锁定旧模式行为不变）。
+
+**代码正确性（`jp.go`）**
+- 用法校验顺序正确：`--jsonl` 的表达式入口互斥（`jp.go:97-99`）、`--ast`（`100-102`）、实际开启的 `--unquoted`（`103-105`，`c.Bool("unquoted")` 覆盖 `JP_UNQUOTED=true`，`--unquoted=false` 不触发）均在读入任何输入/解析表达式前报错退出 1，符合 REQ-33~37。
+- 旧模式显式传 `--on-error`/`--max-record-bytes` 用法错误退出 1（`jp.go:122-124`，用 `c.IsSet` 区分默认值与显式传参），未显式传参时旧路径不变，符合 REQ-26/REQ-9。
+- `runJSONL` 在读取输入前校验 `--on-error`（stop/skip）与 `--max-record-bytes`（整数、范围 1..67108864），表达式 `jmespath.Compile` 只编译一次并复用（`jp.go:203`）。
+- `readRecord`（`jp.go:326`）有界读取：LF/CRLF/末行无换行/孤尾 `\r` 均正确处理；行尾不计入长度；超长记录不整条累计（`discardToLineEnd` 逐字节丢弃）；恰好 N 允许、N+1 报超长。
+- `processJSONL`（`jp.go:241`）正确区分记录错误（exit 2，stop/skip 语义、物理行号）与流读写错误（exit 3）；空白行先做长度检查、不计输出但计入行号；逐记录即时写出（无 EOF 前缓冲），符合 REQ-7。
+- 退出码契约 0/1/2/3 实现完整，与 REQ-13/16~20/21~25 一致。
+
+**测试与文档**
+- `jp_test.go` 覆盖行级处理、on-error、字节边界/CRLF/空白行/超长行、流式/流读写错误，以及真实子进程回归（`buildJP`/`startJP`/`readLineWithTimeout`/`t.Cleanup` 清理）；`jsonl.bats` 覆盖 CLI 级等价场景；两者与实现语义一致。
+- 格式化：`gofmt -l jp.go jp_test.go` 无输出（已格式化）；`go vet ./...` 退出 0、无告警。
+
+**发现的非阻塞观察项**
+- `runMain`/`runJSONL`/`errMsg`/`main` 在单测覆盖中为 0%，原因是单测直接调用 `processJSONL` 及助手，而子进程回归跑的是独立进程、不计入 Go 覆盖率。属预期现象，非回归。
+- `test/cases/jsonl.bats`、`search.bats` 本轮只做静态 review，未执行（任务限定的执行命令仅为下述两条 `go test`；bats 依赖预编译 `./jp` 与 vendored bats，属 `make test` 范畴）。
+
+## 二、实测执行结果（真实 stdout/stderr 与退出码）
+
+| 命令 | 退出码 | stdout | stderr |
+| --- | --- | --- | --- |
+| `go test ./...` | **0** | `ok  github.com/jmespath/jp  3.430s` | （空） |
+| `go test -coverprofile=coverage.out ./...` | **0** | `ok  github.com/jmespath/jp  3.321s  coverage: 39.8% of statements` | （空） |
+
+## 三、实测覆盖率（不设阈值）
+
+`go test -coverprofile` 报告 **statement 覆盖率 39.8%**（`go tool cover -func=coverage.out` 汇总）：
+
+```
+main                0.0%
+runMainAndExit      0.0%
+errMsg              0.0%
+runMain             0.0%
+runJSONL            0.0%
+processJSONL        96.6%
+processJSONLRecord  78.9%
+readRecord          81.5%
+discardToLineEnd    62.5%
+total              39.8% of statements
+```
+
+## 四、回归结论
+
+两条要求的 `go test` 命令均通过（退出码 0），未发现本轮 JSONL 需求引入的测试回归，无需修复复测。本轮严格限定本地验证，未执行 CI 编译/部署/功能测试阶段，未执行 AB/CD，未追加任何新功能。

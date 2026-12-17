@@ -1,0 +1,376 @@
+Delivery primary-contract
+Comparison base: case_snapshot/setups/go-cmp
+--- baseline/cmp/cmpopts/sort.go
+
++++ primary-contract/cmp/cmpopts/sort.go
+
+@@ -14,10 +14,10 @@
+
+ )
+
+ 
+
+ // SortSlices returns a [cmp.Transformer] option that sorts all []V.
+
+-// The less function must be of the form "func(T, T) bool" which is used to
+
+-// sort any slice with element type V that is assignable to T.
+
++// The less function must be of the form "func(T, T) bool" or "func(T, T) int"
+
++// which is used to sort any slice with element type V that is assignable to T.
+
+ //
+
+-// The less function must be:
+
++// For a "func(T, T) bool" less function, it must be:
+
+ //   - Deterministic: less(x, y) == less(x, y)
+
+ //   - Irreflexive: !less(x, x)
+
+ //   - Transitive: if !less(x, y) and !less(y, z), then !less(x, z)
+
+@@ -25,19 +25,29 @@
+
+ // The less function does not have to be "total". That is, if !less(x, y) and
+
+ // !less(y, x) for two elements x and y, their relative order is maintained.
+
+ //
+
++// For a "func(T, T) int" comparison function, a negative result means that x
+
++// is less than y, a positive result means that x is greater than y, and a
+
++// result of zero means that x and y are equal. When the result is zero, the
+
++// relative order of the two elements is maintained (i.e., the sort is stable).
+
++//
+
++// In both forms, SortSlices sorts a copy and never modifies the input in place.
+
++//
+
+ // SortSlices can be used in conjunction with [EquateEmpty].
+
+ func SortSlices(lessFunc interface{}) cmp.Option {
+
+ 	vf := reflect.ValueOf(lessFunc)
+
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
+
++	isLess := function.IsType(vf.Type(), function.Less)
+
++	isCompare := function.IsType(vf.Type(), function.Compare)
+
++	if (!isLess && !isCompare) || vf.IsNil() {
+
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+
+ 	}
+
+-	ss := sliceSorter{vf.Type().In(0), vf}
+
++	ss := sliceSorter{vf.Type().In(0), vf, isLess}
+
+ 	return cmp.FilterValues(ss.filter, cmp.Transformer("cmpopts.SortSlices", ss.sort))
+
+ }
+
+ 
+
+ type sliceSorter struct {
+
+-	in  reflect.Type  // T
+
+-	fnc reflect.Value // func(T, T) bool
+
++	in     reflect.Type  // T
+
++	fnc    reflect.Value // func(T, T) bool or func(T, T) int
+
++	isLess bool          // whether fnc is a "func(T, T) bool" less function
+
+ }
+
+ 
+
+ func (ss sliceSorter) filter(x, y interface{}) bool {
+
+@@ -64,6 +74,11 @@
+
+ 	return dst.Interface()
+
+ }
+
+ func (ss sliceSorter) checkSort(v reflect.Value) {
+
++	if !ss.isLess {
+
++		// A "func(T, T) int" comparison is total, so there are no
+
++		// incomparable values to detect.
+
++		return
+
++	}
+
+ 	start := -1 // Start of a sequence of equal elements.
+
+ 	for i := 1; i < v.Len(); i++ {
+
+ 		if ss.less(v, i-1, i) {
+
+@@ -79,7 +94,11 @@
+
+ }
+
+ func (ss sliceSorter) less(v reflect.Value, i, j int) bool {
+
+ 	vx, vy := v.Index(i), v.Index(j)
+
+-	return ss.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
+
++	out := ss.fnc.Call([]reflect.Value{vx, vy})[0]
+
++	if ss.isLess {
+
++		return out.Bool()
+
++	}
+
++	return out.Int() < 0
+
+ }
+
+ 
+
+ // SortMaps returns a [cmp.Transformer] option that flattens map[K]V types to be a
+
+--- baseline/cmp/cmpopts/util_test.go
+
++++ primary-contract/cmp/cmpopts/util_test.go
+
+@@ -173,6 +173,27 @@
+
+ 		wantEqual: true,
+
+ 		reason:    "no panics because SortSlices used with valid less function; equal because EquateNaNs is used",
+
+ 	}, {
+
++		label:     "SortSlices",
+
++		x:         []string{"b", "a", "d", "c"},
+
++		y:         []string{"a", "b", "c", "d"},
+
++		opts:      []cmp.Option{SortSlices(strings.Compare)},
+
++		wantEqual: true,
+
++		reason:    "equal because SortSlices accepts a func(T, T) int comparison",
+
++	}, {
+
++		label:     "SortSlices",
+
++		x:         []int{5, 1, 4, 3, 2},
+
++		y:         []int{2, 3, 4, 1, 5},
+
++		opts:      []cmp.Option{SortSlices(func(x, y int) int { return x - y })},
+
++		wantEqual: true,
+
++		reason:    "equal because SortSlices sorts via a func(T, T) int comparison",
+
++	}, {
+
++		label:     "SortSlices",
+
++		x:         []int{3, 0, 1, 2},
+
++		y:         []int{0, 2, 3, 1},
+
++		opts:      []cmp.Option{SortSlices(func(x, y int) int { return x/2 - y/2 })},
+
++		wantEqual: false,
+
++		reason:    "not equal because SortSlices preserves the stable order of equal elements",
+
++	}, {
+
+ 		label: "SortMaps",
+
+ 		x: map[time.Time]string{
+
+ 			time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC): "0th birthday",
+
+@@ -1185,11 +1206,10 @@
+
+ 		wantPanic: "margin must be a non-negative number",
+
+ 		reason:    "negative duration is invalid",
+
+ 	}, {
+
+-		label:     "SortSlices",
+
+-		fnc:       SortSlices,
+
+-		args:      args(strings.Compare),
+
+-		wantPanic: "invalid less function",
+
+-		reason:    "func(x, y string) int is wrong signature for less",
+
++		label:  "SortSlices",
+
++		fnc:    SortSlices,
+
++		args:   args(strings.Compare),
+
++		reason: "func(x, y string) int is a valid three-way comparison",
+
+ 	}, {
+
+ 		label:     "SortSlices",
+
+ 		fnc:       SortSlices,
+
+@@ -1399,3 +1419,29 @@
+
+ 		})
+
+ 	}
+
+ }
+
++
+
++func TestSortSlices(t *testing.T) {
+
++	// Verify that SortSlices with a "func(T, T) int" comparison sorts a copy
+
++	// without mutating the original inputs.
+
++	x := []int{5, 1, 4, 3, 2}
+
++	y := []int{2, 3, 4, 1, 5}
+
++	opt := SortSlices(func(a, b int) int { return a - b })
+
++	if !cmp.Equal(x, y, opt) {
+
++		t.Errorf("SortSlices did not sort equal slices as equal: %v vs %v", x, y)
+
++	}
+
++	if !reflect.DeepEqual(x, []int{5, 1, 4, 3, 2}) {
+
++		t.Errorf("SortSlices mutated input x: got %v", x)
+
++	}
+
++	if !reflect.DeepEqual(y, []int{2, 3, 4, 1, 5}) {
+
++		t.Errorf("SortSlices mutated input y: got %v", y)
+
++	}
+
++
+
++	// Elements that compare equal (result of zero) retain their original
+
++	// relative order because the sort is stable.
+
++	a := []int{3, 0, 1, 2}
+
++	b := []int{0, 2, 3, 1}
+
++	stab := SortSlices(func(a, b int) int { return a/2 - b/2 })
+
++	if cmp.Equal(a, b, stab) {
+
++		t.Errorf("SortSlices did not preserve stable order of equal elements: %v vs %v", a, b)
+
++	}
+
++}
+
+--- baseline/cmp/internal/function/func.go
+
++++ primary-contract/cmp/internal/function/func.go
+
+@@ -22,17 +22,20 @@
+
+ 	trbFunc // func(T, R) bool
+
+ 	tibFunc // func(T, I) bool
+
+ 	trFunc  // func(T) R
+
++	ttiFunc // func(T, T) int
+
+ 
+
+ 	Equal             = ttbFunc // func(T, T) bool
+
+ 	EqualAssignable   = tibFunc // func(T, I) bool; encapsulates func(T, T) bool
+
+ 	Transformer       = trFunc  // func(T) R
+
+ 	ValueFilter       = ttbFunc // func(T, T) bool
+
+ 	Less              = ttbFunc // func(T, T) bool
+
++	Compare           = ttiFunc // func(T, T) int
+
+ 	ValuePredicate    = tbFunc  // func(T) bool
+
+ 	KeyValuePredicate = trbFunc // func(T, R) bool
+
+ )
+
+ 
+
+ var boolType = reflect.TypeOf(true)
+
++var intType = reflect.TypeOf(int(0))
+
+ 
+
+ // IsType reports whether the reflect.Type is of the specified function type.
+
+ func IsType(t reflect.Type, ft funcType) bool {
+
+@@ -59,6 +62,10 @@
+
+ 		}
+
+ 	case trFunc: // func(T) R
+
+ 		if ni == 1 && no == 1 {
+
++			return true
+
++		}
+
++	case ttiFunc: // func(T, T) int
+
++		if ni == 2 && no == 1 && t.In(0) == t.In(1) && t.Out(0) == intType {
+
+ 			return true
+
+ 		}
+
+ 	}
+
+
+CHANGED_PATHS: ["cmp/cmpopts/sort.go", "cmp/cmpopts/util_test.go", "cmp/internal/function/func.go"]
+ALLOWED_SCOPE: True
+GO_MOD_UNCHANGED: True

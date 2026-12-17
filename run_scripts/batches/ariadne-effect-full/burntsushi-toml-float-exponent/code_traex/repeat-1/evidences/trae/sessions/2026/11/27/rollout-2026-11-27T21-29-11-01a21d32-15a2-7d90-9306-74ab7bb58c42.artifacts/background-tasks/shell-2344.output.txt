@@ -1,0 +1,237 @@
+import { mkdir, readFile, writeFile, readdir, rename, rm, link, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { capability, validateParams } from './capabilities.js';
+import { makeTask, projectTask, projectMetrics, projectLogs, taskId, validateRequestId, STATUSES } from './engine.js';
+import { SimError, invalid, isObject } from './errors.js';
+import { validDate, validateTaskRecord, validateTimeline } from './records.js';
+
+function validateId(kind, id) {
+  capability(kind);
+  if (typeof id !== 'string' || !new RegExp(`^${kind}_[a-f0-9]{32}$`).test(id)) {
+    invalid(`Invalid ${kind} task id: expected ${kind}_ followed by 32 hexadecimal characters`);
+  }
+}
+
+async function readJson(file, { optional = false } = {}) {
+  let content;
+  try { content = await readFile(file, 'utf8'); } catch (error) {
+    if (optional && error.code === 'ENOENT') return undefined;
+    if (error.code === 'ENOENT') throw new SimError('NOT_FOUND', `Task data does not exist: ${file}`);
+    throw error;
+  }
+  try { return JSON.parse(content); } catch {
+    throw new SimError('DATA_ERROR', `Invalid JSON in task data: ${file}`);
+  }
+}
+
+const json = value => `${JSON.stringify(value, null, 2)}\n`;
+
+// Publish a complete file exactly once. A hard link is atomic and cannot replace
+// an existing cancellation/config, even when several CLI processes race.
+export async function publishJsonOnce(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temporary, json(value), { flag: 'wx', mode: 0o600 });
+  try {
+    await link(temporary, file);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+export class TaskStore {
+  constructor(context, { clock = Date.now } = {}) {
+    this.context = context;
+    this.clock = clock;
+  }
+
+  directory(kind, id) {
+    validateId(kind, id);
+    return path.join(this.context.data_dir, 'tasks', kind, id);
+  }
+
+  async read(kind, id) {
+    const dir = this.directory(kind, id);
+    const task = await readJson(path.join(dir, 'task.json'));
+    validateTaskRecord(task, kind, id, path.join(dir, 'task.json'));
+    const savedCancellation = await readJson(path.join(dir, 'cancellation.json'), { optional: true });
+    if (savedCancellation !== undefined && (!isObject(savedCancellation) || !validDate(savedCancellation.canceled_at) ||
+        typeof savedCancellation.reason !== 'string' || !savedCancellation.reason.trim() ||
+        Date.parse(savedCancellation.canceled_at) < Date.parse(task.created_at) ||
+        Date.parse(savedCancellation.canceled_at) >= Date.parse(task.simulation.finishes_at))) {
+      throw new SimError('DATA_ERROR', `Invalid cancellation record: ${dir}/cancellation.json`);
+    }
+    return { task, cancellation: savedCancellation ?? null, dir };
+  }
+
+  async create(kind, parameters, requestId) {
+    const params = validateParams(kind, parameters);
+    validateRequestId(requestId);
+    const id = taskId(kind, requestId);
+    const dir = this.directory(kind, id);
+    const existing = async () => {
+      const record = await this.read(kind, id);
+      if (record.task.request_id !== requestId || JSON.stringify(record.task.parameters) !== JSON.stringify(params)) {
+        throw new SimError('CONFLICT', `Request id '${requestId}' was already used with different parameters`);
+      }
+      return { ...projectTask(record.task, record.cancellation, this.clock()), reused: true };
+    };
+    if (requestId !== undefined) {
+      try { return await existing(); } catch (error) { if (error.code !== 'NOT_FOUND') throw error; }
+    }
+    const parent = path.dirname(dir);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    const staging = path.join(parent, `.creating-${randomUUID()}`);
+    await mkdir(staging, { mode: 0o700 });
+    try {
+      const now = this.clock();
+      const { task, timeline } = makeTask({ kind, parameters: params, config: this.context.config, requestId, id, now });
+      await writeFile(path.join(staging, 'task.json'), json(task), { flag: 'wx', mode: 0o600 });
+      await writeFile(path.join(staging, 'timeline.json'), json(timeline), { flag: 'wx', mode: 0o600 });
+      try { await rename(staging, dir); } catch (error) {
+        if (requestId !== undefined && ['EEXIST', 'ENOTEMPTY'].includes(error.code)) return await existing();
+        throw error;
+      }
+      return { ...projectTask(task, null, now), reused: false };
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  async get(kind, id) {
+    const { task, cancellation } = await this.read(kind, id);
+    return projectTask(task, cancellation, this.clock());
+  }
+
+  async metrics(kind, id) {
+    const { task, cancellation } = await this.read(kind, id);
+    return projectMetrics(task, cancellation, this.clock());
+  }
+
+  async logs(kind, id, options) {
+    const { task, cancellation, dir } = await this.read(kind, id);
+    const timeline = await readJson(path.join(dir, 'timeline.json'));
+    validateTimeline(timeline, task, path.join(dir, 'timeline.json'));
+    return projectLogs(task, timeline, cancellation, this.clock(), options);
+  }
+
+  async cancel(kind, id, reason = 'Canceled by caller') {
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 2048 || /[\u0000-\u001f\u007f]/u.test(reason)) invalid('--reason must be nonempty text without control characters (max 2048 characters)');
+    const record = await this.read(kind, id);
+    const now = Math.max(this.clock(), Date.parse(record.task.created_at));
+    const snapshot = projectTask(record.task, record.cancellation, now);
+    if (!['queued', 'running'].includes(snapshot.status)) return { ...snapshot, changed: false };
+    const changed = await publishJsonOnce(path.join(record.dir, 'cancellation.json'), { canceled_at: new Date(now).toISOString(), reason: reason.trim() });
+    return { ...await this.get(kind, id), changed };
+  }
+
+  async list(kind, { status, offset = 0, limit = 100 } = {}) {
+    capability(kind);
+    if (status !== undefined && !STATUSES.includes(status)) invalid(`--status must be one of ${STATUSES.join(', ')}`);
+    const parent = path.join(this.context.data_dir, 'tasks', kind);
+    let entries;
+    try { entries = await readdir(parent, { withFileTypes: true }); } catch (error) {
+      if (error.code === 'ENOENT') return { kind, tasks: [], total: 0, offset, limit, has_more: false };
+      throw error;
+    }
+    const now = this.clock();
+    const tasks = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const record = await this.read(kind, entry.name);
+      const task = projectTask(record.task, record.cancellation, now);
+      if (status === undefined || task.status === status) tasks.push(task);
+    }
+    tasks.sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id));
+    return { kind, tasks: tasks.slice(offset, offset + limit), total: tasks.length, offset, limit, has_more: offset + limit < tasks.length };
+  }
+}
+=====records.js=====
+import { capability, validateParams } from './capabilities.js';
+import { validateRequestId } from './engine.js';
+import { isObject, SimError } from './errors.js';
+
+export function validDate(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
+export function validateTaskRecord(task, kind, id, file) {
+  const fail = () => { throw new SimError('DATA_ERROR', `Invalid task record: ${file}`); };
+  const range = (x, min, max) => typeof x === 'number' && Number.isFinite(x) && x >= min && x <= max;
+  if (!isObject(task) || task.schema_version !== 1 || task.id !== id || task.kind !== kind ||
+      !validDate(task.created_at) || !isObject(task.parameters) || !isObject(task.simulation) ||
+      !Array.isArray(task.stages) || task.stages.length !== capability(kind).stages.length) fail();
+  try {
+    validateParams(kind, task.parameters);
+    if (task.request_id !== null) validateRequestId(task.request_id);
+  } catch { fail(); }
+  if (task.request_id === undefined) fail();
+  const sim = task.simulation;
+  if (!['succeeded', 'failed'].includes(sim.outcome) || !validDate(sim.starts_at) || !validDate(sim.finishes_at) ||
+      !Number.isSafeInteger(sim.duration_seconds) || sim.duration_seconds < 1 ||
+      !range(sim.time_scale, Number.MIN_VALUE, 1_000_000) || !range(sim.failure_probability, 0, 1) ||
+      !isObject(sim.samples) || !range(sim.samples.duration, 0, 1 - Number.EPSILON) ||
+      !range(sim.samples.outcome, 0, 1 - Number.EPSILON) ||
+      (sim.samples.incident !== undefined && !range(sim.samples.incident, 0, 1 - Number.EPSILON)) ||
+      sim.outcome !== (sim.samples.outcome < sim.failure_probability ? 'failed' : 'succeeded')) fail();
+  const created = Date.parse(task.created_at);
+  const start = Date.parse(sim.starts_at);
+  const end = Date.parse(sim.finishes_at);
+  if (!Number.isSafeInteger(sim.wall_duration_ms) || sim.wall_duration_ms < 1 ||
+      sim.wall_duration_ms !== Math.max(1, Math.ceil(sim.duration_seconds * 1000 / sim.time_scale)) ||
+      end - created !== sim.wall_duration_ms || start !== created + Math.floor(sim.wall_duration_ms * 0.05)) fail();
+  let previous = start;
+  let skipped = false;
+  const active = [];
+  for (const stage of task.stages) {
+    if (!isObject(stage) || typeof stage.name !== 'string' || !stage.name || typeof stage.description !== 'string' ||
+        !['succeeded', 'failed', 'skipped'].includes(stage.outcome)) fail();
+    if (stage.outcome === 'skipped') {
+      skipped = true;
+      if (stage.starts_at !== null || stage.ends_at !== null) fail();
+      continue;
+    }
+    if (skipped || !validDate(stage.starts_at) || !validDate(stage.ends_at) ||
+        Date.parse(stage.starts_at) !== previous || Date.parse(stage.ends_at) < previous) fail();
+    previous = Date.parse(stage.ends_at);
+    active.push(stage);
+  }
+  if (!active.length || previous !== end || active.at(-1).outcome !== sim.outcome ||
+      active.slice(0, -1).some(s => s.outcome !== 'succeeded') ||
+      (sim.outcome === 'succeeded' && skipped)) fail();
+  if (sim.outcome === 'failed') {
+    if (!isObject(task.error) || typeof task.error.code !== 'string' || !task.error.code ||
+        typeof task.error.message !== 'string' || !task.error.message || task.error.stage !== active.at(-1).name) fail();
+  } else if (task.error !== null) fail();
+  if (Object.hasOwn(task, 'runtime_incident')) {
+    const incident = task.runtime_incident;
+    if (sim.outcome !== 'failed' || !isObject(incident) || !validDate(incident.occurred_at) ||
+        typeof incident.retryable !== 'boolean' ||
+        Date.parse(incident.occurred_at) < Date.parse(active.at(-1).starts_at) || Date.parse(incident.occurred_at) >= end) fail();
+  }
+}
+
+export function validateTimeline(timeline, task, file) {
+  let last = Date.parse(task.created_at);
+  const end = Date.parse(task.simulation.finishes_at);
+  const stages = new Set(['queue', 'task', ...task.stages.map(s => s.name)]);
+  let incidentLogs = 0;
+  if (!Array.isArray(timeline) || timeline.length < 3 || !timeline.every((event, i) => {
+    if (!isObject(event) || event.seq !== i + 1 || !validDate(event.timestamp) ||
+        typeof event.message !== 'string' || !event.message || !stages.has(event.stage) ||
+        !['info', 'warn', 'error'].includes(event.level)) return false;
+    const time = Date.parse(event.timestamp);
+    if (time < last || time > end) return false;
+    if (task.runtime_incident && event.level === 'error' && event.stage === task.error.stage &&
+        event.timestamp === task.runtime_incident.occurred_at) incidentLogs++;
+    last = time;
+    return true;
+  }) || last !== end || (task.runtime_incident && incidentLogs !== 1)) {
+    throw new SimError('DATA_ERROR', `Invalid timeline: ${file}`);
+  }
+}

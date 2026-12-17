@@ -1,0 +1,362 @@
+import { isAbsolute, join } from "node:path";
+import { artifactPromptSummaryItemsForContextExposure, canExposePersistentContext, modelVisibleArtifactRefsForContextExposure, modelVisibleHandlerResultForContextExposure } from "../../context-exposure.js";
+import { compileJsonSchemaValueValidator } from "../../node/index.js";
+import { compactJsonBlockWithSource, compactJsonSchemaBlockWithSource, compactPreviousOutputBlock, headTailPreviewText, previousOutputMetadata, promptSourceLocation, safeJsonStringify } from "../../prompt-preview.js";
+import { promptSectionBlock } from "../../prompt-sections.js";
+import { preparePromptJsonSource } from "../../prompt-source-file.js";
+import { runAiJsonProtocol } from "../ai-json-protocol.js";
+import { err, ok } from "../errors.js";
+import { isJsonValue } from "../json.js";
+import { nodeAiRepairPolicyLines, nodeAiSystemPolicyLines } from "../prompt-policy.js";
+export async function analyzeAndValidateOutputStage(input) {
+    if (input.attempt.handler_result?.status !== "success") {
+        return {
+            status: "failed",
+            error: {
+                code: "output_analysis.handler_not_successful",
+                message: "Output analysis requires a successful HandlerResult"
+            }
+        };
+    }
+    const schema = input.node.definition.output;
+    if (schema === undefined) {
+        return {
+            status: "resolved",
+            step_output: input.attempt.handler_result.output ?? {},
+            source_summary: { source: "handler_result_direct" },
+            agent_session_ids: [],
+            repair_count: 0
+        };
+    }
+    const validator = compileJsonSchemaValueValidator(schema);
+    if (!validator.ok) {
+        return {
+            status: "failed",
+            error: {
+                code: "output_analysis.schema_compile_failed",
+                message: validator.error.message,
+                issues: validator.error.issues
+            }
+        };
+    }
+    const directOutput = input.attempt.handler_result.output;
+    if (directOutput !== undefined && isJsonValue(directOutput)) {
+        const directValidation = validator.value.validate(directOutput);
+        if (directValidation.ok) {
+            return {
+                status: "resolved",
+                step_output: directOutput,
+                source_summary: { source: "handler_result_direct" },
+                agent_session_ids: [],
+                repair_count: 0
+            };
+        }
+    }
+    if (!input.capabilities.has(input.capability_ref)) {
+        return {
+            status: "failed",
+            error: {
+                code: "output_analysis.capability_missing",
+                message: `Output analysis requires ${input.capability_ref} when HandlerResult.output does not satisfy the Node output schema`
+            }
+        };
+    }
+    const aiCallRefs = [];
+    const promptSources = await prepareOutputAnalysisPromptSources(input);
+    const durableEvidence = outputAnalysisDurableEvidenceSummary(input, promptSources);
+    const initialPrompt = buildOutputAnalysisPrompt(input, schema, promptSources);
+    const ai = await runAiJsonProtocol({
+        capabilities: input.capabilities,
+        capability_ref: input.capability_ref,
+        coding_agent: input.coding_agent,
+        context: input.call_context,
+        initial_prompt: initialPrompt,
+        max_repair_attempts: input.max_repair_attempts,
+        allow_needs_human: false,
+        validate_resolved_value(value) {
+            const validation = validator.value.validate(value);
+            if (validation.ok)
+                return ok(undefined);
+            return err({
+                code: "output_analysis.value_schema_invalid",
+                message: validation.error.message,
+                issues: validation.error.issues
+            });
+        },
+        build_repair_prompt({ validation_error, previous_output, previous_output_source }) {
+            return [
+                "Your previous Ariadne Node output response was invalid.",
+                `Validation error: ${validation_error.message}`,
+                ...nodeAiSystemPolicyLines({
+                    stage: "output_analysis",
+                    allow_needs_human: false,
+                    value_contract: "the selected Node output JSON that satisfies the Node output schema",
+                    objective_runtime_enabled: input.call_context.objective_runtime_enabled,
+                    context_exposure: input.call_context.context_exposure
+                }),
+                ...nodeAiRepairPolicyLines({ allow_needs_human: false }),
+                ...outputAnalysisDurableEvidenceRuleLines(canExposePersistentContext(input.call_context)),
+                "Repair only the selected Node output JSON. Do not choose another Node, execute work, invent facts, or discard task-relevant HandlerResult content to satisfy the schema.",
+                "Return only the required JSON envelope.",
+                canExposePersistentContext(input.call_context) ? "Referenced durable evidence:" : "Visible artifact evidence:",
+                durableEvidence.text,
+                "Original output analysis context:",
+                initialPrompt,
+                "Previous output metadata:",
+                safeJsonStringify(previousOutputMetadata(previous_output, PREVIOUS_OUTPUT_PREVIEW_CHARS, previous_output_source)),
+                `Previous output:\n${compactPreviousOutputBlock(previous_output, PREVIOUS_OUTPUT_PREVIEW_CHARS, previous_output_source)}`
+            ].join("\n\n");
+        },
+        on_ai_call: input.record_ai_call === undefined ? undefined : async (call) => {
+            const ref = await input.record_ai_call?.(call);
+            if (ref !== undefined)
+                aiCallRefs.push(ref);
+        }
+    });
+    if (!ai.ok) {
+        return {
+            status: "failed",
+            ...(aiCallRefs.length === 0 ? {} : { ai_call_refs: aiCallRefs }),
+            error: {
+                code: "output_analysis.ai_failed",
+                message: ai.error.message,
+                details: ai.error.details,
+                issues: ai.error.issues
+            }
+        };
+    }
+    if (ai.value.status === "needs_human") {
+        return {
+            status: "failed",
+            error: {
+                code: "output_analysis.ai_needs_human_unsupported",
+                message: "output_analysis does not accept needs_human from AI output",
+                details: { question: ai.value.question }
+            },
+            agent_session_ids: ai.value.agent_session_ids,
+            repair_count: ai.value.repair_count,
+            ...(aiCallRefs.length === 0 ? {} : { ai_call_refs: aiCallRefs })
+        };
+    }
+    return {
+        status: "resolved",
+        step_output: ai.value.value,
+        source_summary: {
+            source: "ai",
+            artifact_count: input.attempt.artifact_refs.length
+        },
+        agent_session_ids: ai.value.agent_session_ids,
+        repair_count: ai.value.repair_count,
+        ...(aiCallRefs.length === 0 ? {} : { ai_call_refs: aiCallRefs })
+    };
+}
+const NODE_TEXT_PREVIEW_CHARS = 4_000;
+const NODE_JSON_PREVIEW_CHARS = 12_000;
+const NODE_SCHEMA_PREVIEW_CHARS = 12_000;
+const PREVIOUS_OUTPUT_PREVIEW_CHARS = 12_000;
+function buildOutputAnalysisPrompt(input, schema, promptSources = {}) {
+    const { handlerResultSource, artifactRefsSource } = outputAnalysisPromptSourceRefs(input, promptSources);
+    const objectiveRuntimeEnabled = input.call_context.objective_runtime_enabled !== false;
+    const exposePersistentContext = canExposePersistentContext(input.call_context);
+    const handlerResultPromptMaterial = modelVisibleHandlerResultForContextExposure(input.attempt.handler_result, input.call_context);
+    const artifactRefsPromptMaterial = modelVisibleArtifactRefsForContextExposure(input.attempt.artifact_refs, input.call_context);
+    return [
+        "You are Ariadne Runtime's Node output analyzer.",
+        ...nodeAiSystemPolicyLines({
+            stage: "output_analysis",
+            allow_needs_human: false,
+            value_contract: "the selected Node output JSON that satisfies the Node output schema",
+            objective_runtime_enabled: input.call_context.objective_runtime_enabled,
+            context_exposure: input.call_context.context_exposure
+        }),
+        promptSectionBlock("Stage task", [
+            "Your only job is to produce the selected Node output JSON. Do not execute the task, modify files, or choose another Node.",
+            exposePersistentContext
+                ? "Reference paths are for reading/reference only. Only read artifact files explicitly listed as allowed."
+                : "Use only inline HandlerResult, ArtifactRefs, schema summaries, and appended compact context; do not try to inspect hidden sources.",
+            objectiveRuntimeEnabled
+                ? "Validate semantic fit against the current execution goal and explicit constraints from the appended Ariadne context. Do not turn a schema-shaped HandlerResult into a successful task result if it contradicts those constraints."
+                : "Validate semantic fit against the selected Node task boundary and explicit constraints from the appended Ariadne context. Do not turn a schema-shaped HandlerResult into a successful task result if it contradicts those constraints.",
+            ...outputAnalysisDurableEvidenceRuleLines(exposePersistentContext)
+        ]),
+        promptSectionBlock("Stage output contract", [
+            "Return JSON only using this envelope: {\"status\":\"resolved\",\"value\":{},\"question\":\"\"}. status=needs_human is not allowed in this internal support stage."
+        ]),
+        promptSectionBlock("Stage materials", [
+            `Selected Node: ${input.node.canonical_ref}`,
+            `Node description: ${previewTextWithSource(input.node.definition.description, NODE_TEXT_PREVIEW_CHARS, exposePersistentContext ? nodeDefinitionFieldSource(input.node, "description") : undefined)}`,
+            `Step ID: ${input.step.step_id}`,
+            `Attempt ID: ${input.attempt.attempt_id}`,
+            `Handler ref: ${input.attempt.handler_ref}`,
+            exposePersistentContext ? `HandlerResult source: ${sourceLabel(handlerResultSource)}` : undefined,
+            `HandlerResult:\n${compactJsonBlockWithSource(handlerResultPromptMaterial, {
+                max_chars: NODE_JSON_PREVIEW_CHARS,
+                source: exposePersistentContext ? handlerResultSource : undefined
+            })}`,
+            exposePersistentContext ? `ArtifactRefs source: ${sourceLabel(artifactRefsSource)}` : undefined,
+            `ArtifactRefs:\n${compactJsonBlockWithSource(artifactRefsPromptMaterial, {
+                max_chars: NODE_JSON_PREVIEW_CHARS,
+                source: exposePersistentContext ? artifactRefsSource : undefined
+            })}`,
+            `Node output schema:\n${compactJsonSchemaBlockWithSource(schema, {
+                max_chars: NODE_SCHEMA_PREVIEW_CHARS,
+                source: exposePersistentContext ? nodeSchemaSource(input.node, "output") : undefined
+            })}`
+        ])
+    ].join("\n\n");
+}
+function outputAnalysisDurableEvidenceRuleLines(exposePersistentContext) {
+    return exposePersistentContext
+        ? [
+            "For output_analysis, returning needs_human is invalid. Resolve the selected Node output from HandlerResult, durable sources, and relevant artifacts, or let validation fail after repair is exhausted.",
+            "If HandlerResult is truncated:",
+            "1. Read the referenced HandlerResult source field first.",
+            "2. If still insufficient, read artifact_refs named final_message or raw_result.",
+            "3. Use the full durable result to produce the selected Node output JSON.",
+            "4. Do not ask the user from output_analysis; unresolved evidence must remain an internal validation failure."
+        ]
+        : [
+            "For output_analysis, returning needs_human is invalid. Resolve the selected Node output from visible HandlerResult, visible ArtifactRefs, and inline compact context only, or let validation fail after repair is exhausted.",
+            "If visible HandlerResult content is insufficient, preserve uncertainty in the resolved value and let validation fail rather than inventing hidden evidence."
+        ];
+}
+function outputAnalysisDurableEvidenceSummary(input, promptSources) {
+    const exposePersistentContext = canExposePersistentContext(input.call_context);
+    const { handlerResultSource, artifactRefsSource } = outputAnalysisPromptSourceRefs(input, promptSources);
+    const relevantArtifacts = input.attempt.artifact_refs.filter((artifact) => isOutputAnalysisRelevantArtifactName(artifact.name));
+    const artifactLines = exposePersistentContext
+        ? relevantArtifacts.map((artifact) => {
+            const location = artifactLocation(input.call_context, artifact.value);
+            return `- ${artifact.name}: ${location ?? artifact.value}`;
+        })
+        : artifactPromptSummaryItemsForContextExposure(relevantArtifacts, input.call_context).map((artifact) => {
+            return `- ${artifact.name}${artifact.kind === undefined ? "" : ` (${artifact.kind})`}`;
+        });
+    return {
+        text: [
+            ...(exposePersistentContext
+                ? [`HandlerResult source: ${sourceLabel(handlerResultSource)}`, `ArtifactRefs source: ${sourceLabel(artifactRefsSource)}`]
+                : []),
+            artifactLines.length > 0
+                ? ["Relevant artifact_refs:", ...artifactLines].join("\n")
+                : "Relevant artifact_refs: none named final_message, raw_result, result, manifest, report, or schema."
+        ].join("\n")
+    };
+}
+function outputAnalysisPromptSourceRefs(input, promptSources) {
+    const attemptSource = attemptFileSource(input.call_context, input.attempt.attempt_id);
+    return {
+        handlerResultSource: sourceField(attemptSource, "handler_result") ?? promptSources.handler_result,
+        artifactRefsSource: sourceField(attemptSource, "artifact_refs") ?? promptSources.artifact_refs
+    };
+}
+function isOutputAnalysisRelevantArtifactName(name) {
+    const normalized = name.toLowerCase();
+    return (normalized === "final_message" ||
+        normalized === "raw_result" ||
+        normalized.includes("result") ||
+        normalized.includes("manifest") ||
+        normalized.includes("report") ||
+        normalized.includes("schema"));
+}
+function artifactLocation(context, value) {
+    if (isAbsolute(value))
+        return value;
+    if (context.session_root === undefined)
+        return undefined;
+    return join(context.session_root, value);
+}
+async function prepareOutputAnalysisPromptSources(input) {
+    if (!canExposePersistentContext(input.call_context))
+        return {};
+    if (input.call_context.session_root !== undefined)
+        return {};
+    const [handlerResultSource, artifactRefsSource] = await Promise.all([
+        preparePromptJsonSource({
+            value: input.attempt.handler_result,
+            session_id: input.call_context.ariadne_session_id,
+            stage: "output_analysis",
+            name: `${input.step.step_id}_${input.attempt.attempt_id}_handler_result`,
+            field: "handler_result",
+            preview_limit: NODE_JSON_PREVIEW_CHARS,
+            read_hint: "Temporary prompt source containing the full HandlerResult for this output analysis prompt; read it if the inline head/tail preview omits relevant middle content."
+        }),
+        preparePromptJsonSource({
+            value: input.attempt.artifact_refs,
+            session_id: input.call_context.ariadne_session_id,
+            stage: "output_analysis",
+            name: `${input.step.step_id}_${input.attempt.attempt_id}_artifact_refs`,
+            field: "artifact_refs",
+            preview_limit: NODE_JSON_PREVIEW_CHARS,
+            read_hint: "Temporary prompt source containing the full ArtifactRefs list for this output analysis prompt; read it if the inline head/tail preview omits relevant middle content."
+        })
+    ]);
+    return {
+        handler_result: handlerResultSource,
+        artifact_refs: artifactRefsSource
+    };
+}
+function attemptFileSource(context, attemptId) {
+    if (!canExposePersistentContext(context))
+        return undefined;
+    return context.session_root === undefined ? undefined : { path: `${context.session_root}/attempts/${safePathSegment(attemptId)}/attempt.json` };
+}
+function nodeDefinitionFieldSource(node, field) {
+    const source = nodeDefinitionSource(node);
+    if (source === undefined)
+        return undefined;
+    return {
+        ...source,
+        field,
+        read_hint: "Read this field in the Node definition for the full original value."
+    };
+}
+function nodeSchemaSource(node, schema) {
+    const schemaPath = node.schema_paths?.[schema];
+    if (schemaPath !== undefined) {
+        return {
+            path: schemaPath,
+            read_hint: `Read this schema file for the full original Node ${schema} schema.`
+        };
+    }
+    return nodeDefinitionFieldSource(node, schema);
+}
+function nodeDefinitionSource(node) {
+    if (node.definition_path !== undefined) {
+        return {
+            path: node.definition_path,
+            read_hint: "Read the Node definition file for the full original value."
+        };
+    }
+    if (node.resource_dir !== undefined) {
+        return {
+            directory: node.resource_dir,
+            read_hint: "Read the Node definition in this directory for the full original value."
+        };
+    }
+    return undefined;
+}
+function sourceField(source, field) {
+    if (source === undefined)
+        return undefined;
+    return {
+        ...source,
+        field,
+        read_hint: "Read this field in attempt.json for the full original value."
+    };
+}
+function sourceLabel(source) {
+    if (source === undefined)
+        return "source path unavailable in this prompt";
+    const location = promptSourceLocation(source);
+    if (location === undefined)
+        return "source path unavailable in this prompt";
+    const field = source.field === undefined ? "" : ` field=${source.field}`;
+    return `${location}${field}`.trim();
+}
+function previewTextWithSource(value, limit, source) {
+    return headTailPreviewText(value, { max_chars: limit, source });
+}
+function safePathSegment(value) {
+    return value.replace(/[^a-zA-Z0-9_.-]/g, "_");
+}

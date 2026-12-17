@@ -1,0 +1,128 @@
+--- baseline/mapstructure.go
++++ regression-tests/mapstructure.go
+@@ -943,37 +943,22 @@
+ 		switch v.Kind() {
+ 		// this is an embedded struct, so handle it differently
+ 		case reflect.Struct:
+-			x := reflect.New(v.Type())
+-			x.Elem().Set(v)
+-
+-			vType := valMap.Type()
+-			vKeyType := vType.Key()
+-			vElemType := vType.Elem()
+-			mType := reflect.MapOf(vKeyType, vElemType)
+-			vMap := reflect.MakeMap(mType)
+-
+-			// Creating a pointer to a map so that other methods can completely
+-			// overwrite the map if need be (looking at you decodeMapFromMap). The
+-			// indirection allows the underlying map to be settable (CanSet() == true)
+-			// where as reflect.MakeMap returns an unsettable map.
+-			addrVal := reflect.New(vMap.Type())
+-			reflect.Indirect(addrVal).Set(vMap)
+-
+-			err := d.decode(keyName, x.Interface(), reflect.Indirect(addrVal))
+-			if err != nil {
++			if err := d.decodeMapFromStructValue(keyName, v, valMap, squash); err != nil {
+ 				return err
+ 			}
+ 
+-			// the underlying map may have been completely overwritten so pull
+-			// it indirectly out of the enclosing value.
+-			vMap = reflect.Indirect(addrVal)
+-
+-			if squash {
+-				for _, k := range vMap.MapKeys() {
+-					valMap.SetMapIndex(k, vMap.MapIndex(k))
+-				}
+-			} else {
+-				valMap.SetMapIndex(reflect.ValueOf(keyName), vMap)
++		case reflect.Ptr:
++			// A non-nil pointer to a struct whose type carries configuration
++			// tags is recursively converted to a map, with the inner tags
++			// determining the keys. This preserves the nested key names instead
++			// of leaving the raw pointer behind.
++			if v.IsNil() || v.Elem().Kind() != reflect.Struct || !hasConfigTags(v.Elem().Type(), d.config.TagName) {
++				valMap.SetMapIndex(reflect.ValueOf(keyName), v)
++				continue
++			}
++
++			if err := d.decodeMapFromStructValue(keyName, v.Elem(), valMap, false); err != nil {
++				return err
+ 			}
+ 
+ 		default:
+@@ -983,6 +968,46 @@
+ 
+ 	if val.CanAddr() {
+ 		val.Set(valMap)
++	}
++
++	return nil
++}
++
++// decodeMapFromStructValue decodes a struct field into a nested map when
++// decoding a struct to a map. The keys of the resulting map follow the
++// struct's field tags.
++func (d *Decoder) decodeMapFromStructValue(name string, v reflect.Value, valMap reflect.Value, squash bool) error {
++	x := reflect.New(v.Type())
++	x.Elem().Set(v)
++
++	vType := valMap.Type()
++	vKeyType := vType.Key()
++	vElemType := vType.Elem()
++	mType := reflect.MapOf(vKeyType, vElemType)
++	vMap := reflect.MakeMap(mType)
++
++	// Creating a pointer to a map so that other methods can completely
++	// overwrite the map if need be (looking at you decodeMapFromMap). The
++	// indirection allows the underlying map to be settable (CanSet() == true)
++	// where as reflect.MakeMap returns an unsettable map.
++	addrVal := reflect.New(vMap.Type())
++	reflect.Indirect(addrVal).Set(vMap)
++
++	err := d.decode(name, x.Interface(), reflect.Indirect(addrVal))
++	if err != nil {
++		return err
++	}
++
++	// the underlying map may have been completely overwritten so pull
++	// it indirectly out of the enclosing value.
++	vMap = reflect.Indirect(addrVal)
++
++	if squash {
++		for _, k := range vMap.MapKeys() {
++			valMap.SetMapIndex(k, vMap.MapIndex(k))
++		}
++	} else {
++		valMap.SetMapIndex(reflect.ValueOf(name), vMap)
+ 	}
+ 
+ 	return nil
+@@ -1451,6 +1476,27 @@
+ 	return false
+ }
+ 
++// hasConfigTags reports whether the given struct type has any exported field
++// tagged with tagName. It is used when decoding a struct to a map to decide
++// whether a non-nil struct pointer should be expanded into a nested map.
++func hasConfigTags(t reflect.Type, tagName string) bool {
++	if t.Kind() != reflect.Struct {
++		return false
++	}
++
++	for i := 0; i < t.NumField(); i++ {
++		f := t.Field(i)
++		if f.PkgPath != "" {
++			continue
++		}
++		if f.Tag.Get(tagName) != "" {
++			return true
++		}
++	}
++
++	return false
++}
++
+ func getKind(val reflect.Value) reflect.Kind {
+ 	kind := val.Kind()
+ 

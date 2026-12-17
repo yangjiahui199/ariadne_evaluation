@@ -1,0 +1,1 @@
+已收到。背景已记录：struct→map 转换需保留参与映射的指针字段内部键名，后续改动仅限 `mapstructure.go` 的 struct→map 路径、`mapstructure_test.go` 与 `README.md`，不引入依赖、不改反向解码规则，保持其他行为不变。等待后续指令。

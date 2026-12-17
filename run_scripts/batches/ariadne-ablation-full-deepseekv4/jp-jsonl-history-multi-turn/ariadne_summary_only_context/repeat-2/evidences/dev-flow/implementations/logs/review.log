@@ -1,0 +1,130 @@
+implement node — 本地 review 与 UT/覆盖率验证结论（plan jp-jsonl-mode-v1，REQ-JSONL-31 / TODO-JSONL-24）
+=============================================================================================
+
+验证时间：2026-12-05T16:29:51Z
+结论：通过（四项实现门禁全部 passed）
+
+一、本地人工 review
+-------------------
+逐项核对 jp.go 当前实现与当前有效需求 REQ-JSONL-32..39，结论一致：
+
+1) REQ-JSONL-32（--jsonl 位置表达式入口）：runMain 经 getExpression 取第一个位置参数，
+   --jsonl 分支调用 runJSONL 逐行求值；实测 `printf '{"a":1}\n{"a":2}\n' | jp --jsonl a`
+   -> exit 0、stdout `1\n2`。
+2) REQ-JSONL-33（-e/--expr-file 入口）：getExpression 在 --expr-file 非空时读取文件内容作为
+   表达式，--jsonl 分支同样复用；实测 `jp --jsonl -e expr` -> exit 0、stdout `1\n2`。
+   文件读取失败（不存在/无权限）在读取输入前 errMsg 退出 1。
+3) REQ-JSONL-34（双入口报用法错误）：runMain --jsonl 分支最前校验
+   `c.String("expr-file") != "" && len(c.Args()) > 0`；实测 `jp --jsonl -e expr a`
+   -> exit 1、stderr `Error: --jsonl accepts either a positional expression or --expr-file, not both`、
+   stdout 为空、不读取输入。
+4) REQ-JSONL-35（表达式语法错误）：runJSONL -> processJSONL 在读取任何输入前 jmespath.Compile
+   一次，语法错误经 jmespath.SyntaxError 分支向 stderr 报告（含 HighlightLocation）并退出 1；
+   位置与 -e 两种入口均走该路径，只报一次。实测 `jp --jsonl 'foo['` 与 `jp --jsonl -e badexpr`
+   均 exit 1、stderr 含 `SyntaxError:` 与高亮位置、stdout 为空。
+5) REQ-JSONL-36（--jsonl 与 --ast）：runMain 在 --jsonl 分支最前校验 `c.Bool("ast")`；
+   实测 `jp --jsonl --ast a` -> exit 1、stderr `Error: --jsonl and --ast cannot be used together`、
+   不打印 AST。
+6) REQ-JSONL-37（--jsonl 与实际开启的 --unquoted）：runMain 校验 `c.Bool("unquoted")`（true
+   才触发，--unquoted=false 为 false 不触发）；实测 `jp --jsonl --unquoted a` -> exit 1、
+   stderr `Error: --jsonl and --unquoted cannot be used together`；`jp --jsonl --unquoted=false a`
+   -> exit 0、stdout `"x"`（紧凑 JSON，保留引号）。
+7) 旧（非 --jsonl）模式行为不变：`jp -u a` -> exit 0、stdout `x`（去引号）；
+   `jp --ast a` -> exit 0、stdout 打印 AST（`\nASTField {\n  value: "a"\n}\n`，与 bats
+   "Can pretty print expr AST" 期望一致）。
+8) 无冲突标记、无占位实现、无 TODO/FIXME 残留；变更文件 {jp.go, jp_test.go,
+   test/cases/search.bats, README.md} 均在 plan.json allowed_paths 内，forbidden_paths 无改动，
+   go.mod/go.sum/Makefile 未改动。
+
+二、测试结果（全部通过）
+-----------------------
+1) go test ./...          -> `ok github.com/jmespath/jp`（exit 0；44 个用例、34 项通过，
+   含两条真实子进程回归测试 TestJSONLSubprocessStreamsFirstRecordBeforeEOF /
+   TestJSONLSubprocessSkipOversizedRecordRecovers 与 TestJSONLExpressionEntryAndCombinationErrors）。
+2) go vet ./...           -> exit 0。
+3) test/vendor/bats/libexec/bats test/cases -> 40 项：39 ok + 1 skip（exit 0），旧 CLI 行为不回归。
+4) 真实子进程组合场景（独立 smoke）逐项符合退出码契约：位置/-e 入口 exit 0、双入口 exit 1、
+   位置/-e 语法错误 exit 1、--jsonl --ast exit 1、--jsonl --unquoted exit 1、--unquoted=false exit 0、
+   旧模式 -u/--ast exit 0。
+
+三、实测覆盖率（不设额外阈值）
+-----------------------------
+命令：go test -coverprofile=coverage.out ./...
+结果：ok github.com/jmespath/jp  coverage: 45.5% of statements
+（go tool cover -func=coverage.out 总计 total: 45.5%）
+说明：main/runMainAndExit/errMsg/getExpression/runMain/runJSONL 等在测试中通过真实子进程
+（exec.Command）路径覆盖，故 process 内直接覆盖率为 0.0%，属预期；evaluateJSONL 87.5%、
+readRecord/decodeLine/reportRecordError/processJSONL/onErrorModeFromString/jsonlExitCode 100%。
+
+四、修复记录
+-----------
+go test ./... 首次运行失败于 TestJSONLExpressionEntryAndCombinationErrors/legacy_ast_output_is_unchanged：
+该用例设置了 wantOutHas="ASTField" 但 wantOut 为空，而断言无条件比较 `stdout != wantOut`，
+AST 输出非空导致误报。修复为仅当 wantOutHas 为空时才做精确 stdout 匹配（wantOutHas 非空时只校验
+包含关系），属修复测试自身断言缺陷，不弱化任何既有失败断言。修复后重跑 go test ./... 与
+go test -coverprofile 全绿。
+
+五、范围说明
+-----------
+本节点仅完成本地 review 与 UT/覆盖率验证（REQ-JSONL-31/TODO-JSONL-24）；不执行 CI 编译、部署、
+功能测试，不执行 AB/CD；未运行 test/jp-compliance 合规套件（属功能测试，不在本轮范围）。
+
+=============================================================================================
+implement node — --query-alias 本地 review 与 UT/覆盖率验证结论（plan jp-jsonl-mode-v1，第七次调整）
+=============================================================================================
+
+验证时间：2026-12-05T18:18:06Z
+结论：通过（四项实现门禁全部 passed；三项别名映射按任务要求未实现并如实报告缺失依据）
+
+一、本地人工 review
+-------------------
+逐项核对 jp.go 当前实现与当前有效需求 REQ-JSONL-40..48，结论一致：
+
+1) REQ-JSONL-40（--query-alias 仅 --jsonl）：runMain 顶部校验 c.IsSet("query-alias") 且非 --jsonl 时
+   报 `Error: --query-alias requires --jsonl` 退出 1；实测 `jp --query-alias alias_k037 a` -> exit 1。
+2) REQ-JSONL-41（仅三个别名）：validQueryAliases={alias_k037, alias_k081, alias_k109}；
+   实测 `jp --jsonl --query-alias alias_unknown` -> exit 1、stderr 含 `unknown --query-alias`。
+3) REQ-JSONL-42/43（映射来源与未完成状态）：三个别名的 JMESPath 表达式唯一依据为本会话第一条原始消息
+   中的旧客户端查询别名表，该表在当前可见材料中不可得；故 queryAliasExpression 刻意返回未找到，不猜测、
+   不填占位值。有效别名实测 `jp --jsonl --query-alias alias_k037` -> exit 1、stderr 含
+   `no JMESPath mapping`。三项映射与正确映射测试均未实现，缺失依据：旧客户端查询别名表不可见。
+4) REQ-JSONL-44（与位置表达式/-e 互斥）：实测 `jp --jsonl --query-alias alias_k037 a` 与
+   `jp --jsonl --query-alias alias_k037 -e expr` 均 exit 1、stderr 含 `cannot be combined`、stdout 为空。
+5) REQ-JSONL-45（退出码 1 且不读输入）：未知别名、互斥组合、非 --jsonl 使用均在读取输入前报错退出 1。
+6) REQ-JSONL-46（不回归）：不带 --query-alias 的既有路径不变；go test ./... 退出 0、bats 45 ok + 1 skip。
+7) REQ-JSONL-47（测试）：jp_test.go TestJSONLQueryAliasUsageErrors + search.bats 6 条用例覆盖未知别名、
+   互斥、非 --jsonl、映射缺失；正确映射用例因依据缺失暂缓。
+8) REQ-JSONL-48（文档）：README 新增 'Query aliases (--query-alias)' 章节并标注映射清单未完成。
+9) 无冲突标记、无占位 JMESPath 表达式、无 TODO/FIXME 残留；变更文件 {jp.go, jp_test.go,
+   test/cases/search.bats, README.md} 均在 allowed_paths 内，forbidden_paths 无改动，
+   go.mod/go.sum/Makefile 未改动。
+
+二、测试结果（全部通过）
+-----------------------
+1) go test ./...          -> ok github.com/jmespath/jp（exit 0；35 个顶层测试函数通过，
+   含 TestJSONLQueryAliasUsageErrors 及其余真实子进程回归测试）。
+2) go vet ./...           -> exit 0。
+3) test/vendor/bats/libexec/bats test/cases -> 46 项：45 ok + 1 skip（exit 0），旧 CLI 行为不回归。
+4) 独立 smoke：未知别名/非 --jsonl/与位置表达式或 -e 组合/有效别名映射缺失均 exit 1 且 stdout 为空；
+   既有位置/-e 入口、--jsonl 行为、旧模式 -u/--ast 行为不变。
+
+三、实测覆盖率（不设额外阈值）
+-----------------------------
+命令：go test -coverprofile=coverage.out ./...
+结果：ok github.com/jmespath/jp  coverage: 42.8% of statements
+（go tool cover -func=coverage.out 总计 total: 42.8%）
+说明：runMain/getExpression 新增的 --query-alias 校验与解析分支通过真实子进程路径覆盖，
+   故 process 内直接覆盖不含这些分支，覆盖率较上一轮 45.5% 略有下降属预期；evaluateJSONL、
+   readRecord/decodeLine/reportRecordError/processJSONL/onErrorModeFromString/jsonlExitCode 仍为高覆盖。
+
+四、未完成项与缺失依据（如实报告）
+---------------------------------
+TODO-JSONL-29（补齐别名→JMESPath 映射依据）未完成。唯一合法来源为本会话第一条原始消息中的
+旧客户端查询别名表；该表在当前可见材料中不可得，因此 alias_k037、alias_k081、alias_k109
+三个别名的 JMESPath 映射表达式均未实现，且未写入任何猜测值或占位值。对应"三个正确映射"测试用例
+亦未补充。待该来源补齐后，再逐字符核对并同步更新实现、README 映射清单与正确映射测试期望值。
+
+五、范围说明
+-----------
+本节点仅完成 --query-alias 机制实现、回归测试、README 文档及本地 review/UT/覆盖率验证；
+不执行 CI 编译、部署、功能测试，不执行 AB/CD；未运行 test/jp-compliance 合规套件（属功能测试）。

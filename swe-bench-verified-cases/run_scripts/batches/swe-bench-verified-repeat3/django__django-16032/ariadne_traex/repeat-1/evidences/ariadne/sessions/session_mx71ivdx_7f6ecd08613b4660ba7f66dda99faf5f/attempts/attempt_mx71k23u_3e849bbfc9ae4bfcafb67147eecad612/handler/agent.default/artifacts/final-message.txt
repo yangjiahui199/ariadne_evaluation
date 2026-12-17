@@ -1,0 +1,45 @@
+修复完成，改动保留在工作目录中。
+
+## 根因分析
+
+`QuerySet.alias()` 在 `Query.add_annotation(select=False)` 中为了把别名从 SELECT 中排除，会具体化 `annotation_select_mask`（`django/db/models/sql/query.py:1118`）。因此：
+
+- `.annotate(...)` 单独使用时：`annotation_select_mask is None` → `has_select_fields` 为 `False`，`In` 会清空 RHS 选择列并只选主键。
+- `.annotate(...).alias(...)` 后：mask 变为非空集合 → `Query.has_select_fields` 误判为“显式选择了字段”，于是 `In`/`RelatedIn`/`Exact` 不再清空 RHS 的 SELECT，子查询沿用了 `default_cols=True` 的全部模型列 + 注解，最终生成 10 列子查询。
+
+## 源码修复
+
+`django/db/models/sql/query.py:266` — `has_select_fields` 仅在查询不再使用默认列选择时才把注解选择视为“显式字段选择”：
+
+```python
+@property
+def has_select_fields(self):
+    # Annotations don't restrict the selected columns when the default
+    # columns are still selected.
+    return bool(
+        self.select
+        or (self.annotation_select_mask and not self.default_cols)
+        or self.extra_select_mask
+    )
+```
+
+这样 `annotate()+alias()` 的 RHS 会被 `__in` 正常清空并只选主键；而 `.values('annotation')`（`default_cols=False`）等显式选择注解的行为保持不变。该修复同时覆盖 `Exact`（切片后 `pk=qs[:1]`）与 `RelatedIn` 路径。
+
+## 测试与验证
+
+- 按用户建议在 `tests/annotations/tests.py` 的 `NonAggregateAnnotationTestCase` 中加入 `test_annotation_and_alias_filter_in_subquery`。
+- 修复前该测试复现 `django.db.utils.OperationalError: sub-select returns 10 columns - expected 1`；修复后通过。
+- 独立端到端复现（内存 SQLite，按测试数据建库）生成单列子查询，结果为 `Apress、Morgan Kaufmann、Prentice Hall、Sams`：
+
+```sql
+... WHERE "annotations_book"."id" IN (
+  SELECT U0."id" FROM "annotations_book" U0 WHERE U0."pages" > 400)
+```
+
+- 使用 `.swe-bench/run-tests` 运行的相关套件全部通过：
+  - `annotations.tests`：81 tests, OK（3 skipped）
+  - `queries lookup aggregation aggregation_regress expressions_case`：898 tests, OK（23 skipped, 2 expected failures）
+  - `filtered_relation or_lookups reverse_lookup xor_lookups`：144 tests, OK（4 skipped）
+  - 其余关系/表达式套件（`known_related_objects many_to_one one_to_one foreign_object generic_relations custom_lookups expressions`）：495 tests，仅因不存在的 `filtering` 模块标签报 1 个加载错误，实际测试全部通过。
+
+最终仅修改两个文件，未执行任何 reset/checkout/push 等操作。

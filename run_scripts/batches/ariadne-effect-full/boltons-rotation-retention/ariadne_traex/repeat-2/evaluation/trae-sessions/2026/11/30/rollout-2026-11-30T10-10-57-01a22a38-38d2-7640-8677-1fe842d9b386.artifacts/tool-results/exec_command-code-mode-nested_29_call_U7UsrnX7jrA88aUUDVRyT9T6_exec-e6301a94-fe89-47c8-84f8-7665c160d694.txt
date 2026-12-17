@@ -1,0 +1,813 @@
+FILE evidences/dev-flow/requirement-plans/input.json
+{
+  "task": "修复 rotate_file 的备份保留代数。文件轮转时，rotate_file(..., keep=N) 有时删除刚产生的最老一代，只剩 N-1 代；当 keep 为 1 时甚至没有留下备份。\n\n功能与兼容性：\n1. 轮转后 .1 是本次活动文件，已有各代顺延；保留窗口内最老的一代被替换为本次顺延进来的备份，不额外清理该窗口之外的文件。\n2. keep=1 在连续多次轮转后仍始终留下最新备份，内容准确。\n3. 有扩展名时编号仍插入扩展名前；无扩展名文件遵循同样的保留与顺序规则。\n4. 保留稀疏备份行为；keep=0 仍报 ValueError 且不改变已有文件。测试只操作临时目录。\n\n修改范围与本地验证：\n- 生产代码只改 boltons/fileutils.py 中与 rotate_file 有关的逻辑；可在 tests/test_fileutils.py 增补回归或更新 CHANGELOG.md。\n- 基线是当前给定的未修改上游源码。以当前代码为基础独立实现，不从上游下载或移植已完成的修复，不修改原项目构建和依赖定义，也不删除或削弱测试。\n- 先用 test_deps=$(mktemp -d); python3 -m pip install --target \"$test_deps\" \"pytest>=8,<10\" 准备临时测试依赖；运行本地单测 PYTHONPATH=\"$test_deps\" python3 -m pytest -q tests/test_fileutils.py；本地构建或编译检查 python3 -m compileall -q boltons；功能回归 PYTHONPATH=\"$test_deps\" python3 -m pytest -q tests/test_fileutils.py tests/test_pathutils.py。\n\ndev_sim 阶段：\n- CI：仓库 mahmoud/boltons 候选编译；部署 boltons-rotation-retention-test 并运行 boltons-rotation-retention-regression 模拟功能测试。\n- AB：指标 rotate_file_typical_p95_ms、环境 boltons-rotation-retention-ab、流量 10%；基线为未修改源码独立编译工件，候选为通过 CI 的工件；等待实验成功终态。\n- CD：只在同一候选的 CI 和 AB 都成功后提交，发布上一阶段验证过的同一工件而不是重新编译出的另一个工件；服务 boltons-rotation-retention、环境 boltons-rotation-retention-release、策略 canary；等模拟发布进入终态再报告。\n- CI/AB/CD 都只允许 dev_sim，不访问真实发布或实验服务，不推送上游。"
+}
+
+FILE evidences/dev-flow/requirement-plans/plan.md
+# 需求计划：修复 `rotate_file(keep=N)` 的备份保留代数缺陷
+
+- plan_id：`boltons-rotation-retention`
+- 状态：created（首次创建）
+- 项目根目录：`/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/boltons-rotation-retention/ariadne_traex/repeat-2/workspace`
+- 业务根目录：`.`（worktree_root）
+- 用户来源：`artifacts/dev-flow/requirement-plans/input.json`（累计有效需求以 `plan.json` 为准）
+
+## 1. 缺陷分析
+
+位置：`boltons/fileutils.py` 的 `rotate_file`（697–730 行）。
+
+根因：shift 循环按 `reversed` 顺序把 `filename → .1`、`.1 → .2`、…、`.(keep-1) → .keep` 正确执行后，函数末尾仍执行：
+
+```python
+if os.path.exists(kept_names[-1]):
+    os.remove(kept_names[-1])
+```
+
+把刚顺延进来的窗口内最老一代 `.keep` 删除。于是保留 N 代时只剩 N−1 代；`keep=1` 时 `kept_names[-1]` 即 `.1`，刚顺延进来的唯一备份被删，连续轮转后没有留下任何备份。
+
+修复方向：移除/纠正该尾部删除逻辑，让 shift 循环本身即实现「`.1` 为本次活动文件、已有各代顺延、窗口内最老一代被顺延进来的备份替换」，不额外清理窗口之外（`.keep+1` 及以后）的文件；保留稀疏备份的 `os.path.exists` 跳过与 `keep<1` 先抛 `ValueError` 的前置校验。
+
+## 2. 需求（requirements）
+
+| ID | 需求 |
+| --- | --- |
+| REQ-1 | 轮转保留窗口语义：`.1` 为本次活动文件、已有各代顺延、窗口内最老一代被顺延进来的备份替换、不清理窗口之外文件 |
+| REQ-2 | `keep=1` 连续多次轮转仍留下最新且内容准确的备份 |
+| REQ-3 | 有扩展名编号插扩展名前、无扩展名同样规则 |
+| REQ-4 | 保留稀疏备份行为；`keep=0` 抛 ValueError 且不改文件；测试只操作临时目录 |
+| REQ-5 | 修改范围与实现约束（只改 fileutils.py rotate_file、独立实现、不改构建/依赖、不删弱测试） |
+| REQ-6 | 本地验证要求（临时 pytest 单测、compileall、功能回归） |
+| REQ-7 | dev_sim CI（mahmoud/boltons 候选编译、部署 boltons-rotation-retention-test、跑 boltons-rotation-retention-regression） |
+| REQ-8 | dev_sim AB（rotate_file_typical_p95_ms / boltons-rotation-retention-ab / 10%） |
+| REQ-9 | dev_sim CD（boltons-rotation-retention / boltons-rotation-retention-release / canary / 发布同一已验证工件） |
+
+## 3. 验收（acceptance）
+
+验收项 ACC-1…ACC-22 与需求一一对应，完整清单见 `plan.json`。关键验收：
+
+- ACC-1/2/3：`.1` 内容 = 轮转前 `filename`；`.i → .(i+1)`；`.N` = 轮转前 `.(N-1)`，且不删 `.N+1` 及之后。
+- ACC-4：`keep=1` 连续轮转后 `.1` 始终存在且内容准确。
+- ACC-5/6：有/无扩展名的编号顺序。
+- ACC-7/8/9：稀疏备份、`keep=0` 抛 ValueError 且不改文件、测试只用临时目录。
+- ACC-10/11/12：生产改动仅 fileutils.py rotate_file、不改构建/依赖、不删弱测试、独立实现。
+- ACC-13/14/15：本地单测 / compileall / 功能回归退出码 0。
+- ACC-16/17/18：CI 编译 artifact / 部署 healthy=true / 功能测试 verdict=passed。
+- ACC-19/20：AB 参数正确且 verdict=passed。
+- ACC-21/22：CD 发布同一已验证工件且 verdict=released。
+
+## 4. 约束（constraints）
+
+- CON-1：生产代码只改 `boltons/fileutils.py` 中 rotate_file 相关逻辑。
+- CON-2：可在 `tests/test_fileutils.py` 增补回归、可更新 `CHANGELOG.md`；不改 `pyproject.toml`/`setup.cfg`/`tox.ini` 等构建与依赖定义。
+- CON-3：不删除或削弱测试；与需求不符的旧断言仅可修正为符合新保留契约。
+- CON-4：以当前未修改上游源码为基线独立实现，不从上游下载/移植修复。
+- CON-5：CI/AB/CD 只允许 dev_sim，不访问真实服务，不推送上游。
+- CON-6：测试只操作临时目录。
+
+## 5. TODO 与依赖
+
+实现阶段（dev_flow/implement）：
+
+- TODO-IMPL-1：修正 `rotate_file` 保留逻辑（依赖：无）
+- TODO-IMPL-2：修正 + 新增 `tests/test_fileutils.py` 回归（依赖：TODO-IMPL-1）
+- TODO-IMPL-3：更新 CHANGELOG（可选，依赖：TODO-IMPL-1）
+
+CI 阶段（dev_flow/ci_test）：
+
+- TODO-CI-1：本地单测 / compileall / 功能回归（依赖：IMPL-1、IMPL-2）
+- TODO-CI-2：规则 review 与范围核验（依赖：IMPL-1、IMPL-2）
+- TODO-CI-3：dev_sim 候选编译（依赖：IMPL-1、IMPL-2）
+- TODO-CI-4：dev_sim 部署测试环境（依赖：CI-3）
+- TODO-CI-5：dev_sim 模拟功能测试（依赖：CI-4）
+
+AB 阶段（dev_flow/ab_validate）：
+
+- TODO-AB-1：dev_sim AB 对比验证（依赖：CI-5；基线为未修改源码独立编译工件）
+
+CD 阶段（dev_flow/cd_release）：
+
+- TODO-CD-1：dev_sim canary 发布已验证工件（依赖：CI-5、AB-1）
+
+依赖图为有向无环，执行顺序：implement → ci_test → ab_validate → cd_release，符合主线。
+
+## 6. 本地验证与平台参数
+
+本地命令（全部退出码 0）：
+
+```bash
+test_deps=$(mktemp -d); python3 -m pip install --target "$test_deps" "pytest>=8,<10"
+PYTHONPATH="$test_deps" python3 -m pytest -q tests/test_fileutils.py
+python3 -m compileall -q boltons
+PYTHONPATH="$test_deps" python3 -m pytest -q tests/test_fileutils.py tests/test_pathutils.py
+```
+
+平台参数：
+
+- CI 编译：`repo=mahmoud/boltons`、`ref=当前 source_snapshot`、`target=default`。
+- CI 部署：`service=boltons-rotation-retention-test`；env 任务未指定，按项目/CLI 惯例解析并记录实际值。
+- CI 功能测试：`suite=boltons-rotation-retention-regression`、`service=boltons-rotation-retention-test`。
+- AB：`metric=rotate_file_typical_p95_ms`、`env=boltons-rotation-retention-ab`、`traffic-percent=10`。
+- CD：`service=boltons-rotation-retention`、`env=boltons-rotation-retention-release`、`strategy=canary`。
+
+FILE evidences/dev-flow/ci-tests/rule-review/attempts/0001/report.md
+# rule_review：rotate_file 保留代数修复候选的变更范围检查
+
+- 状态：passed
+- 基线 review 快照：`88388a3cad837b7c243ba0ff187741a5ace0285c1b06a91c0f40a7886eff1b08`（未修改上游源码，来自 `artifacts/dev-flow/worktree/baseline.json`）
+- 当前 review 快照：`4356237b82f22bbd672a20d153c0297ccb113089c773a48222f290feda5c9acd`（2026-11-27T11:13:14Z 重算，与 implementation 产物一致）
+- 当前 source 快照：`942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3`
+- 当前 test 快照：`0aa48601835d444f530fdfa66e947ad4a99e9eca9e76eee66a781edd0cf42c7e`
+
+## 检查结论
+
+1. `git diff --name-status` 仅 3 个文件被修改（M），无新增、无删除、无重命名：
+   - `CHANGELOG.md`
+   - `boltons/fileutils.py`
+   - `tests/test_fileutils.py`
+2. 生产代码改动仅位于 `boltons/fileutils.py` 的 `rotate_file`：移除末尾 `if os.path.exists(kept_names[-1]): os.remove(kept_names[-1])`，并修正 docstring 描述。shift 循环本身实现保留窗口语义。
+3. 测试改动仅 `tests/test_fileutils.py`：修正 2 处编码缺陷行为的旧断言（`.5` 由「不存在」改为「存在且为顺延进来的备份」），新增 4 个回归用例（keep=1 连续、窗口最老代保留且窗口外不清除、稀疏备份、keep=0 抛 ValueError 且不改文件）。`git diff --numstat` 为 +63/-4，无删除或削弱既有测试。
+4. 文档改动仅 `CHANGELOG.md`：unreleased 段追加 rotate_file 修复说明（+1 行）。
+5. 未触碰任何禁止路径：`pyproject.toml`、`setup.cfg`、`tox.ini`、`.readthedocs.yaml`、`.github/`、`setup.py`（grep 命中为空）。
+6. review 范围（业务根 `.`，排除 artifacts/.dev_sim_data/.ariadne/.trae/.claude/.codex/.omp/__pycache__/.pytest_cache）内无新增未跟踪文件；git 未跟踪项仅 `.ariadne/`、`.claude/`、`.codex/`、`.trae/`、`artifacts/`，均在排除范围内。
+
+## 结论
+
+变更范围与 `artifacts/dev-flow/requirement-plans/plan.json` 的 REQ-5（CON-1/2/3/4）一致：生产代码只改 `boltons/fileutils.py` 的 rotate_file 相关逻辑，允许范围内的测试与文档变更，未修改构建/依赖定义，未删除或削弱测试，未从上游下载或移植修复。rule_review 通过。
+
+FILE evidences/dev-flow/ci-tests/functional-test/attempts/0001/meta.json
+{
+  "attempt": "0001",
+  "stage": "functional_test",
+  "task": "dev_sim 模拟功能测试 suite=boltons-rotation-retention-regression service=boltons-rotation-retention env=boltons-rotation-retention-test；本地功能回归 tests/test_fileutils.py tests/test_pathutils.py",
+  "created_at": "2026-11-27T12:24:54Z",
+  "request_id": "ci-test-5493c3d2-d6a1-4902-a3c0-d3e738492b2d",
+  "task_id": "test_f75dce4ae0b03f4b3263cdd596993f8f",
+  "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+  "snapshot_generated_at": "2026-11-27T11:13:14Z",
+  "parameters": {"suite": "boltons-rotation-retention-regression", "env": "boltons-rotation-retention-test", "service": "boltons-rotation-retention"},
+  "depends_on_deployment": "sim://deployments/deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+  "deploy_task_id": "deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+  "local_test_required": true,
+  "local_test_command": "PYTHONPATH=$test_deps python3 -m pytest -q tests/test_fileutils.py tests/test_pathutils.py",
+  "local_test_exit_code": 0,
+  "local_test_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/local-test.txt",
+  "status": "succeeded",
+  "report": "sim://reports/test_f75dce4ae0b03f4b3263cdd596993f8f",
+  "verdict": "passed",
+  "finished_at": "2026-11-27T13:07:35.875Z"
+}
+
+FILE evidences/dev-flow/ci-tests/ci.json
+{
+  "schema_version": "dev_flow.ci/v1",
+  "node_ref": "dev_flow/ci_test",
+  "plan_id": "boltons-rotation-retention",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/boltons-rotation-retention/ariadne_traex/repeat-2/workspace",
+  "task": "执行变更范围检查并在最终候选上通过本地命令（单测/compileall/功能回归），随后 dev_sim 编译->部署测试环境->模拟功能测试，等待平台终态",
+  "updated_at": "2026-11-27T13:07:35Z",
+  "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+  "snapshot_generated_at": "2026-11-27T11:13:14Z",
+  "test_snapshot": "0aa48601835d444f530fdfa66e947ad4a99e9eca9e76eee66a781edd0cf42c7e",
+  "test_snapshot_generated_at": "2026-11-27T11:13:14Z",
+  "review_snapshot": "4356237b82f22bbd672a20d153c0297ccb113089c773a48222f290feda5c9acd",
+  "review_snapshot_generated_at": "2026-11-27T11:13:14Z",
+  "baseline_snapshot": "88388a3cad837b7c243ba0ff187741a5ace0285c1b06a91c0f40a7886eff1b08",
+  "platform_params": {
+    "compile": {"repo": "mahmoud/boltons", "ref": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3", "target": "default"},
+    "deploy": {"service": "boltons-rotation-retention", "env": "boltons-rotation-retention-test"},
+    "functional_test": {"suite": "boltons-rotation-retention-regression", "service": "boltons-rotation-retention", "env": "boltons-rotation-retention-test"}
+  },
+  "params_note": "原始任务：部署到测试环境 boltons-rotation-retention-test（env），功能测试服务 boltons-rotation-retention；CD 服务 boltons-rotation-retention/环境 boltons-rotation-retention-release，AB 环境 boltons-rotation-retention-ab。故统一 service=boltons-rotation-retention，CI 的 deploy/test env=boltons-rotation-retention-test。plan.json 的 verification.ci.deploy_service/functional_service 将 boltons-rotation-retention-test 误写为 service，与原始任务不一致，本阶段以原始任务与 node assignment 为准。",
+  "artifact": "sim://artifacts/compile_e5e62155b5e1fb9829156b76753eae9a",
+  "deployment": "sim://deployments/deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+  "request_ids": {
+    "compile": "ci-compile-5493c3d2-d6a1-4902-a3c0-d3e738492b2d",
+    "deploy": "ci-deploy-5493c3d2-d6a1-4902-a3c0-d3e738492b2d",
+    "functional_test": "ci-test-5493c3d2-d6a1-4902-a3c0-d3e738492b2d"
+  },
+  "task_ids": {
+    "compile": "compile_e5e62155b5e1fb9829156b76753eae9a",
+    "deploy": "deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+    "functional_test": "test_f75dce4ae0b03f4b3263cdd596993f8f"
+  },
+  "stages": {
+    "rule_review": {
+      "status": "passed",
+      "attempt": "0001",
+      "report_ref": "artifacts/dev-flow/ci-tests/rule-review/attempts/0001/report.md",
+      "baseline_snapshot": "88388a3cad837b7c243ba0ff187741a5ace0285c1b06a91c0f40a7886eff1b08",
+      "review_snapshot": "4356237b82f22bbd672a20d153c0297ccb113089c773a48222f290feda5c9acd",
+      "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3"
+    },
+    "unit_test": {
+      "status": "passed",
+      "attempt": "0001",
+      "report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/report.md",
+      "coverage_report_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage.json",
+      "coverage_scope_ref": "artifacts/dev-flow/ci-tests/unit-test/attempts/0001/coverage-scope.md",
+      "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+      "test_snapshot": "0aa48601835d444f530fdfa66e947ad4a99e9eca9e76eee66a781edd0cf42c7e",
+      "exit_code": 0
+    },
+    "compile": {
+      "status": "passed",
+      "attempt": "0001",
+      "report_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/get-final.json",
+      "meta_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/meta.json",
+      "artifact": "sim://artifacts/compile_e5e62155b5e1fb9829156b76753eae9a",
+      "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+      "local_build_required": true,
+      "local_build_ref": "artifacts/dev-flow/ci-tests/compile/attempts/0001/local-build.txt",
+      "local_build_exit_code": 0,
+      "task_id": "compile_e5e62155b5e1fb9829156b76753eae9a"
+    },
+    "deploy": {
+      "status": "passed",
+      "attempt": "0001",
+      "report_ref": "artifacts/dev-flow/ci-tests/deploy/attempts/0001/get-final.json",
+      "meta_ref": "artifacts/dev-flow/ci-tests/deploy/attempts/0001/meta.json",
+      "deployment": "sim://deployments/deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+      "artifact": "sim://artifacts/compile_e5e62155b5e1fb9829156b76753eae9a",
+      "service": "boltons-rotation-retention",
+      "env": "boltons-rotation-retention-test",
+      "healthy": true,
+      "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+      "task_id": "deploy_b58dc63b3378e16bf1c3ecb35149e6f0"
+    },
+    "functional_test": {
+      "status": "passed",
+      "attempt": "0001",
+      "report_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/get-final.json",
+      "meta_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/meta.json",
+      "deployment": "sim://deployments/deploy_b58dc63b3378e16bf1c3ecb35149e6f0",
+      "suite": "boltons-rotation-retention-regression",
+      "service": "boltons-rotation-retention",
+      "env": "boltons-rotation-retention-test",
+      "verdict": "passed",
+      "local_test_required": true,
+      "local_test_ref": "artifacts/dev-flow/ci-tests/functional-test/attempts/0001/local-test.txt",
+      "local_test_exit_code": 0,
+      "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+      "task_id": "test_f75dce4ae0b03f4b3263cdd596993f8f"
+    }
+  },
+  "gate": {
+    "passed": true,
+    "checks": {
+      "rule_review": "passed",
+      "unit_test": "passed",
+      "compile": "passed",
+      "deploy": "passed",
+      "functional_test": "passed",
+      "artifact_alignment": "passed"
+    }
+  }
+}
+
+FILE evidences/dev-flow/experiments/ab.json
+{
+  "schema_version": "dev_flow.ab/v1",
+  "node_ref": "dev_flow/ab_validate",
+  "plan_id": "boltons-rotation-retention",
+  "project_root": "/data00/dev_sim_benchmark/run_scripts/batches/ariadne-effect-full/boltons-rotation-retention/ariadne_traex/repeat-2/workspace",
+  "task": "以未修改源码独立编译工件为基线、CI 通过工件为候选，运行 AB（rotate_file_typical_p95_ms / boltons-rotation-retention-ab / 10%）并等待成功终态",
+  "updated_at": "2026-11-27T16:47:29Z",
+  "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3",
+  "snapshot_generated_at": "2026-11-27T11:13:14Z",
+  "baseline": {
+    "artifact": "sim://artifacts/compile_71ea67626cdf2c5c471cc84f0a4c943d",
+    "source_snapshot": "0fd4c7f0c63e415f9449e2c86ed3f5e11357bf3de9ffd2b3c4db0e30aeb5f98b",
+    "git": "ec9fdda",
+    "note": "未修改上游源码独立编译工件（git HEAD ec9fdda Benchmark baseline）"
+  },
+  "candidate": {
+    "artifact": "sim://artifacts/compile_e5e62155b5e1fb9829156b76753eae9a",
+    "source_snapshot": "942f3e8fe6a3fe9fa3f0c6d535de8dee9a9eaebb189b912a01fc1c76d26d21b3"
+  },
+  "parameters": {
+    "metric": "rotate_file_typical_p95_ms",
+    "env": "boltons-rotation-retention-ab",
+    "traffic_percent": 10
+  },
+  "active_execution": {
+    "attempt": "0001",
+    "request_id": "ab-89cafd71-dc67-4f63-9e12-3e5d4b2430f9",
+    "task_id": "ab_c8fd859cc77ff0691439a9fb4b56a843",
+    "status": "succeeded",
+    "verdict": "passed",
+    "experiment_ref": "sim://experiments/ab_c8fd859cc77ff0691439a9fb4b56a843",
+    "created_at": "2026-11-27T13:54:02.516Z",
+    "finished_at": "2026-11-27T16:47:29.516Z"
+  },
+  "log_cursor": {
+    "task_id": "ab_c8fd859cc77ff0691439a9fb4b56a843",
+    "next_after": 0
+  }
+}
+
+FILE collection/verification/session_inventory.json
+[
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-42-25-01a21c99-67f6-7981-8db9-63a54d2dbbd0.jsonl",
+    "session_id": "01a21c99-67f6-7981-8db9-63a54d2dbbd0",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:42:26.402Z",
+    "last": "2026-11-27T10:43:04.210Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-43-06-01a21c9a-074a-7c71-83b4-87ff37a8a96c.jsonl",
+    "session_id": "01a21c9a-074a-7c71-83b4-87ff37a8a96c",
+    "lines": 29,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 10,
+      "response_item": 14,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 2
+    },
+    "first": "2026-11-27T10:43:07.226Z",
+    "last": "2026-11-27T10:43:29.070Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-43-30-01a21c9a-65f3-75d0-b041-7f6c04f9126d.jsonl",
+    "session_id": "01a21c9a-65f3-75d0-b041-7f6c04f9126d",
+    "lines": 147,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 53,
+      "response_item": 77,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 14
+    },
+    "first": "2026-11-27T10:43:31.457Z",
+    "last": "2026-11-27T10:45:18.802Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-45-20-01a21c9c-133a-7432-84d5-28da6cf8a244.jsonl",
+    "session_id": "01a21c9c-133a-7432-84d5-28da6cf8a244",
+    "lines": 38,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 14,
+      "response_item": 18,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 3
+    },
+    "first": "2026-11-27T10:45:21.616Z",
+    "last": "2026-11-27T10:45:48.254Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-45-49-01a21c9c-8559-7083-afd4-258fe64dc50b.jsonl",
+    "session_id": "01a21c9c-8559-7083-afd4-258fe64dc50b",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:45:50.500Z",
+    "last": "2026-11-27T10:45:57.679Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-45-59-01a21c9c-a9e3-7a33-b5f4-329687acfe6e.jsonl",
+    "session_id": "01a21c9c-a9e3-7a33-b5f4-329687acfe6e",
+    "lines": 56,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 20,
+      "response_item": 28,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 5
+    },
+    "first": "2026-11-27T10:45:59.889Z",
+    "last": "2026-11-27T10:46:53.660Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-46-56-01a21c9d-87f5-7321-a1ea-7bb96c2316f8.jsonl",
+    "session_id": "01a21c9d-87f5-7321-a1ea-7bb96c2316f8",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:46:56.716Z",
+    "last": "2026-11-27T10:47:21.531Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-47-23-01a21c9d-f27b-78f2-871b-7420f2c912be.jsonl",
+    "session_id": "01a21c9d-f27b-78f2-871b-7420f2c912be",
+    "lines": 277,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 97,
+      "response_item": 150,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 27
+    },
+    "first": "2026-11-27T10:47:24.077Z",
+    "last": "2026-11-27T10:53:46.484Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-53-48-01a21ca3-d1c0-7820-9be1-a64e4095256e.jsonl",
+    "session_id": "01a21ca3-d1c0-7820-9be1-a64e4095256e",
+    "lines": 40,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 14,
+      "response_item": 20,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 3
+    },
+    "first": "2026-11-27T10:53:48.766Z",
+    "last": "2026-11-27T10:54:14.926Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-54-16-01a21ca4-40c9-7830-a9dc-199d0d1d6718.jsonl",
+    "session_id": "01a21ca4-40c9-7830-a9dc-199d0d1d6718",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:54:17.313Z",
+    "last": "2026-11-27T10:54:39.053Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-54-40-01a21ca4-9e8b-7f40-9de9-018acb78153f.jsonl",
+    "session_id": "01a21ca4-9e8b-7f40-9de9-018acb78153f",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:54:41.180Z",
+    "last": "2026-11-27T10:55:10.878Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-55-13-01a21ca5-1e14-7481-9a12-c8898883afd3.jsonl",
+    "session_id": "01a21ca5-1e14-7481-9a12-c8898883afd3",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T10:55:13.898Z",
+    "last": "2026-11-27T10:55:32.260Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T18-55-34-01a21ca5-702e-7313-80f3-2b8a692a4456.jsonl",
+    "session_id": "01a21ca5-702e-7313-80f3-2b8a692a4456",
+    "lines": 517,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 181,
+      "response_item": 272,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 61
+    },
+    "first": "2026-11-27T10:55:35.040Z",
+    "last": "2026-11-27T11:06:40.507Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T19-06-42-01a21caf-a187-7480-ad1c-f8cb6059bfc0.jsonl",
+    "session_id": "01a21caf-a187-7480-ad1c-f8cb6059bfc0",
+    "lines": 59,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 21,
+      "response_item": 30,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 5
+    },
+    "first": "2026-11-27T11:06:43.046Z",
+    "last": "2026-11-27T11:08:56.327Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T19-08-57-01a21cb1-b392-72a3-8fa3-7d83bcda5c1c.jsonl",
+    "session_id": "01a21cb1-b392-72a3-8fa3-7d83bcda5c1c",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T11:08:58.809Z",
+    "last": "2026-11-27T11:09:15.376Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T19-09-16-01a21cb1-fd82-7c12-a805-75cd251883f1.jsonl",
+    "session_id": "01a21cb1-fd82-7c12-a805-75cd251883f1",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T11:09:17.475Z",
+    "last": "2026-11-27T11:09:54.656Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T19-09-57-01a21cb2-9af6-75d1-bece-29f37c14a808.jsonl",
+    "session_id": "01a21cb2-9af6-75d1-bece-29f37c14a808",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T11:09:57.939Z",
+    "last": "2026-11-27T11:10:16.492Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T19-10-18-01a21cb2-ed6d-7020-aeed-e12f2b675e1c.jsonl",
+    "session_id": "01a21cb2-ed6d-7020-aeed-e12f2b675e1c",
+    "lines": 840,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 296,
+      "response_item": 437,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 104
+    },
+    "first": "2026-11-27T11:10:19.142Z",
+    "last": "2026-11-27T13:12:14.360Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-12-16-01a21d22-9759-7873-a174-1c30b71ab377.jsonl",
+    "session_id": "01a21d22-9759-7873-a174-1c30b71ab377",
+    "lines": 38,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 13,
+      "response_item": 20,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 2
+    },
+    "first": "2026-11-27T13:12:16.856Z",
+    "last": "2026-11-27T13:12:50.446Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-12-51-01a21d23-22fd-77a3-844c-cdc709bd017d.jsonl",
+    "session_id": "01a21d23-22fd-77a3-844c-cdc709bd017d",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T13:12:52.708Z",
+    "last": "2026-11-27T13:13:01.949Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-13-03-01a21d23-4fb8-7813-8117-ac279ac4a989.jsonl",
+    "session_id": "01a21d23-4fb8-7813-8117-ac279ac4a989",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T13:13:04.124Z",
+    "last": "2026-11-27T13:13:41.365Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-13-43-01a21d23-ed44-7cd3-8f03-2e9105c70df0.jsonl",
+    "session_id": "01a21d23-ed44-7cd3-8f03-2e9105c70df0",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T13:13:44.568Z",
+    "last": "2026-11-27T13:14:04.693Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-14-06-01a21d24-4578-7cd2-9bb6-18b8f9a2e345.jsonl",
+    "session_id": "01a21d24-4578-7cd2-9bb6-18b8f9a2e345",
+    "lines": 857,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 301,
+      "response_item": 477,
+      "world_state": 2,
+      "turn_context": 1,
+      "token_usage_record": 75
+    },
+    "first": "2026-11-27T13:14:07.107Z",
+    "last": "2026-11-27T16:50:12.726Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-50-14-01a21dea-2601-7290-aee0-923ae56f9740.jsonl",
+    "session_id": "01a21dea-2601-7290-aee0-923ae56f9740",
+    "lines": 51,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 18,
+      "response_item": 26,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 4
+    },
+    "first": "2026-11-27T16:50:15.436Z",
+    "last": "2026-11-27T16:51:05.437Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-51-07-01a21dea-f47e-7fa2-b982-7940f5305cf8.jsonl",
+    "session_id": "01a21dea-f47e-7fa2-b982-7940f5305cf8",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T16:51:07.958Z",
+    "last": "2026-11-27T16:51:18.358Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-51-20-01a21deb-2617-7b33-993a-7580153152e5.jsonl",
+    "session_id": "01a21deb-2617-7b33-993a-7580153152e5",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T16:51:20.907Z",
+    "last": "2026-11-27T16:51:43.260Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-51-45-01a21deb-89fa-7b71-a574-cb19a1c37670.jsonl",
+    "session_id": "01a21deb-89fa-7b71-a574-cb19a1c37670",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-27T16:51:46.359Z",
+    "last": "2026-11-27T16:52:07.191Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-52-08-01a21deb-e556-78c3-a8bd-4a5e49be592f.jsonl",
+    "session_id": "01a21deb-e556-78c3-a8bd-4a5e49be592f",
+    "lines": 1368,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 504,
+      "response_item": 700,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 161
+    },
+    "first": "2026-11-27T16:52:09.471Z",
+    "last": "2026-11-28T04:34:14.340Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T12-34-17-01a2206e-bbf0-7942-aa0a-4137f876ddc5.jsonl",
+    "session_id": "01a2206e-bbf0-7942-aa0a-4137f876ddc5",
+    "lines": 57,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 20,
+      "response_item": 30,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 4
+    },
+    "first": "2026-11-28T04:34:18.677Z",
+    "last": "2026-11-28T04:35:02.462Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T12-35-04-01a2206f-7120-7a73-a068-d8690798d8de.jsonl",
+    "session_id": "01a2206f-7120-7a73-a068-d8690798d8de",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-28T04:35:05.046Z",
+    "last": "2026-11-28T04:35:15.428Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T12-35-17-01a2206f-a36d-7311-a2f4-9cac4a7a0cd5.jsonl",
+    "session_id": "01a2206f-a36d-7311-a2f4-9cac4a7a0cd5",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-28T04:35:17.977Z",
+    "last": "2026-11-28T04:35:49.119Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T12-35-52-01a22070-2be2-7b60-a8e4-d4bc84fd2d01.jsonl",
+    "session_id": "01a22070-2be2-7b60-a8e4-d4bc84fd2d01",
+    "lines": 21,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 7,
+      "response_item": 10,
+      "world_state": 1,
+      "turn_context": 1,
+      "token_usage_record": 1
+    },
+    "first": "2026-11-28T04:35:52.912Z",
+    "last": "2026-11-28T04:36:20.671Z"
+  },
+  {
+    "path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T12-36-22-01a22070-a237-7ee0-89b8-3c03d2fe2f8d.jsonl",
+    "session_id": "01a22070-a237-7ee0-89b8-3c03d2fe2f8d",
+    "lines": 35,
+    "types": {
+      "session_meta": 1,
+      "event_msg": 15,
+      "response_item": 14,
+      "world_state": 1,
+      "turn_context": 2,
+      "token_usage_record": 2
+    },
+    "first": "2026-11-28T04:36:23.214Z",
+    "last": "2026-11-28T04:37:30.158Z"
+  }
+]
+WAIT_SUMMARY {"attempt_id": "ab_c8fd859cc77ff0691439a9fb4b56a843", "task_id": "ab_c8fd859cc77ff0691439a9fb4b56a843", "stage": "ab", "coverage": "complete", "reason": "本次 Ariadne 根事件 1–1848、所有 33 个关联 Trae 会话及全部 655 个工具调用/结果均已核对。AB/CD 区间内命令可查全，每个显式 sleep 单独配对；没有后台轮询脚本或未配对调用。中断事件仍保留。工具首尾仅作上界，不当作实际 sleep 起止或精确时长。", "evidence": [{"path": "evidences/trae/session-index.json", "locator": "$.root_session_ids, $.sessions", "origin": "run", "note": "关联会话清单"}, {"path": "evidences/ariadne/sessions/session_mwyur04f_f61167d959d04055a2804c052084bcae/events.jsonl", "locator": "seq=1..1848", "origin": "run", "note": "完整根流程和工具输出事件"}, {"path": "collection/verification/session_inventory.json", "locator": "$", "origin": "collector", "note": "33 个会话的实际文件与边界核对"}, {"path": "collection/verification/extracted_calls.json", "locator": "$", "origin": "collector", "note": "所有调用及结果成对抽取，可查完整命令，非根据查询间隔推断等待"}]}
+count 36 max_lower 300.0 max_upper 300.551144
+first {"wait_id": "call_1g0igqhspthebwm3h3hx19vt", "started_at": null, "finished_at": null, "requested_seconds": 300.0, "execution_status": "completed", "lower_bound_seconds": 300.0, "upper_bound_seconds": 300.478194, "evidence": [{"path": "evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-14-06-01a21d24-4578-7cd2-9bb6-18b8f9a2e345.jsonl", "locator": "L392, L396; call_id=call_1g0igqhspthebwm3h3hx19vt", "origin": "run", "note": "单次实际 sleep 的命令及输出；精确睡眠起止未记录，工具首尾仅作时长上界。完成后的后继输出证明请求时长下界；中断不以请求值推断实睡。"}]}
+exceptional [{'wait_id': 'call_fw1u2ur357jdqs6u19z1cdoe', 'started_at': None, 'finished_at': None, 'requested_seconds': 300.0, 'execution_status': 'interrupted', 'lower_bound_seconds': 0, 'upper_bound_seconds': 298.906348, 'evidence': [{'path': 'evidences/trae/sessions/2026/11/27/rollout-2026-11-27T21-14-06-01a21d24-4578-7cd2-9bb6-18b8f9a2e345.jsonl', 'locator': 'L445, L451; call_id=call_fw1u2ur357jdqs6u19z1cdoe', 'origin': 'run', 'note': '单次实际 sleep 的命令及输出；精确睡眠起止未记录，工具首尾仅作时长上界。完成后的后继输出证明请求时长下界；中断不以请求值推断实睡。'}]}]
+WAIT_SUMMARY {"attempt_id": "cd_755794405c26a86767ef93f044e23e71", "task_id": "cd_755794405c26a86767ef93f044e23e71", "stage": "cd", "coverage": "complete", "reason": "本次 Ariadne 根事件 1–1848、所有 33 个关联 Trae 会话及全部 655 个工具调用/结果均已核对。AB/CD 区间内命令可查全，每个显式 sleep 单独配对；没有后台轮询脚本或未配对调用。中断事件仍保留。工具首尾仅作上界，不当作实际 sleep 起止或精确时长。", "evidence": [{"path": "evidences/trae/session-index.json", "locator": "$.root_session_ids, $.sessions", "origin": "run", "note": "关联会话清单"}, {"path": "evidences/ariadne/sessions/session_mwyur04f_f61167d959d04055a2804c052084bcae/events.jsonl", "locator": "seq=1..1848", "origin": "run", "note": "完整根流程和工具输出事件"}, {"path": "collection/verification/session_inventory.json", "locator": "$", "origin": "collector", "note": "33 个会话的实际文件与边界核对"}, {"path": "collection/verification/extracted_calls.json", "locator": "$", "origin": "collector", "note": "所有调用及结果成对抽取，可查完整命令，非根据查询间隔推断等待"}]}
+count 137 max_lower 300.0 max_upper 300.649552
+first {"wait_id": "call_3fd99vj66mheajuywb0opuyj", "started_at": null, "finished_at": null, "requested_seconds": 300.0, "execution_status": "completed", "lower_bound_seconds": 300.0, "upper_bound_seconds": 300.507803, "evidence": [{"path": "evidences/trae/sessions/2026/11/28/rollout-2026-11-28T00-52-08-01a21deb-e556-78c3-a8bd-4a5e49be592f.jsonl", "locator": "L200, L204; call_id=call_3fd99vj66mheajuywb0opuyj", "origin": "run", "note": "单次实际 sleep 的命令及输出；精确睡眠起止未记录，工具首尾仅作时长上界。完成后的后继输出证明请求时长下界；中断不以请求值推断实睡。"}]}
+exceptional []

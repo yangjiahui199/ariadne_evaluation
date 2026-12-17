@@ -1,0 +1,1 @@
+已收到。背景已记录：调用端使用实现 `__index__` 的索引类型，版本值访问目前只识别普通 int，需保持 Version 的负索引限制；当前为未修复原版基线，后续改动仅限 `src/semver/version.py`、`tests/test_index.py`、相关 changelog 或索引文档。等待后续指令，暂不修改代码、不启动任务。

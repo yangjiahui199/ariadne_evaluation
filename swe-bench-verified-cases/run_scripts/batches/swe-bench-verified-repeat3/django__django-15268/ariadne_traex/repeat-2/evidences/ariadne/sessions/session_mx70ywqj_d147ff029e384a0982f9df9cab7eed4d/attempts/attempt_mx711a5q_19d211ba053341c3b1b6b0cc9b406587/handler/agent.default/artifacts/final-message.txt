@@ -1,0 +1,30 @@
+Done. Here's a summary of the work:
+
+## Root cause
+
+The autodetector generates constraint changes in two phases (removals before field operations, additions after), then runs `MigrationOptimizer` per migration. The optimizer already collapses an `AlterUniqueTogether` removal with a later `AlterUniqueTogether` addition (and likewise for `AlterIndexTogether`), but it refuses to optimize across the *other* constraint operation on the same model because `ModelOptionOperation.reduce` treats any same-model operation as a barrier. So the four-operation sequence `[U(set()), I(set()), U(new), I(new)]` never collapsed.
+
+## Source fix
+
+`django/db/migrations/operations/models.py:531` — added `AlterTogetherOptionOperation.reduce()`, which reports that an `AlterUniqueTogether` and an `AlterIndexTogether` for the same model are independent and can be optimized across each other. This lets the existing optimizer:
+
+- drop the removal operation and keep a single add operation carrying the new value (four ops → two),
+- merge `unique_together` and `index_together` independently,
+- still keep the remove-then-add pair split when an intervening operation (e.g. `AlterField`/`AddField` on a field referenced by the constraint, or a `RemoveField` that the addition can't precede) cannot be moved past the addition — preserving the #31503 split semantics.
+
+## Tests
+
+Updated existing autodetector tests that asserted the old unmerged sequences to assert the merged ones:
+- `test_foo_together_ordering` (the exact four-operation example) → `AlterUniqueTogether(new)`, `AlterIndexTogether(new)`
+- `test_remove_field_and_foo_together` → 3 ops (constraints merged, `RemoveField` last)
+- `test_rename_field_and_foo_together` → `RenameField`, then the two merged constraint ops
+
+Added `test_alter_field_and_foo_together_same_option` asserting the split is preserved when a constrained field is altered between removal and re-addition.
+
+## Verification
+
+- `.swe-bench/run-tests` (migrations.test_autodetector): 141 tests OK
+- `.swe-bench/run-tests migrations migrations2`: 631 tests OK (1 skipped)
+- Direct optimizer checks confirmed both interleavings merge and the field-alteration split is retained.
+
+Changes are left uncommitted in the workspace; nothing was pushed or published.

@@ -1,0 +1,144 @@
+--- previous/cmp/cmpopts/sort.go
++++ secondary-contract/cmp/cmpopts/sort.go
+@@ -104,6 +104,10 @@
+ // sorted []struct{K, V}. The less function must be of the form
+ // "func(T, T) bool" which is used to sort any map with key K that is
+ // assignable to T.
++// Alternatively, the less function may be of the form "func(T, T) int"
++// (i.e., a comparison function) where a negative result indicates that the
++// first argument is less than the second, and a positive result indicates
++// that it is greater.
+ //
+ // Flattening the map into a slice has the property that [cmp.Equal] is able to
+ // use [cmp.Comparer] options on K or the K.Equal method if it exists.
+@@ -117,16 +121,25 @@
+ // SortMaps can be used in conjunction with [EquateEmpty].
+ func SortMaps(lessFunc interface{}) cmp.Option {
+ 	vf := reflect.ValueOf(lessFunc)
+-	if !function.IsType(vf.Type(), function.Less) || vf.IsNil() {
++	var isCmp bool
++	switch {
++	case function.IsType(vf.Type(), function.Less):
++	case function.IsType(vf.Type(), function.Compare):
++		isCmp = true
++	default:
+ 		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
+ 	}
+-	ms := mapSorter{vf.Type().In(0), vf}
++	if vf.IsNil() {
++		panic(fmt.Sprintf("invalid less function: %T", lessFunc))
++	}
++	ms := mapSorter{vf.Type().In(0), vf, isCmp}
+ 	return cmp.FilterValues(ms.filter, cmp.Transformer("cmpopts.SortMaps", ms.sort))
+ }
+ 
+ type mapSorter struct {
+-	in  reflect.Type  // T
+-	fnc reflect.Value // func(T, T) bool
++	in    reflect.Type  // T
++	fnc   reflect.Value // func(T, T) bool or func(T, T) int
++	isCmp bool          // whether fnc returns int rather than bool
+ }
+ 
+ func (ms mapSorter) filter(x, y interface{}) bool {
+@@ -161,5 +174,9 @@
+ }
+ func (ms mapSorter) less(v reflect.Value, i, j int) bool {
+ 	vx, vy := v.Index(i).Field(0), v.Index(j).Field(0)
+-	return ms.fnc.Call([]reflect.Value{vx, vy})[0].Bool()
++	out := ms.fnc.Call([]reflect.Value{vx, vy})[0]
++	if ms.isCmp {
++		return out.Int() < 0
++	}
++	return out.Bool()
+ }
+--- previous/cmp/cmpopts/util_test.go
++++ secondary-contract/cmp/cmpopts/util_test.go
+@@ -287,6 +287,62 @@
+ 	}, {
+ 		label: "SortMaps",
+ 		x:     map[int]string{-3: "", -2: "", -1: "", 0: "", 1: "", 2: "", 3: ""},
++		y:     map[int]string{3: "", 2: "", 1: "", 0: "", -1: "", -2: "", -3: ""},
++		opts: []cmp.Option{SortMaps(func(x, y int) int {
++			switch {
++			case x < y:
++				return -1
++			case x > y:
++				return +1
++			default:
++				return 0
++			}
++		})},
++		wantEqual: true,
++		reason:    "equal because SortMaps sorts keys with a func(T,T) int comparison where negative means less",
++	}, {
++		label:     "SortMaps",
++		x:         map[string]int{"b": 1, "a": 2, "c": 3},
++		y:         map[string]int{"c": 3, "b": 1, "a": 2},
++		opts:      []cmp.Option{SortMaps(strings.Compare)},
++		wantEqual: true,
++		reason:    "equal because SortMaps sorts keys with a standard func(T,T) int comparison",
++	}, {
++		label: "SortMaps+Comparer",
++		x:     map[int]string{-3: "", -2: "", -1: "", 0: "", 1: "", 2: "", 3: ""},
++		y:     map[int]string{300: "", 200: "", 100: "", 0: "", 1: "", 2: "", 3: ""},
++		opts: []cmp.Option{
++			SortMaps(func(x, y int) int {
++				if -10 < x && x <= 0 {
++					x *= -100
++				}
++				if -10 < y && y <= 0 {
++					y *= -100
++				}
++				switch {
++				case x < y:
++					return -1
++				case x > y:
++					return +1
++				default:
++					return 0
++				}
++			}),
++			cmp.Comparer(func(x, y int) bool {
++				if -10 < x && x <= 0 {
++					x *= -100
++				}
++				if -10 < y && y <= 0 {
++					y *= -100
++				}
++				return x == y
++			}),
++		},
++		wantEqual: true,
++		reason:    "equal because Comparer is used on keys K after flattening with an int comparison",
++	}, {
++		label: "SortMaps",
++		x:     map[int]string{-3: "", -2: "", -1: "", 0: "", 1: "", 2: "", 3: ""},
+ 		y:     map[int]string{},
+ 		opts: []cmp.Option{SortMaps(func(x, y int) bool {
+ 			return x < y && x >= 0 && y >= 0
+@@ -1228,15 +1284,21 @@
+ 	}, {
+ 		label:     "SortMaps",
+ 		fnc:       SortMaps,
+-		args:      args(strings.Compare),
++		args:      args(func(x, y string) (int, int) { return 0, 0 }),
+ 		wantPanic: "invalid less function",
+-		reason:    "func(x, y string) int is wrong signature for less",
++		reason:    "func(x, y string) (int, int) is wrong signature for less",
+ 	}, {
+ 		label:     "SortMaps",
+ 		fnc:       SortMaps,
+ 		args:      args((func(_, _ int) bool)(nil)),
+ 		wantPanic: "invalid less function",
+-		reason:    "nil value is not valid",
++		reason:    "nil less value is not valid",
++	}, {
++		label:     "SortMaps",
++		fnc:       SortMaps,
++		args:      args((func(_, _ int) int)(nil)),
++		wantPanic: "invalid less function",
++		reason:    "nil comparison value is not valid",
+ 	}, {
+ 		label:     "IgnoreFields",
+ 		fnc:       IgnoreFields,

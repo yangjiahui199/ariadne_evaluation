@@ -1,0 +1,121 @@
+        all_dims += [d for d in arr.dims if d not in all_dims]
+
+    einsum_axes = "abcdefghijklmnopqrstuvwxyz"
+    dim_map = {d: einsum_axes[i] for i, d in enumerate(all_dims)}
+
+    if dims is ...:
+        dims = all_dims
+    elif dims is None:
+        # find dimensions that occur more than one times
+        dim_counts = Counter()
+        for arr in arrays:
+            dim_counts.update(arr.dims)
+        dims = tuple(d for d, c in dim_counts.items() if c > 1)
+
+    dims = tuple(dims)  # make dims a tuple
+
+    # dimensions to be parallelized
+    broadcast_dims = tuple(d for d in all_dims if d in common_dims and d not in dims)
+    input_core_dims = [
+        [d for d in arr.dims if d not in broadcast_dims] for arr in arrays
+    ]
+    output_core_dims = [tuple(d for d in all_dims if d not in dims + broadcast_dims)]
+
+    # construct einsum subscripts, such as '...abc,...ab->...c'
+    # Note: input_core_dims are always moved to the last position
+    subscripts_list = [
+        "..." + "".join(dim_map[d] for d in ds) for ds in input_core_dims
+    ]
+    subscripts = ",".join(subscripts_list)
+    subscripts += "->..." + "".join(dim_map[d] for d in output_core_dims[0])
+
+    join = OPTIONS["arithmetic_join"]
+    # using "inner" emulates `(a * b).sum()` for all joins (except "exact")
+    if join != "exact":
+        join = "inner"
+
+    # subscripts should be passed to np.einsum as arg, not as kwargs. We need
+    # to construct a partial function for apply_ufunc to work.
+    func = functools.partial(duck_array_ops.einsum, subscripts, **kwargs)
+    result = apply_ufunc(
+        func,
+        *arrays,
+        input_core_dims=input_core_dims,
+        output_core_dims=output_core_dims,
+        join=join,
+        dask="allowed",
+    )
+    return result.transpose(*all_dims, missing_dims="ignore")
+
+
+def where(cond, x, y):
+    """Return elements from `x` or `y` depending on `cond`.
+
+    Performs xarray-like broadcasting across input arguments.
+
+    All dimension coordinates on `x` and `y`  must be aligned with each
+    other and with `cond`.
+
+    Parameters
+    ----------
+    cond : scalar, array, Variable, DataArray or Dataset
+        When True, return values from `x`, otherwise returns values from `y`.
+    x : scalar, array, Variable, DataArray or Dataset
+        values to choose from where `cond` is True
+    y : scalar, array, Variable, DataArray or Dataset
+        values to choose from where `cond` is False
+
+    Returns
+    -------
+    Dataset, DataArray, Variable or array
+        In priority order: Dataset, DataArray, Variable or array, whichever
+        type appears as an input argument.
+
+    Examples
+    --------
+    >>> x = xr.DataArray(
+    ...     0.1 * np.arange(10),
+    ...     dims=["lat"],
+    ...     coords={"lat": np.arange(10)},
+    ...     name="sst",
+    ... )
+    >>> x
+    <xarray.DataArray 'sst' (lat: 10)>
+    array([0. , 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+    Coordinates:
+      * lat      (lat) int64 0 1 2 3 4 5 6 7 8 9
+
+    >>> xr.where(x < 0.5, x, x * 100)
+    <xarray.DataArray 'sst' (lat: 10)>
+    array([ 0. ,  0.1,  0.2,  0.3,  0.4, 50. , 60. , 70. , 80. , 90. ])
+    Coordinates:
+      * lat      (lat) int64 0 1 2 3 4 5 6 7 8 9
+
+    >>> y = xr.DataArray(
+    ...     0.1 * np.arange(9).reshape(3, 3),
+    ...     dims=["lat", "lon"],
+    ...     coords={"lat": np.arange(3), "lon": 10 + np.arange(3)},
+    ...     name="sst",
+    ... )
+    >>> y
+    <xarray.DataArray 'sst' (lat: 3, lon: 3)>
+    array([[0. , 0.1, 0.2],
+           [0.3, 0.4, 0.5],
+           [0.6, 0.7, 0.8]])
+    Coordinates:
+      * lat      (lat) int64 0 1 2
+      * lon      (lon) int64 10 11 12
+
+    >>> xr.where(y.lat < 1, y, -1)
+    <xarray.DataArray (lat: 3, lon: 3)>
+    array([[ 0. ,  0.1,  0.2],
+           [-1. , -1. , -1. ],
+           [-1. , -1. , -1. ]])
+    Coordinates:
+      * lat      (lat) int64 0 1 2
+      * lon      (lon) int64 10 11 12
+
+    >>> cond = xr.DataArray([True, False], dims=["x"])
+    >>> x = xr.DataArray([1, 2], dims=["y"])
+    >>> xr.where(cond, x, 0)
+    <xarray.DataArray (x: 2, y: 2)>

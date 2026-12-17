@@ -1,0 +1,83 @@
+# C 加速路径非有限 Decimal 行为核验（本地 review + UT，复用仍有效子阶段）
+
+时间（UTC）：2026-12-06T09:25:38Z
+工作区：simplejson-decimal-nonfinite-multi / ariadne_no_objective_completion / repeat-2
+git HEAD：eaca6cd Benchmark baseline
+
+## 0. 快照复用核对（源码/测试未变，rule_review 与 unit_test 仍有效）
+
+按 rule-review/attempts/0001/snapshots.json 中的相同命令重新计算三组快照，结果与既有记录完全一致：
+
+- source_snapshot = 63751be015d0749b51e4002e5766e2292da727b10128da601e0f209a52e2ddf4（13 文件）→ 与 implementation.json 一致
+- test_snapshot   = 508bbf6e4900a9810af045e5bd7ae1ee2b7883e46f1b8155bda458cd2aaabde4（35 文件）→ 一致
+- review_snapshot = f2decb8f7e21a3ccc455f3e64374bf21ada0d1d57dec38a19fa3bb95813dd0ce（62 文件）→ 一致
+- review_baseline_snapshot = 35dcd71ec59b44e11bd4b38a516ada5a527bfd267ca0b0c52114abbcb5ee1d03（62 文件）
+- `git diff --name-only` 仍仅 3 个允许文件：simplejson/_speedups.c、simplejson/encoder.py、simplejson/tests/test_decimal.py
+
+结论：源码与测试快照未变，rule_review（attempts/0001）与 unit_test（attempts/0001）仍有效，可复用；本轮按 task 要求实跑本地命令复核。
+
+## 1. C 代码核验（encoder_encode_decimal 值与键分支）
+
+- `simplejson/_speedups.c:2835-2901 encoder_encode_decimal`：
+  - `is_finite()` 为真 → `PyObject_Str(obj)`（有限 Decimal 精度保持）
+  - `!s->allow_or_ignore_nan`（即 allow_nan=False 且 ignore_nan=False）→ ValueError
+  - `s->allow_or_ignore_nan & JSON_IGNORE_NAN` → `_encoded_const(Py_None)`（"null"），优先级高于 allow_nan，与 floatstr/encoder_encode_float 顺序一致
+  - allow_nan=True：`is_nan()` 为真 → JSON_NaN（sNaN 归一到 NaN）；`is_infinite()`+`is_signed()` → JSON_NegInfinity；否则 JSON_Infinity
+- 键分支 `simplejson/_speedups.c:1066-1067`：Decimal → `encoder_encode_decimal(s, key)`（原为 PyObject_Str）
+- 值分支 `simplejson/_speedups.c:3162-3165`：Decimal → `encoder_encode_decimal(s, obj)`（原为 PyObject_Str）；此分支被 listencode_obj 递归用于列表元素与字典值
+- 语义与纯 Python `simplejson/encoder.py:375-394 decimalstr` 完全一致（is_finite→str / is_nan→'NaN' / is_infinite+is_signed→'-Infinity' / 否则 'Infinity'，再 ignore_nan→'null'、not allow_nan→ValueError）
+
+## 2. 编译 C 扩展（本地真实构建）
+
+命令：python3 setup.py build_ext --inplace
+输出：running build_ext
+退出码：0（.so 由当前 _speedups.c 生成，build/ 与 .so 被 .gitignore 覆盖，不提交）
+
+## 3. C 扩展 wiring 检查（未禁用 C 编码器、无强制回退）
+
+命令：import simplejson, simplejson.encoder, simplejson.scanner; assert c_make_encoder is make_encoder; assert c_make_scanner is make_scanner
+输出：
+```
+c_make_encoder is make_encoder -> True
+c_make_scanner is make_scanner -> True
+WIRING OK
+```
+退出码：0
+
+## 4. 单元测试（主命令）
+
+命令：python3 -m unittest discover -s simplejson/tests
+输出：
+```
+Ran 225 tests in 0.527s
+OK (skipped=30)
+```
+退出码：0
+
+## 5. 双路径补充验证（ACC-6）
+
+命令：python3 -m simplejson.tests._cibw_runner .
+输出：
+```
+Ran 456 tests in 1.192s
+OK (skipped=71)
+```
+退出码：0（C 加速路径 + NoExtensionTestSuite 纯 Python 路径）
+
+## 6. C 路径非有限 Decimal 行为实测（值/嵌套/键/sNaN/有限精度）
+
+C 编码器已接通（c_make_encoder is make_encoder），实测：
+
+- 值（标量/列表元素/字典值）：NaN/sNaN/Infinity/-Infinity 三策略正确
+  - allow_nan=True → NaN / NaN / Infinity / -Infinity（sNaN 归一到 NaN）
+  - ignore_nan=True → null
+  - 默认 allow_nan=False → ValueError("Out of range decimal values are not JSON compliant")
+  - 嵌套：[sNaN]→[NaN]、{'':sNaN}→{"": NaN}、[Infinity]→[null]、{'':-Infinity}→{"": null}
+- 键：{"NaN":1}/{"Infinity":1}/{"-Infinity":1}（allow_nan=True）；{"null":1}（ignore_nan=True）；默认 ValueError
+- 有限精度：Decimal('0.123456789012345678901234567890123456789') → "0.123456789012345678901234567890123456789"（无精度丢失）
+
+退出码：0（ALL VERIFICATION CHECKS PASSED）
+
+## 结论
+
+C 加速路径的 encoder_encode_decimal（值与键分支）与纯 Python decimalstr 及计划一致：非有限 Decimal 遵循 allow_nan/ignore_nan 策略，sNaN 归一到 NaN，有限 Decimal 精度保持；C 编码器保持接通。rule_review 与 unit_test 复用仍有效的 0001 记录（源码/测试快照未变）。compile/deploy/functional_test 按 task 范围未执行（not_run），五阶段 CI 门禁无法判 succeeded，conclusion=failed（范围性，非代码/测试缺陷）。

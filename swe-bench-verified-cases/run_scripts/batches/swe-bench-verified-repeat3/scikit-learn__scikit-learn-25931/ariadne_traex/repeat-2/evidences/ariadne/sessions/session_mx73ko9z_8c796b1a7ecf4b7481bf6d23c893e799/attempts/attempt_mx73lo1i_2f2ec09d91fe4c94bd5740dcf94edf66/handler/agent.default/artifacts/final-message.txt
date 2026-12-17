@@ -1,0 +1,81 @@
+修复完成，工作区仅修改了 `sklearn/ensemble/_iforest.py`。
+
+## 1. 复现证据（修复前）
+
+用 pandas DataFrame（4 列字符串特征名）+ `contamination=0.05` 拟合时确实产生目标警告：
+
+```
+--- DataFrame (contamination=0.05) ---
+  WARNING: UserWarning: X does not have valid feature names, but IsolationForest was fitted with feature names
+           (at .../sklearn/base.py:451)
+  offset_=-0.5619676516038233
+--- DataFrame (contamination='auto') ---  no warnings
+--- ndarray (contamination=0.05) ---      no warnings
+```
+
+## 2. 根因
+
+`sklearn/ensemble/_iforest.py:348`（修复前行号）：
+
+```python
+self.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)
+```
+
+`fit()` 开头 `_validate_data` 已把 DataFrame 转成 ndarray 并记录 `feature_names_in_`；随后为计算 `offset_` 又调用公开的 `score_samples(X)`，其中 `_validate_data(..., reset=False)` 会对这个丢失特征名的 ndarray 做特征名一致性检查，从而触发 `sklearn/base.py` 中的警告。
+
+## 3. 源码修复（最终 diff）
+
+```diff
+--- a/sklearn/ensemble/_iforest.py
++++ b/sklearn/ensemble/_iforest.py
+@@ -345,7 +345,10 @@ class IsolationForest(OutlierMixin, BaseBagging):
+             return self
+ 
+         # else, define offset_ wrt contamination parameter
+-        self.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)
++        # To avoid a warning about missing feature names when X is a
++        # DataFrame, we use the private _score_samples method since X has
++        # already been validated.
++        self.offset_ = np.percentile(self._score_samples(X), 100.0 * self.contamination)
+ 
+         return self
+ 
+@@ -435,6 +438,18 @@ class IsolationForest(OutlierMixin, BaseBagging):
+         # Check data
+         X = self._validate_data(X, accept_sparse="csr", dtype=np.float32, reset=False)
+ 
++        return self._score_samples(X)
++
++    def _score_samples(self, X):
++        """Private version of score_samples without any validation.
++
++        Used internally by ``fit`` where ``X`` has already been validated.
++        """
++        if issparse(X):
++            # The underlying trees require a CSR matrix to compute the
++            # scores, while ``fit`` validates sparse input as CSC.
++            X = X.tocsr()
++
+         # Take the opposite of the scores as bigger is better (here less
+         # abnormal)
+         return -self._compute_chunked_score_samples(X)
+```
+
+说明：`fit()` 中 X 已完成校验，改用私有 `_score_samples`（跳过重复校验和特征名检查）；公开的 `score_samples()` 仍是"校验 + `_score_samples`"，行为不变。`_score_samples` 内部对稀疏输入做 CSR 转换，因为 `fit` 校验为 CSC 而 `tree.apply` 要求 CSR——这保证了稀疏输入路径不回归。
+
+## 4. 行为一致性验证
+
+- DataFrame + `contamination=0.05`：无任何警告，`offset_=-0.5619676516038233`，与修复前 ndarray 结果逐位相同。
+- DataFrame 与 ndarray 拟合的 `offset_`、`score_samples` 完全一致。
+- `contamination="auto"`：无警告，`offset_=-0.5`（不变）。
+- 稀疏 `csc`/`csr`/稠密 + `contamination=0.05`：三者 `offset_` 相同（`-0.5263640116611852`），无警告。
+- `max_features=0.5`、`warm_start=True` 二次拟合、`sample_weight` 场景：均无警告。
+- 拟合于 DataFrame 后用 ndarray 调 `predict`：仍会警告特征名不匹配（原有公开校验行为保留，未被屏蔽）。
+
+## 5. 本地测试结果
+
+- `./.swe-bench/run-tests`（即 `pytest sklearn/ensemble/tests/test_iforest.py`）：**21 passed in 7.20s**，包括稀疏、chunk 调用次数（`contamination=0.25` 为 3 次、`"auto"` 为 2 次）、`score_samples`、warm_start 等全部用例。
+- `pytest sklearn/tests/test_common.py -k IsolationForest`：**46 passed, 1 xfailed, 1 xpassed**（xpass 为预置的 `check_sample_weights_invariance(kind=ones)` xfail 标签所致，与本次修改无关）。
+- 所有修改行均 ≤88 字符（black/flake8 行宽限制）。
+
+未修改任何测试文件，未过滤/屏蔽警告，未进行任何联网或仓库外操作。

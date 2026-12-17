@@ -1,0 +1,32 @@
+修复完成。最终工作区仅保留一处源码改动。
+
+## 根因
+
+`ClassDocumenter` 继承了 `Documenter.get_real_modname()`，该方法返回的是**被别名指向的对象**的 `__module__`（如 `typing`）。`Documenter.generate()` 用这个模块名构造 `ModuleAnalyzer`，而 `Documenter.add_content()` 需要从该模块源码的 `attr_docs` 中查找 `(命名空间, 别名名)` 对应的下一行文档字符串。对于类型别名，文档字符串写在**别名被定义的那个模块**里，所以分析器找错了模块，取不到文档字符串，只剩 `alias of ...`。
+
+这也解释了"部分能显示"：`DataDocumenter`/`AttributeDocumenter`/`PropertyDocumenter` 早已用 `self.parent or self.object` 的 `__module__` 定位父模块（`sphinx/ext/autodoc/__init__.py:1989` 等），因此走数据描述符路径的别名正常；而 `ClassDocumenter` 缺少这个覆盖，走类描述符路径的别名（如 Python 3.6 下 `Dict[str, Any]`、`Callable[...]` 为类）就丢失文档字符串。
+
+## 修复
+
+在 `sphinx/ext/autodoc/__init__.py:1462` 为 `ClassDocumenter` 增加 `get_real_modname()`：仅当对象是类别名（`doc_as_attr`）时，改为使用父模块（别名所在模块）查找属性文档；普通类保持原有行为，避免影响通过其它模块导入的类的成员文档解析。
+
+```python
+def get_real_modname(self) -> str:
+    if self.doc_as_attr:
+        # The docstring of a class alias is written in the module where
+        # the alias is defined, not in the module of the aliased class.
+        # So look up the attribute documentation in the parent module.
+        real_modname = self.get_attr(self.parent or self.object, '__module__', None)
+        return real_modname or self.modname
+    else:
+        return super().get_real_modname()
+```
+
+## 验证
+
+- 复现对照（临时测试，已删除）：`ScaffoldOpts`/`FileContents`/`FileOp` 以 `class` 文档器强制渲染时，修复前仅 `alias of ...`，修复后均显示文档字符串 + `alias of ...`；跨模块类别名、`automodule :members:` 同样恢复。
+- 回归确认：导入类（非别名）的成员属性文档字符串行为与修复前完全一致。
+- `.swe-bench/run-tests`：**13 passed**。
+- 全部 autodoc 相关测试（autoclass/autodata/autoattribute/automodule/autofunction/autoproperty/configs/events/mock/private/preserve_defaults/`test_ext_autodoc.py`）+ pycode parser + util inspect：**200 passed**，仅 2 个失败（`test_cython` 缺 cython 模块、`test_autodoc_typed_instance_variables` 测试顺序污染），已在原始基线上确认两者均为**既存失败**，与本次改动无关。
+- autosummary 测试：**23 passed**（该扩展也调用 `get_real_modname`）。
+- 临时文件（`.scratch/`、`aliasdoc.py`、scratch 测试）已全部清理，`tests/roots/test-ext-autodoc/target/classes.py` 已恢复基线，`git status` 仅显示 `sphinx/ext/autodoc/__init__.py` 被修改。

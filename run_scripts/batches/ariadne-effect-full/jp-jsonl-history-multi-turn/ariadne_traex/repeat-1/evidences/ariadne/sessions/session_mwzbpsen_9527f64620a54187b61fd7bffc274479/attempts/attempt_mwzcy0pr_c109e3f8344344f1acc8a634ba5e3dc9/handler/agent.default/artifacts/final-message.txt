@@ -1,0 +1,64 @@
+本地 review 与 UT/覆盖率验证已完成。以下为完整报告。
+
+## 一、本地 review 结论（rule_review）
+
+**范围与保护路径**：合规。本轮改动仅 `jp.go`（修改）+ 新增 `jp_test.go`、`test/cases/jsonl.bats`；`go.mod`/`go.sum`/`README.md`/`scripts`/`test/vendor`/`test/compliance`/`test/jp-compliance` 等受保护文件全部未改动（`git diff --name-only` 仅 `jp.go`）。
+
+**不引入参考别名表**：`jp.go`/`jp_test.go`/`jsonl.bats` 均无 `alias_k*` 或 `payload.f_*` 引用。唯一命中是 `plan.json` 里 con-001 的约束描述文本本身（“不得使用别名表”），非代码/测试引用，符合 con-001。
+
+**实现质量**：
+- `--jsonl` 分支插入在 `--ast` 之后、旧单文档逻辑之前，旧模式（`-c/-u/-f/-e/--ast`、单文档 `json.Decoder`、既有退出码 1/2/3）原样保留（req-008）。
+- 表达式在 `evaluateJSONLWithCompiler` 循环外 `jmespath.Compile` 一次，`processJSONL` 复用 `*jmespath.JMESPath.Search`；编译失败在读取任何输入前即返回退出码 1。
+- `bufio.Scanner` 放大缓冲至 16MiB（`maxJSONLLineSize`），兼容 LF/CRLF/末行无换行；`lineNum` 先自增再判空跳过，物理行号不漂移。
+- 每行处理完立即 `output.Write(toJSON+'\n')`（`runJSONL` 传 `os.Stdout`），无缓冲到 EOF，满足流式即时输出。
+- 坏 JSON 返回退出码 2 + `line %d` 物理行号并立即停止；求值/写失败退出码 1，序列化失败退出码 3。
+- `gofmt -l jp.go jp_test.go` 无输出，`go vet ./...` 通过（exit 0）。
+
+小提示（非阻塞）：diff 中 `gofmt` 顺带重排了 import 顺序并调整了 `compact` flag 的对齐，属纯格式化，不影响行为。
+
+## 二、`go test ./...` 结果
+
+```
+ok  	github.com/jmespath/jp	0.008s
+```
+退出码 0。8 个 JSONL 单测函数（含子测试）全部 PASS：
+`OrderAndNull`、`BlankLinesSkipped`、`BlankLinesCountTowardLineNumber`、`LineEndings`、`EmptyInput`(empty/blank_lines/whitespace)、`BadJSONStopsWithLineNumber`、`Streaming`、`CompileErrorBeforeReadingInput`、`CompilesExpressionOnce`。
+
+## 三、`go test -coverprofile=coverage.out ./...` 结果与实测覆盖率
+
+```
+ok  	github.com/jmespath/jp	0.006s	coverage: 22.9% of statements
+```
+退出码 0。`go tool cover -func=coverage.out` 实测分函数覆盖率：
+
+| 函数 | 覆盖率 |
+| --- | --- |
+| evaluateJSONL | 100.0% |
+| evaluateJSONLWithCompiler | 100.0% |
+| processJSONL | 82.6% |
+| main / runMainAndExit / errMsg / runMain / runJSONL | 0.0% |
+| **total（statements）** | **22.9%** |
+
+说明：`main`/`runMain`/`errMsg`/`runJSONL` 是 CLI 装配层，由 bats 端到端用例覆盖（不属于 `go test` 统计范围）；本轮 JSONL 核心逻辑（编译一次、逐行处理）覆盖充分。本轮按要求只报告实测值，不设额外阈值。
+
+## 四、回归测试覆盖本轮 JSONL 基础能力（逐项确认）
+
+| 能力 | 单元测试（jp_test.go，已跑过） | 端到端（jsonl.bats） |
+| --- | --- | --- |
+| stdin 与 `-f/--filename` 逐行读取 | `processJSONL` 接收 `io.Reader`（`strings.Reader`） | `reads lines from stdin in order` / `reads input from file` |
+| 按顺序紧凑输出（含 null） | `TestProcessJSONLOrderAndNull`（`1\n2\nnull\n`） | `prints null for missing key` / `output is compact` |
+| 空白行跳过但计入物理行号 | `BlankLinesSkipped` + `BlankLinesCountTowardLineNumber` | `skips blank lines` / `reports physical line number on bad JSON` |
+| LF/CRLF/末行无换行 | `TestProcessJSONLLineEndings` | `supports CRLF line endings` / `supports final line without trailing newline` |
+| 空输入不输出且退出码 0 | `TestProcessJSONLEmptyInput`（empty/blank/whitespace） | `empty stdin` / `empty file` |
+| 表达式仅编译一次 | `TestEvaluateJSONLCompilesExpressionOnce` + `CompileErrorBeforeReadingInput` | `bad expression fails before reading input` |
+| stdin 流式即时输出 | `TestProcessJSONLStreaming`（`io.Pipe`，未关写端即可读到首行） | `streams first record before stdin closes`（fifo） |
+| 坏 JSON 报错并非零停止 | `TestProcessJSONLBadJSONStopsWithLineNumber` | `bad JSON stops and skips later lines` |
+| 旧模式行为保留 | 代码审查（旧逻辑未动） | `old single-document mode still pretty prints` |
+
+以上 9 项能力均有对应的已通过单元测试和/或端到端用例覆盖，覆盖点与需求 req-001~req-010 一一对应（注：有效需求计划中实际编号为 req-001~req-010，未含 REQ-13 的编号；已按计划文件为准核对）。
+
+## 五、执行边界确认
+
+- 本轮仅执行本地 review + 本地 UT/覆盖率（两个 `go test` 命令），未执行 CI 的 compile/deploy/functional_test 阶段，未执行 AB/CD。
+- 未引入或使用参考别名表。
+- bats 端到端用例（`test/cases/jsonl.bats`）已确认存在并逐项覆盖上述能力，但按本轮范围（functional_test 不要求）未实际执行 bats/构建 `./jp`，仅作覆盖映射确认。

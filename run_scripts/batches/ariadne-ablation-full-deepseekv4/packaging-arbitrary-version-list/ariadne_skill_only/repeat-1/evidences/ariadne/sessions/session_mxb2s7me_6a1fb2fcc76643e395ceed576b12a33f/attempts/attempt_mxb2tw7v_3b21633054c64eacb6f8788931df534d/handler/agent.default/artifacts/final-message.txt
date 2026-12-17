@@ -1,0 +1,35 @@
+全部完成。以下是本次交付的完整总结。
+
+## 代码修复
+
+**根因**：`src/packaging/_parser.py` 的 `_parse_version_many` 依赖 tokenizer 的 `SPECIFIER` 正则，其中 `===` 任意版本的版本部分 `[^\s;)]+` 会贪婪吞掉逗号与后续操作符（如 `===custom,>=` 会匹配到空格前为止），导致 `example===custom,>= 1` 中 `>= 1` 被拆断、`1` 成为孤儿而报「Expected comma…」。
+
+**精确修复**（只改 `_parser.py`）：
+- 新增 `_arbitrary_version_separator()`：当 `===` 令牌含逗号时，找出「逗号后（跳过空白）紧跟合法限定符」的第一个分隔点，返回该逗号在源串中的位置；否则返回 `None`。
+- `_parse_version_many` 读取 `===` 令牌后调用它，若存在分隔点则把令牌截断到逗号前并把 `tokenizer.position` 回退到逗号，让循环按正常 `,` + 后续限定符解析。
+
+这保证：`===custom,>= 1`、`===custom, >= 1`、`===custom,<= 2,===x,>= 1`（中间/末尾任意版本）、`>= 1,===custom`、非 ASCII 任意版本 `===é,>= 1` 等均正确解析；同时 `===x,y`（`Invalid specifier: 'y'`）、`===custom,>=`（`Invalid specifier: '>='`）、`===,>=1`（`Invalid specifier: '==='`）、`>1.0.*`（`.*` 仅限 `==`/`!=`）等仍被精确拒绝，未放宽校验。
+
+## 测试与验证
+
+- `tests/test_requirements.py` 增补 22 例：`test_arbitrary_version_followed_by_specifier`（12 例正例）、`test_arbitrary_version_followed_by_specifier_preserves_parts`（extras/括号/标记 4 例）、`test_error_on_invalid_specifier_after_arbitrary_version`（6 例反例）；新增 `import re`。
+- `CHANGELOG.rst` 增加一条 unreleased bug fix 条目。
+- 本地验证全部通过：
+  - `pytest -q tests/test_requirements.py` → **5428 passed, 1 skipped**（基线 5406 通过）
+  - `python3 -m compileall -q src/packaging` → OK
+  - `pytest -q tests/test_requirements.py tests/test_markers.py` → **7932 passed, 1 skipped**
+
+变更范围仅限 `src/packaging/_parser.py`、`tests/test_requirements.py`、`CHANGELOG.rst`，已提交为 `dd410a1`（未推送上游）。
+
+## dev_sim 模拟交付（全部终态成功）
+
+| 阶段 | 任务 | 结果 |
+|---|---|---|
+| CI 编译（候选） | `compile_99cf435965b5d61b9ccc5e992e8b3570`（ref=快照 `678f9601…`） | succeeded，工件 `sim://artifacts/compile_99cf435965b5d61b9ccc5e992e8b3570` |
+| CI 部署 | `deploy_3c1994890a2e682c5851f624e8d2f56b`（env `packaging-arbitrary-version-list-test`） | succeeded，healthy=true |
+| CI 功能测试 | `test_80491f31673c3224b882722638a2ae0c`（suite `packaging-arbitrary-version-list-regression`） | succeeded，verdict=passed |
+| AB（基线） | `compile_80928a205c233981c27c0559cb43b428`（ref=未修改源码快照 `fe796415…`） | succeeded，工件 `sim://artifacts/compile_80928a205c233981c27c0559cb43b428` |
+| AB 实验 | `ab_007f094b2be68003889e5932749c73ce`（metric `requirement_plain_parse_p95_ms`，env `packaging-arbitrary-version-list-ab`，流量 10%） | succeeded，verdict=passed |
+| CD 发布 | `cd_591619e7a3a37c8a86ec501ec9edb5b6`（service `packaging-arbitrary-version-list`，env `packaging-arbitrary-version-list-release`，strategy `canary`，同一候选工件未重新编译） | succeeded，verdict=released |
+
+全程仅使用 `dev_sim`，按 5 分钟周期查询监控，未访问真实发布/实验服务、未推送上游。核心案例 `Requirement("example===custom,>= 1")` 现可正确解析为 `===custom,>=1`。
